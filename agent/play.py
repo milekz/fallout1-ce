@@ -59,7 +59,7 @@ How the game is run for you:
 - Saving is done by code, the way a careful person does it: at a place seen for the first time, after a quest or a new level, before a doubtful fight or a theft, and every now and then. A few saves are kept (SAVED GAMES). Do not ask the pilot to save as a routine. After a disaster advise load_game; when the latest save leads straight back into the same trouble, load_game with back=1 takes an older one.
 - When many actions in a row bring no progress, a stronger model is consulted once. Its advice then appears as A STRONGER MODEL WAS CONSULTED: build on it instead of returning to what was failing.
 - Getting stronger: experience comes from quests and from fights that cost nothing, and a weak character dies on the road. EASY FIGHTS HERE lists opponents on this map that the safety check rates as all but riskless, with the experience they give: take every one of them with request_fight before leaving the map (code fights weak enemies hand to hand to save ammunition, and searches the bodies). An older lesson that says to avoid such creatures was written without these numbers: the list wins. Never start a fight the check doubts just for the experience. In every town take every quest you can find and finish each one that is possible at your level before moving on; ask people for work and follow their leads. Explore a town fully: every map of it, every area, every person with a name, every container that is not somebody's shop stock (TOWN CHECKLIST shows what is left). Leave something undone only when it is too dangerous for now or truly out of reach, and put it in notes to come back to. Do not start a long journey while that list is long.
-- Loot: what belongs to nobody is yours, and everything has a use or a price. THINGS TO TAKE HERE lists what this map still holds: containers with something inside, things lying on the ground, bodies not searched. Take all of it before leaving the map, in caves and ruins as much as in towns: search for containers and bodies, pick_up for things on the ground, use_skill lockpick on a locked container first. Keep weapons, ammunition, stimpaks, armor, books, tools and anything a quest may want; sell the rest to a trader. Leave alone what is a shop's stock, and stop taking from a place when its owner protests or guards react. Mind the weight carried.
+- Loot: what belongs to nobody is yours, and everything has a use or a price. THINGS TO TAKE HERE lists what this map still holds: containers with something inside, things lying on the ground, bodies not searched. Take all of it before leaving the map, in caves and ruins as much as in towns: search for containers and bodies, pick_up for things on the ground, use_skill lockpick on a locked container first. Keep weapons, ammunition, stimpaks, armor, books, tools and anything a quest may want; sell the rest to a trader. A container in somebody's home or shop may have an owner. The sign: a search takes nothing although things are inside, or somebody says to leave their things alone. Such a container is never touched again, whatever it holds and whether or not the place is a shop: a second try makes the owner attack, and the whole town with them. Code drops it from the list and refuses further tries. Mind the weight carried.
 - The road: random encounters cannot be refused and the safety check does not apply to them. NOT FIT FOR THE ROAD lists what is missing (stimpaks, ammunition, health); fix it in town before travelling. travel_to refuses once when the character is not fit; asking again accepts the risk. In a fight that is going badly code runs for the nearest way off the map on its own.
 - Game time matters: healing and travel cost hours and days, and the water deadline is counted in days.
 - Some towns do not allow drawn weapons: have the pilot holster the weapon before entering or talking to guards.
@@ -241,6 +241,7 @@ class Run:
         self.state.setdefault("areas_seen", {})   # place -> areas entered in this game
         self.state.setdefault("talked", [])       # "MAP|name" of people spoken to in this game
         self.state.setdefault("out_of_reach", [])  # "place|tile" of things no path led to
+        self.state.setdefault("owned", [])         # "place|tile" of containers whose owner will not have them touched
         if args.advice:
             self.state["human_advice"] = args.advice == "on"
 
@@ -546,7 +547,7 @@ class Run:
         if not obs.get("in_game") or obs["mode"] != "map" or not (self.cfg.get("loot_list") or {}).get("enabled", True):
             return None
         place = place_key(obs["map"]["file"], obs["map"].get("level", 0))
-        gone = self.state["out_of_reach"]
+        gone = self.state["out_of_reach"] + self.state["owned"]
         found = []
         for obj in obs.get("objects", []):
             if "%s|%s" % (place, obj.get("tile")) in gone:
@@ -570,7 +571,7 @@ class Run:
         if len(found) > limit:
             lines.append("  ... and %d more further away" % (len(found) - limit))
         player = obs["player"]
-        return ("THINGS TO TAKE HERE (nobody's: take them all before leaving this map; you carry %s of %s lbs; one that no path leads to is dropped from this list):\n%s"
+        return ("THINGS TO TAKE HERE (nobody's: take them all before leaving this map; you carry %s of %s lbs; one that no path leads to twice, or that has an owner, is dropped from this list):\n%s"
                 % (player.get("carry_weight", "?"), player.get("carry_max", "?"), "\n".join(lines)))
 
     def town_checklist(self, obs):
@@ -1085,6 +1086,20 @@ class Run:
             return "advice is %d actions old" % (self.state["step"] - self.state["advice_step"])
         return None
 
+    def owned_container(self, call, obs):
+        """For a search of a container with something inside: (key, object),
+        the key being what the container is remembered by. Otherwise None."""
+        if call["name"] != "search" or not obs.get("in_game") or obs["mode"] != "map":
+            return None
+        try:
+            wanted = int(call["args"].get("id"))
+        except (TypeError, ValueError):
+            return None
+        thing = next((obj for obj in obs.get("objects", []) if obj["id"] == wanted and obj.get("kind") == "container" and obj.get("items")), None)
+        if thing is None:
+            return None
+        return "%s|%s" % (place_key(obs["map"]["file"], obs["map"].get("level", 0)), thing.get("tile")), thing
+
     def search_body(self, body_id):
         """Walks up to a body and takes what it carries: (ok, text)."""
         ctx = {"bridge": self.bridge, "obs": self.bridge.observe(), "cfg": merge(self.cfg, self.cfg["combat"]), "world": self.world,
@@ -1251,12 +1266,26 @@ class Run:
 
         ctx = {"bridge": self.bridge, "obs": obs, "cfg": merge(self.cfg, self.cfg["combat"]), "world": self.world, "log": lambda text: self.log(text, "red"),
                "saves": self.saves, "state": self.state}
-        try:
-            outcome = tools.execute(call["name"], call["args"], ctx)
-        except bridge_module.BridgeError:
-            raise
-        except Exception as exc:  # a bad argument from the model must not end the run
-            outcome = tools.Outcome(False, "FAILED: %s" % exc)
+        guarded = self.owned_container(call, obs)
+        if guarded is not None and guarded[0] in self.state["owned"]:
+            # Its owner has already said no: a further try starts a fight.
+            outcome = tools.Outcome(False, "REFUSED BY CODE: #%d %s has an owner who will not have it touched. Trying again makes them attack, and the whole "
+                                           "town with them. Leave it for good and go on with something else." % (guarded[1]["id"], guarded[1]["name"]))
+        else:
+            try:
+                outcome = tools.execute(call["name"], call["args"], ctx)
+            except bridge_module.BridgeError:
+                raise
+            except Exception as exc:  # a bad argument from the model must not end the run
+                outcome = tools.Outcome(False, "FAILED: %s" % exc)
+            if guarded is not None and outcome.ok and "take:" not in outcome.text:
+                player = obs["player"]
+                if player.get("carry_weight", 0) < player.get("carry_max", 10 ** 6) * 0.95:
+                    # Things inside and nothing taken: somebody is watching it.
+                    self.state["owned"] = (self.state["owned"] + [guarded[0]])[-300:]
+                    outcome.text += (" NOTHING WAS TAKEN: this container has an owner who will not allow it. Leave it alone for good - "
+                                     "another try makes them attack, and the whole town with them.")
+                    self.log("  (pojemnik #%d ma wlasciciela - skreslony z listy, kolejne proby beda odrzucane)" % guarded[1]["id"], "dim")
         self.log("  wynik: " + outcome.text, None if outcome.ok else "red")
         self.pilot_show(more="= " + outcome.text[:400])
 
@@ -1272,8 +1301,11 @@ class Run:
             wanted = call["args"].get("id")
             thing = next((item for item in obs.get("objects", []) + obs.get("critters", []) if item["id"] == wanted), None)
             if thing is not None:
+                # Twice: the first failure may be a door that only has to be opened.
                 key = "%s|%s" % (place_key(obs["map"]["file"], obs["map"].get("level", 0)), thing.get("tile"))
-                if key not in self.state["out_of_reach"]:
+                fails = self.state.setdefault("reach_fails", {})
+                fails[key] = fails.get(key, 0) + 1
+                if fails[key] >= 2 and key not in self.state["out_of_reach"]:
                     self.state["out_of_reach"] = (self.state["out_of_reach"] + [key])[-300:]
 
         if outcome.note:

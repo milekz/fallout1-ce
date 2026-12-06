@@ -10,6 +10,7 @@ STIMPAK_PIDS = (40, 144)  # stimpak, super stimpak
 FLARE_PID = 79
 LIT_FLARE_PID = 205
 OPPOSITE = {"N": "S", "NE": "SW", "E": "W", "SE": "NW", "S": "N", "SW": "NE", "W": "E", "NW": "SE"}
+COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 # An aimed shot is harder to land but that much likelier to be a critical hit.
 CRIT_BONUS = {"eyes": 60, "head": 40, "groin": 30, "arms": 30, "legs": 20, "torso": 0}
 
@@ -158,15 +159,27 @@ def flee_step(bridge, hostiles, steps_left, act):
     reach = max(2, steps_left)
     full = bridge.observe()  # with the map this time: the exits are listed there
     exits = [exit_info for area in full.get("areas", []) for exit_info in area.get("exits", [])]
+    towards = away
     if exits:
         # An exit behind the enemy is a last resort.
         goal = min(exits, key=lambda exit_info: (exit_info.get("dir") == nearest.get("dir") and exit_info["dist"] > nearest["dist"], exit_info["dist"]))
         if act("move_to", tile=goal["tile"]).get("ok"):
             return True
-        # Too far for the game to plot a path in one go: head that way.
-        if goal.get("dir") and act("move_dir", dir=goal["dir"], dist=reach).get("ok"):
+        towards = goal.get("dir") or away
+    # No way plotted (a crowd in the doorway, walls): any step that takes the
+    # character nearer the exit or further from the enemy is better than none.
+    tried = []
+    start = COMPASS.index(towards) if towards in COMPASS else 0
+    for turn in (0, 1, -1, 2, -2):
+        tried.append(COMPASS[(start + turn) % 8])
+    if away not in tried:
+        tried.append(away)
+    for direction in tried:
+        if direction == nearest.get("dir") and nearest["dist"] <= 2:
+            continue  # not into the arms of the nearest enemy
+        if act("move_dir", dir=direction, dist=reach).get("ok"):
             return True
-    return bool(act("move_dir", dir=away, dist=reach).get("ok"))
+    return False
 
 
 def attack_plans(player, target, ap, cfg):

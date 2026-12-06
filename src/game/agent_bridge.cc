@@ -3196,7 +3196,10 @@ bool start_route(int goal, bool run, std::string& error)
 
     register_clear(dude);
     register_begin(ANIMATION_REQUEST_RESERVED);
-    if (run) {
+    if (isInCombat()) {
+        // In a fight a leg is as long as the action points allow.
+        register_object_move_to_tile(dude, route[chosen], dude->elevation, available_ap(), 0);
+    } else if (run) {
         register_object_run_to_tile(dude, route[chosen], dude->elevation, -1, 0);
     } else {
         register_object_move_to_tile(dude, route[chosen], dude->elevation, -1, 0);
@@ -3426,6 +3429,13 @@ void execute_world(const Request& request)
 
         int tile = request.num("tile", -1);
         if (!start_move(tile, run, error)) {
+            // Too far or too winding for the game's own path finder (the way
+            // out of a building, say): plan the whole way and walk as much of
+            // it as this turn allows.
+            std::string routeError;
+            if (isInCombat() && available_ap() > 0 && error.find("no path") != std::string::npos && start_route(tile, false, routeError)) {
+                return;
+            }
             fail_action(error);
         }
         return;
