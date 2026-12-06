@@ -139,9 +139,13 @@ def game_binary(root):
     return os.path.join(root, "game", "Fallout Community Edition.app", "Contents", "MacOS", "Fallout Community Edition")
 
 
-def launch_game(root, port=DEFAULT_PORT, log_path=None):
-    """Starts the game in agent mode. Returns the process."""
+def launch_game(root, port=DEFAULT_PORT, log_path=None, folder=None):
+    """Starts the game in agent mode. Returns the process. `folder` is the
+    game folder to use instead of `root`/game: the game data and the
+    application live there, and the game keeps its working files there."""
     env = dict(os.environ)
     env["FALLOUT_AGENT_PORT"] = str(port)
     log = open(log_path, "ab") if log_path else subprocess.DEVNULL
-    return subprocess.Popen([game_binary(root)], env=env, stdout=log, stderr=log, cwd=os.path.join(root, "game"))
+    folder = folder or os.path.join(root, "game")
+    binary = os.path.join(folder, os.path.relpath(game_binary(root), os.path.join(root, "game")))
+    return subprocess.Popen([binary], env=env, stdout=log, stderr=log, cwd=folder)

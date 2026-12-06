@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
 """Builds the offline knowledge base from the game's own files.
 
-    python3 agent/knowledge_build.py
+    python3 agent/knowledge_build.py              dialogs and maps
+    python3 agent/knowledge_build.py --maps-only  only the atlas of maps
 
 It starts the game in agent mode, reads every dialog script (.int) and its
 texts (.msg) through the game's file system, and writes
 agent/knowledge/dialogs.json: for each dialog option, what it requires and
-what the script behind it may do.
+what the script behind it may do. Then it loads every map and writes
+agent/knowledge/maps.json: where the exits lead, who lives there.
+
+The game it starts works in a throwaway folder of its own, with its own copy
+of the application. The engine keeps the state of every visited map as a file
+in its working folder, so loading all maps in the folder of a game in progress
+would wreck that game. Before anything else the script checks that the game
+really works in the throwaway folder, and stops if it does not.
 
 The analysis is static. It reads the bytecode of the procedure an option
 leads to and lists the effects found there; which of them really happen can
@@ -14,12 +22,15 @@ depend on rolls and conditions the analysis does not evaluate, so every effect
 is a possibility, not a promise.
 """
 
+import argparse
 import base64
 import json
 import os
 import re
+import shutil
 import struct
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -335,23 +346,90 @@ def survey_maps(bridge, out_path):
     return len(result)
 
 
+WORKING_FILES = (".SAV", ".DB", ".TMP", ".BAK")
+MARKER = "PRIVATE.MRK"
+
+
+def private_game_folder():
+    """A throwaway copy of the game folder for this run: the big data files
+    are linked, the settings and the application are copied, and the two
+    places the engine writes to (saved games and the state of visited maps)
+    start empty. The application has to be a copy: on macOS the game works in
+    the folder its application lives in, wherever it was started from."""
+    game = os.path.join(ROOT, "game")
+    work = tempfile.mkdtemp(prefix="fallout-knowledge-")
+    for name in os.listdir(game):
+        source = os.path.join(game, name)
+        target = os.path.join(work, name)
+        if name.upper() == "DATA" and os.path.isdir(source):
+            os.mkdir(target)
+            for entry in os.listdir(source):
+                inner = os.path.join(source, entry)
+                if entry.upper() == "SAVEGAME":
+                    os.mkdir(os.path.join(target, entry))
+                elif entry.upper() == "MAPS" and os.path.isdir(inner):
+                    os.mkdir(os.path.join(target, entry))
+                    for map_file in os.listdir(inner):
+                        if not map_file.upper().endswith(WORKING_FILES):
+                            os.symlink(os.path.join(inner, map_file), os.path.join(target, entry, map_file))
+                    # Only this folder has the marker: see `check_private`.
+                    with open(os.path.join(target, entry, MARKER), "w") as stream:
+                        stream.write("knowledge build\n")
+                else:
+                    os.symlink(inner, os.path.join(target, entry))
+        elif os.path.isfile(source) and name.lower().endswith((".cfg", ".ini")):
+            shutil.copy2(source, target)
+        elif name.lower().endswith(".app") and os.path.isdir(source):
+            shutil.copytree(source, target, symlinks=True)
+        else:
+            os.symlink(source, target)
+    return work
+
+
+def check_private(bridge):
+    """True when the running game sees the marker file, i.e. reads and writes
+    in the throwaway folder and not in the real game folder."""
+    answer = bridge.call("list_files", pattern="MAPS\\*.MRK")
+    return any(MARKER.lower() in str(name).lower() for name in answer.get("files") or [])
+
+
 def main():
-    port = bridge_module.DEFAULT_PORT + 1
-    process = bridge_module.launch_game(ROOT, port)
-    bridge = bridge_module.Bridge(port)
+    parser = argparse.ArgumentParser(description="Builds agent/knowledge/dialogs.json and maps.json from the game's own files.")
+    parser.add_argument("--maps-only", action="store_true", help="rebuild only the atlas of maps (maps.json)")
+    parser.add_argument("--port", type=int, default=bridge_module.DEFAULT_PORT + 1, help="port for the game started by this script")
+    parser.add_argument("--check-only", action="store_true", help="only check that the game can be started in a throwaway folder, then stop")
+    args = parser.parse_args()
+
+    work = private_game_folder()
+    process = bridge_module.launch_game(ROOT, args.port, folder=work)
+    bridge = bridge_module.Bridge(args.port)
     try:
         bridge.connect(90)
+        if not check_private(bridge):
+            raise SystemExit("Stopped before doing anything: the game does not work in its throwaway folder (%s), "
+                             "so loading maps could damage a game in progress." % work)
+        if args.check_only:
+            print("ok: the game works in its throwaway folder %s" % work)
+            return
         knowledge_dir = os.path.join(HERE, "knowledge")
         os.makedirs(knowledge_dir, exist_ok=True)
-        if "--maps-only" not in sys.argv:
+        if not args.maps_only:
             out_path = os.path.join(knowledge_dir, "dialogs.json")
-            scripts, options = build(bridge, out_path)
+            scripts, options = build(bridge, out_path + ".new")
+            os.replace(out_path + ".new", out_path)
             print("%d dialog scripts, %d options -> %s" % (scripts, options, out_path))
         out_path = os.path.join(knowledge_dir, "maps.json")
-        print("%d maps -> %s" % (survey_maps(bridge, out_path), out_path))
+        maps = survey_maps(bridge, out_path + ".new")
+        os.replace(out_path + ".new", out_path)
+        print("%d maps -> %s" % (maps, out_path))
     finally:
         bridge.close()
         process.terminate()
+        try:
+            process.wait(10)
+        except Exception:
+            process.kill()
+        shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":
