@@ -186,6 +186,8 @@ def _object_line(obj, area_alias):
     elif kind == "container":
         text += ", LOCKED" if obj.get("locked") else ""
         text += ", %d items inside" % obj.get("items", 0)
+        if obj.get("script") and obj.get("watchers"):
+            text += ", WATCHED by %s: somebody's, do not touch" % obj.get("watcher_name", "its owner")
     if obj.get("leads_to"):
         text += ", leads to " + obj["leads_to"]
     text += "), %d hexes %s%s" % (obj["dist"], obj["dir"], area_alias(obj.get("area")))

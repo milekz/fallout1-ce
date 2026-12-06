@@ -136,7 +136,7 @@
   "crime_guard": {
     "enabled": true,
     "radius": 14,
-    "comment": "Code refuses to pick a lock where people live when one of them is within radius hexes of the character or in the same room as the lock. Anything somebody says hands off about is never touched again."
+    "comment": "Code refuses to pick a lock where people live when one of them is within radius hexes of the character or in the same room as the lock. It also refuses to touch a container that runs a script (it is somebody's) while a living person has it in sight: some owners attack at the first touch. Anything somebody says hands off about is never touched again."
   },
   "trade": {
     "guard": true,

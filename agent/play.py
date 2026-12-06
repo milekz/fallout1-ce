@@ -61,7 +61,7 @@ How the game is run for you:
 - PEOPLE is a list code keeps for the whole game. ENEMIES are people who attacked the character and were left alive: in this game they attack on sight on every later visit, so plan around their map (the way in is refused once; the same order given again is carried out). FRIENDS are the companions and the people who gave a task, a reward, a gift or healing: go back to them, never have them attacked or robbed.
 - When many actions in a row bring no progress, a stronger model is consulted once. Its advice then appears as A STRONGER MODEL WAS CONSULTED: build on it instead of returning to what was failing.
 - Getting stronger: experience comes from quests and from fights that cost nothing, and a weak character dies on the road. EASY FIGHTS HERE lists opponents on this map that the safety check rates as all but riskless, with the experience they give: take every one of them with request_fight before leaving the map (code fights weak enemies hand to hand to save ammunition, and searches the bodies). An older lesson that says to avoid such creatures was written without these numbers: the list wins. Never start a fight the check doubts just for the experience. In every town take every quest you can find and finish each one that is possible at your level before moving on; ask people for work and follow their leads. Explore a town fully: every map of it, every area, every person with a name, every container that is not somebody's shop stock (TOWN CHECKLIST shows what is left). Leave something undone only when it is too dangerous for now or truly out of reach, and put it in notes to come back to. Do not start a long journey while that list is long.
-- Loot: what belongs to nobody is yours, and everything has a use or a price. THINGS TO TAKE HERE lists what this map still holds: containers with something inside, things lying on the ground, bodies not searched. Take all of it before leaving the map, in caves and ruins as much as in towns: search for containers and bodies, pick_up for things on the ground. Locks are picked only where nobody lives (a cave, a ruin, an abandoned vault): in a town a locked door or box belongs to somebody, picking it is a crime, and the guards who answer it kill in one shot. Code refuses a lockpick with townspeople near and leaves locked things in towns off the list. If anybody tells the character to keep its hands off something, that thing is never touched again. Keep weapons, ammunition, stimpaks, armor, books, tools and anything a quest may want; sell the rest to a trader. A container in somebody's home or shop may have an owner. The sign: a search takes nothing although things are inside, or somebody says to leave their things alone. Such a container is never touched again, whatever it holds and whether or not the place is a shop: a second try makes the owner attack, and the whole town with them. Code drops it from the list and refuses further tries. Mind the weight carried.
+- Loot: what belongs to nobody is yours, and everything has a use or a price. THINGS TO TAKE HERE lists what this map still holds: containers with something inside, things lying on the ground, bodies not searched. Take all of it before leaving the map, in caves and ruins as much as in towns: search for containers and bodies, pick_up for things on the ground. Locks are picked only where nobody lives (a cave, a ruin, an abandoned vault): in a town a locked door or box belongs to somebody, picking it is a crime, and the guards who answer it kill in one shot. Code refuses a lockpick with townspeople near and leaves locked things in towns off the list. A container marked WATCHED is somebody's and its owner is looking: some owners attack at the first touch with no warning, so code refuses it and it is not on the list - never ask for it. If anybody tells the character to keep its hands off something, that thing is never touched again. Keep weapons, ammunition, stimpaks, armor, books, tools and anything a quest may want; sell the rest to a trader. A container in somebody's home or shop may have an owner. The sign: a search takes nothing although things are inside, or somebody says to leave their things alone. Such a container is never touched again, whatever it holds and whether or not the place is a shop: a second try makes the owner attack, and the whole town with them. Code drops it from the list and refuses further tries. Mind the weight carried.
 - Traders: what each trader had when last looked at is kept under TRADERS SEEN. A trader's stock does not change from one visit to the next on the same day, so never go back to one who did not have what is wanted, and never open the trade screen just to look again. When nobody in a town sells something (ammunition, a weapon, armor), stop looking for it there: write it in notes, get on with quests and the rest of the town, and buy it in the next town.
 - The road: random encounters cannot be refused and the safety check does not apply to them. NOT FIT FOR THE ROAD lists what is missing (stimpaks, ammunition, health); fix it in town before travelling. travel_to refuses once when the character is not fit; asking again accepts the risk. In a fight that is going badly code runs for the nearest way off the map on its own.
 - Game time matters: healing and travel cost hours and days, and the water deadline is counted in days.
@@ -114,7 +114,14 @@ WORDS = {
 
 # What people say when the character has its hands on something of theirs.
 HANDS_OFF = ("take your hands off", "hands off", "do not take", "don't take", "not yours", "get away from", "leave that alone", "leave it alone",
-             "don't touch", "do not touch", "stop that", "thief", "stealing", "you will pay for that")
+             "don't touch", "do not touch", "stop that", "thief", "stealing", "you will pay for that", "mess with my", "my stuff")
+
+
+def watched(thing):
+    """A container that is somebody's and that somebody alive can see: the
+    game runs a script on it (the bridge names it), and the script calls the
+    people of the place when it is touched."""
+    return bool(thing.get("kind") == "container" and thing.get("script") and thing.get("watchers"))
 
 # What people say when it is the hour that is wrong, not the visitor: a shop
 # closed for the night opens again in the morning.
@@ -692,6 +699,8 @@ class Run:
             if obj.get("kind") == "container" and obj.get("items"):
                 if obj.get("locked") and lived_in:
                     continue  # somebody's lock
+                if watched(obj):
+                    continue  # somebody's, and they are looking
                 if obj.get("locked"):
                     found.append((obj["dist"], "#%d %s, LOCKED, %d item(s) inside: use_skill lockpick, then search (%s)" % (obj["id"], obj["name"], obj["items"], where)))
                 else:
@@ -1359,15 +1368,27 @@ class Run:
 
     def crime(self, call, obs):
         """Why code will not do this, or None. Picking a lock where people
-        live and can see it gets the character killed."""
+        live and can see it gets the character killed, and so does a hand on
+        a container whose owners are looking at it."""
         settings = self.cfg.get("crime_guard") or {}
-        if not settings.get("enabled", True) or call["name"] != "use_skill" or str(call["args"].get("skill", "")).lower() != "lockpick":
+        if not settings.get("enabled", True):
             return None
         aimed = self.aimed_at(call, obs)
-        if aimed is None or not tools.settlement(obs):
+        if aimed is None:
+            return None
+        thing = aimed[1]
+        if watched(thing):
+            # The game runs a script on it, and somebody alive has it in
+            # sight. In some places (the ghouls of Necropolis) nobody warns:
+            # the first touch is answered with an attack by everybody around.
+            more = thing["watchers"] - 1
+            return ("REFUSED BY CODE: #%d %s is somebody's, and %s, %d hexes from it%s, would see a hand on it. Here nobody warns first: "
+                    "the owner attacks at once and everybody around joins. Leave it and go on with something else; it can be touched only "
+                    "when no living person has it in sight." % (thing["id"], thing["name"], thing.get("watcher_name", "somebody"),
+                                                                thing.get("watcher_dist", 0), " (and %d more)" % more if more > 0 else ""))
+        if call["name"] != "use_skill" or str(call["args"].get("skill", "")).lower() != "lockpick" or not tools.settlement(obs):
             return None
         radius = int(settings.get("radius", 14))
-        thing = aimed[1]
         near = sorted((critter for critter in obs.get("critters", [])
                        if critter.get("can_talk") and not critter.get("hostile") and not critter.get("dead") and not critter.get("party_member")
                        and (critter["dist"] <= radius or critter.get("area") == thing.get("area"))), key=lambda critter: critter["dist"])

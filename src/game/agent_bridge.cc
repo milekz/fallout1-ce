@@ -1942,6 +1942,93 @@ void collect_world(int elevation, std::vector<WorldEntry>& critters, std::vector
     std::sort(things.begin(), things.end(), entry_closer);
 }
 
+// The name of the script an object runs ("stuff"), or "" for none. The list
+// of scripts is a file: each name is read once.
+std::string object_script_name(Object* obj)
+{
+    static std::map<int, std::string> names;
+
+    Script* script;
+    if (obj->sid == -1 || scr_ptr(obj->sid, &script) == -1) {
+        return "";
+    }
+
+    int index = script->scr_script_idx & 0xFFFFFF;
+    std::map<int, std::string>::iterator known = names.find(index);
+    if (known != names.end()) {
+        return known->second;
+    }
+
+    char name[64];
+    std::string text;
+    if (scr_list_str(index, name, sizeof(name)) != -1) {
+        text = name;
+        size_t dot = text.find('.');
+        if (dot != std::string::npos) {
+            text.erase(dot);
+        }
+        for (size_t at = 0; at < text.size(); at++) {
+            text[at] = (char)tolower((unsigned char)text[at]);
+        }
+    }
+    names[index] = text;
+    return text;
+}
+
+// The people who would see somebody at this container: alive, not of the
+// party, close enough for their eyes and with nothing between them and one
+// of the hexes around it. Which way they face is not asked: they turn and
+// walk about, and a container's script keeps its alarm up for seconds.
+// Returns how many, and the nearest of them.
+int container_watchers(Object* container, const std::vector<WorldEntry>& critters, Object** nearest)
+{
+    int count = 0;
+    int best = 0;
+    *nearest = NULL;
+
+    for (size_t index = 0; index < critters.size(); index++) {
+        Object* critter = critters[index].obj;
+        if (critter_is_dead(critter) || isPartyMember(critter) || critter->sid == -1) {
+            continue;
+        }
+        if (critter_body_type(critter) != BODY_TYPE_BIPED || (critter->data.critter.combat.results & DAM_KNOCKED_OUT) != 0) {
+            continue;
+        }
+
+        int dist = obj_dist(critter, container);
+        if (dist > stat_level(critter, STAT_PERCEPTION) * 5) {
+            continue;
+        }
+
+        bool sees = false;
+        for (int rotation = 0; rotation < ROTATION_COUNT && !sees; rotation++) {
+            int tile = tile_num_in_direction(container->tile, rotation, 1);
+            if (tile == container->tile) {
+                continue;
+            }
+
+            Object* standing = obj_blocking_at(obj_dude, tile, container->elevation);
+            if (standing == critter) {
+                sees = true;
+            } else if (standing == NULL) {
+                Object* obstacle = NULL;
+                make_straight_path(critter, critter->tile, tile, NULL, &obstacle, 16);
+                sees = obstacle == NULL || obstacle == obj_dude;
+            }
+        }
+
+        if (sees) {
+            if (count == 0 || dist < best) {
+                best = dist;
+                *nearest = critter;
+            }
+            count++;
+        }
+    }
+
+    return count;
+}
+
 std::string area_label(int areaIndex)
 {
     if (areaIndex < 0 || areaIndex >= (int)g_areas.size()) {
@@ -2195,6 +2282,21 @@ void write_world(JsonWriter& w, const Request& request)
         } else if (things[index].kind == "container") {
             w.kbool("locked", obj_is_locked(obj));
             w.kint("items", obj->data.inventory.length);
+            // A container that runs a script is somebody's: the script tells
+            // the people of the place when it is touched, and in some places
+            // those who see it attack at once, with no warning first.
+            std::string script = object_script_name(obj);
+            if (!script.empty()) {
+                Object* watcher = NULL;
+                int watchers = container_watchers(obj, critters, &watcher);
+                w.kstr("script", script);
+                w.kint("watchers", watchers);
+                if (watcher != NULL) {
+                    w.kint("watcher", handle_of(watcher));
+                    w.kstr("watcher_name", safe_name(watcher));
+                    w.kint("watcher_dist", obj_dist(watcher, obj));
+                }
+            }
         } else if (things[index].kind == "stairs") {
             int builtTile = obj->data.scenery.stairs.destinationBuiltTile;
             int destMap = obj->data.scenery.stairs.destinationMap;

@@ -1,3 +1,5 @@
+#include <string.h>
+
 #include "plib/gnw/svga.h"
 
 #include "plib/gnw/gnw.h"
@@ -102,7 +104,16 @@ bool svga_init(VideoOptions* video_options)
         return false;
     }
 
-    Uint32 windowFlags = SDL_WINDOW_OPENGL | SDL_WINDOW_ALLOW_HIGHDPI;
+    // CE (agent): with SDL_VIDEODRIVER=dummy the game runs with no window at
+    // all, for tests that must not show up on anybody's screen. That driver
+    // has no OpenGL: the picture is drawn in memory instead.
+    const char* videoDriver = SDL_GetCurrentVideoDriver();
+    bool windowless = videoDriver != NULL && strcmp(videoDriver, "dummy") == 0;
+    if (windowless) {
+        SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
+    }
+
+    Uint32 windowFlags = (windowless ? 0 : SDL_WINDOW_OPENGL) | SDL_WINDOW_ALLOW_HIGHDPI;
 
     if (video_options->fullscreen) {
         windowFlags |= SDL_WINDOW_FULLSCREEN;
