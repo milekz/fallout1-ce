@@ -58,7 +58,7 @@ How the game is run for you:
 - go_to opens unlocked doors on the way by itself; locked doors need use_skill lockpick or a key.
 - Saving is done by code, the way a careful person does it: at a place seen for the first time, after a quest or a new level, before a doubtful fight or a theft, and every now and then. A few saves are kept (SAVED GAMES). Do not ask the pilot to save as a routine. After a disaster advise load_game; when the latest save leads straight back into the same trouble, load_game with back=1 takes an older one.
 - When many actions in a row bring no progress, a stronger model is consulted once. Its advice then appears as A STRONGER MODEL WAS CONSULTED: build on it instead of returning to what was failing.
-- Getting stronger: experience comes from quests far more than from fights, and a weak character dies on the road. In every town take every quest you can find and finish each one that is possible at your level before moving on; ask people for work and follow their leads. Explore a town fully: every map of it, every area, every person with a name, every container that is not somebody's shop stock (TOWN CHECKLIST shows what is left). Leave something undone only when it is too dangerous for now or truly out of reach, and put it in notes to come back to. Do not start a long journey while that list is long.
+- Getting stronger: experience comes from quests and from fights that cost nothing, and a weak character dies on the road. EASY FIGHTS HERE lists opponents on this map that the safety check rates as all but riskless, with the experience they give: take every one of them with request_fight before leaving the map (code fights weak enemies hand to hand to save ammunition, and searches the bodies). An older lesson that says to avoid such creatures was written without these numbers: the list wins. Never start a fight the check doubts just for the experience. In every town take every quest you can find and finish each one that is possible at your level before moving on; ask people for work and follow their leads. Explore a town fully: every map of it, every area, every person with a name, every container that is not somebody's shop stock (TOWN CHECKLIST shows what is left). Leave something undone only when it is too dangerous for now or truly out of reach, and put it in notes to come back to. Do not start a long journey while that list is long.
 - The road: random encounters cannot be refused and the safety check does not apply to them. NOT FIT FOR THE ROAD lists what is missing (stimpaks, ammunition, health); fix it in town before travelling. travel_to refuses once when the character is not fit; asking again accepts the risk. In a fight that is going badly code runs for the nearest way off the map on its own.
 - Game time matters: healing and travel cost hours and days, and the water deadline is counted in days.
 - Some towns do not allow drawn weapons: have the pilot holster the weapon before entering or talking to guards.
@@ -79,6 +79,7 @@ Rules:
 - On the pickpocket screen take one kind of item per call and close the screen when done.
 - If an action failed, do not repeat it unchanged.
 - Do not save as a routine: code saves at sensible moments (see SAVED GAMES). save_game is for a moment you judge special.
+- EASY FIGHTS HERE are free experience: take them with request_fight unless the strategist says otherwise.
 - In a town work through TOWN CHECKLIST (open quests, people not spoken to, places not entered) rather than leaving early: quests are where experience comes from.
 - Act on the LESSONS listed in the state: they are conclusions from earlier fights and games.
 - At the start of a new game you may take a ready-made character or build your own with create_character; follow the strategist's advice on which.
@@ -496,6 +497,14 @@ class Run:
             parts.append("CURRENT PLAN:\n" + "\n".join("  - " + line for line in self.state["plan"]))
         if self.state["notes"]:
             parts.append("NOTES:\n" + "\n".join("  - " + line for line in self.state["notes"]))
+
+        if (self.cfg.get("easy_fights") or {}).get("enabled", True):
+            easy = combat.easy_fights(obs, self.cfg["combat"])
+            if easy:
+                parts.append("EASY FIGHTS HERE (the safety check sees next to no risk: free experience, take them with request_fight):\n" + "\n".join(
+                    "  #%d %s%s, %d hexes %s: win %d%%, death %d%%, %d XP" % (
+                        fight["id"], fight["name"], " and %d more nearby (%s)" % (fight["count"] - 1, ", ".join(fight["names"])) if fight["count"] > 1 else "",
+                        fight["dist"], fight["dir"], round(fight["win"] * 100), round(fight["death"] * 100), fight["xp"]) for fight in easy))
 
         checklist = self.town_checklist(obs)
         if checklist:

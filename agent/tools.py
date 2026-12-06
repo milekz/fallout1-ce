@@ -849,6 +849,14 @@ def request_fight(target_id, reason, ctx):
     if saves is not None and saves.doubtful(win):
         saves.before_risk("before a doubtful fight with %s (win %d%%)" % (target["name"], round(win * 100)), obs)
 
+    # A weak opponent is not worth ammunition: when the fight is as good as
+    # won hand to hand, it is opened and fought that way.
+    if cfg.get("save_ammo", True) and weapon.get("ranged"):
+        hand_win, hand_death, hand_weapon = combat.estimate(obs, opponents, trials=200, melee_only=True)
+        if hand_win >= float(cfg.get("save_ammo_win", 0.95)) and hand_death <= float(cfg.get("save_ammo_death", 0.02)):
+            log("    bramka walki: slaby przeciwnik - bez strzelania, %s wystarczy (wygrana %d%%)" % (hand_weapon["name"], round(hand_win * 100)))
+            weapon = hand_weapon
+
     # Free before the fight starts: the right weapon in hand.
     holding = (obs["player"].get("attack") or {}).get("with", "unarmed")
     if weapon["pid"] is not None and weapon["name"] != holding:
@@ -856,8 +864,8 @@ def request_fight(target_id, reason, ctx):
     elif weapon["pid"] is None and holding != "unarmed":
         bridge.call("unequip")
 
-    # Close in until the first attack is possible.
-    for _ in range(4):
+    # Close in until the first attack is possible (a long way is walked in legs).
+    for _ in range(12):
         current = bridge.observe(map=False)
         if current["mode"] != "map":
             break

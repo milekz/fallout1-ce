@@ -14,7 +14,7 @@ OPPOSITE = {"N": "S", "NE": "SW", "E": "W", "SE": "NW", "S": "N", "SW": "NE", "W
 CRIT_BONUS = {"eyes": 60, "head": 40, "groin": 30, "arms": 30, "legs": 20, "torso": 0}
 
 # What the combat code remembers within one fight.
-_fight = {"flares": set(), "sidesteps": 0, "swaps": 0, "flee": False, "good_turns": 0, "odds_turn": None, "odds_said": False}
+_fight = {"flares": set(), "sidesteps": 0, "swaps": 0, "flee": False, "good_turns": 0, "odds_turn": None, "odds_said": False, "melee_only": False}
 
 
 def new_fight():
@@ -25,6 +25,7 @@ def new_fight():
     _fight["good_turns"] = 0   # turns in a row with good odds while running
     _fight["odds_turn"] = None  # the turn in which the odds were last weighed
     _fight["odds_said"] = False
+    _fight["melee_only"] = False  # weak enemies: no ammunition spent on them
 
 
 def _attacks_per_turn(ap, cost):
@@ -78,6 +79,40 @@ def scored_weapons(player, enemies_far, ranged_bias=1.6):
 
 def best_weapon(player, enemies_far, ranged_bias=1.6):
     return max(scored_weapons(player, enemies_far, ranged_bias), key=lambda option: option["score"])
+
+
+def easy_fights(obs, cfg, limit=6):
+    """Fights on this map that cost next to nothing: free experience.
+
+    Looks at creatures that belong to nobody (those already hostile, and
+    animals and monsters that are not on the side of anybody one can talk to),
+    weighs a fight against each with whoever would join it, and returns those
+    the character is almost sure to win unhurt."""
+    if not obs.get("in_game") or obs.get("mode") != "map" or (obs.get("combat") or {}).get("active"):
+        return []
+    alive = [critter for critter in obs.get("critters", []) if not critter.get("dead") and not critter.get("party_member")]
+    neighbours = set(critter.get("team") for critter in alive if critter.get("can_talk") and not critter.get("hostile"))
+    radius = int(cfg.get("fight_join_radius", 12))
+    need_win = float(cfg.get("easy_win", 0.9))
+    max_death = float(cfg.get("easy_death", 0.03))
+    found = []
+    counted = set()
+    for critter in sorted(alive, key=lambda critter: critter["dist"]):
+        if critter["id"] in counted:
+            continue
+        if not critter.get("hostile") and (critter.get("can_talk") or critter.get("team") in neighbours):
+            continue  # somebody's neighbour, guard or animal: not for the taking
+        group = [other for other in alive if other.get("team") == critter.get("team")
+                 and (other["id"] == critter["id"] or abs(other["dist"] - critter["dist"]) <= radius and other["dist"] <= critter["dist"] + radius)]
+        counted.update(other["id"] for other in group)
+        win, death, _weapon = estimate(obs, group, trials=120)
+        if win >= need_win and death <= max_death:
+            found.append({"id": critter["id"], "name": critter["name"], "dist": critter["dist"], "dir": critter.get("dir", "?"), "count": len(group),
+                          "names": sorted(set(other["name"] for other in group)), "hp": sum(other.get("hp", 0) for other in group),
+                          "xp": sum(other.get("xp", 0) for other in group), "win": win, "death": death})
+        if len(found) >= limit:
+            break
+    return found
 
 
 def road_problems(obs, cfg):
@@ -222,18 +257,22 @@ def companion_arms(critter):
     return best
 
 
-def estimate(obs, opponents, rounds=40, trials=400, seed=None):
+def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False):
     """Monte Carlo guess of how a fight against `opponents` would end.
 
     Returns (chance_to_win, chance_to_die, weapon). It is a rough model:
     every enemy closes in within a round, the character keeps using its best
     weapon and drinks stimpaks when badly hurt, companions fight along and
-    draw their share of the enemy's attacks."""
+    draw their share of the enemy's attacks. With `melee_only` the fight is
+    weighed as fought hand to hand, with no ammunition spent."""
     rng = random.Random(seed)
     player = obs["player"]
     friends = companions(obs)
     far = any(critter["dist"] > 2 for critter in opponents)
-    weapon = best_weapon(player, far)
+    if melee_only:
+        weapon = max((option for option in scored_weapons(player, False) if not option["ranged"]), key=lambda option: option["score"])
+    else:
+        weapon = best_weapon(player, far)
     ap = player.get("ap_max", 6)
     stimpaks = sum(item["qty"] for item in player.get("inventory", []) if item["pid"] in STIMPAK_PIDS)
 
@@ -368,6 +407,17 @@ def play_turn(bridge, cfg, log):
                 _fight["odds_said"] = True
                 log("    walka: ocena szans: wygrana %d%%, smierc %d%% (wrogow: %d%s)" % (
                     round(win * 100), round(death * 100), len(hostiles), ", dolaczy zapewne %d" % len(joining) if joining else ""))
+                # Weak enemies are not worth ammunition: when the fight is as
+                # good as won hand to hand, the gun stays out of it.
+                if cfg.get("save_ammo", True) and any(option["ranged"] for option in weapon_options(player) if option["usable"] and option["pid"] is not None):
+                    hand_win, hand_death, hand_weapon = estimate(obs, hostiles + joining, trials=150, melee_only=True)
+                    if hand_win >= float(cfg.get("save_ammo_win", 0.95)) and hand_death <= float(cfg.get("save_ammo_death", 0.02)):
+                        _fight["melee_only"] = True
+                        log("    walka: slaby przeciwnik - bez strzelania, %s wystarczy (wygrana %d%%, smierc %d%%)" % (
+                            hand_weapon["name"], round(hand_win * 100), round(hand_death * 100)))
+            elif _fight["melee_only"] and player["hp"] < player["max_hp"] * 0.6:
+                _fight["melee_only"] = False
+                log("    walka: robi sie groznie - bron palna wraca do gry")
             if _fight["flee"]:
                 # Once running, turn round only for a clearly better fight,
                 # and one that looks so two turns in a row: who is counted
@@ -434,6 +484,8 @@ def play_turn(bridge, cfg, log):
         # reason to swap a knife for a pistol and back every turn.
         far = all(critter["dist"] > 2 for critter in hostiles)
         options = scored_weapons(player, far, float(cfg.get("ranged_bias", 1.6)))
+        if _fight["melee_only"]:
+            options = [option for option in options if not option["ranged"]] or options
         weapon = max(options, key=lambda option: option["score"])
         wanted = weapon["name"] if weapon["pid"] is not None else "unarmed"
         if wanted != holding and ap >= 2 + weapon["ap"]:

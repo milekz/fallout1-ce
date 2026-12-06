@@ -2096,6 +2096,8 @@ void write_world(JsonWriter& w, const Request& request)
             w.kint("hp", critter_get_hits(obj));
             w.kint("max_hp", stat_level(obj, STAT_MAXIMUM_HIT_POINTS));
             w.kint("team", obj->data.critter.combat.team);
+            // Experience for killing it.
+            w.kint("xp", critter_kill_exps(obj));
             w.kbool("can_talk", obj_action_can_talk_to(obj) && critter_body_type(obj) == BODY_TYPE_BIPED);
             if (isPartyMember(obj)) {
                 w.kbool("party_member", true);

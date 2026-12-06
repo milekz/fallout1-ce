@@ -135,6 +135,10 @@
     "enabled": true,
     "comment": "Shows the models what is left in the town they are in: open quests, parts of the town and areas of the map not visited in this game, people not spoken to, containers with something inside."
   },
+  "easy_fights": {
+    "enabled": true,
+    "comment": "Shows the models the fights on the current map that cost next to nothing, with the experience they give."
+  },
   "strategist_every": 4,
   "history_length": 10,
   "combat": {
@@ -154,7 +158,12 @@
     "flee_return_win": 0.7,
     "weapon_switch_gain": 1.2,
     "weapon_switches": 2,
-    "comment": "aimed_shots: code aims at body parts when that deals more damage; aim_min_to_hit: the lowest chance to hit for an aimed shot; crit_value: how much more a critical hit is worth; burst: auto or never (a burst is never fired when a companion or a bystander stands in the spray). flee: at the start of each of its turns code weighs the odds, also in a fight it did not ask for, and when dying is likelier than winning and at least flee_death_chance it runs for the nearest way off the map; it turns back only when winning reaches flee_return_win. weapon_switch_gain: the weapon in hand is changed mid-fight only when another is this many times better (or the one in hand cannot be used), at most weapon_switches times a fight."
+    "easy_win": 0.9,
+    "easy_death": 0.03,
+    "save_ammo": true,
+    "save_ammo_win": 0.95,
+    "save_ammo_death": 0.02,
+    "comment": "aimed_shots: code aims at body parts when that deals more damage; aim_min_to_hit: the lowest chance to hit for an aimed shot; crit_value: how much more a critical hit is worth; burst: auto or never (a burst is never fired when a companion or a bystander stands in the spray). flee: at the start of each of its turns code weighs the odds, also in a fight it did not ask for, and when dying is likelier than winning and at least flee_death_chance it runs for the nearest way off the map; it turns back only when winning reaches flee_return_win. weapon_switch_gain: the weapon in hand is changed mid-fight only when another is this many times better (or the one in hand cannot be used), at most weapon_switches times a fight. easy_win, easy_death: a fight counts as easy (free experience, listed for the models) when the check gives at least this chance of winning and at most this chance of dying. save_ammo: against enemies that can be beaten hand to hand with at least save_ammo_win and at most save_ammo_death, no gun is used."
   },
   "loop_guard": {
     "warn_after": 5
