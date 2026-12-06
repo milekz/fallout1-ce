@@ -465,6 +465,17 @@ class Run:
             lines.append(text)
         return lines
 
+    @staticmethod
+    def place_name(obs):
+        """A short name of where the character is: the districts of a town
+        share the town's name, so the map's own name goes with it."""
+        game_map = obs.get("map") or {}
+        if not game_map:
+            return obs.get("mode", "?")
+        base = os.path.splitext(str(game_map.get("file", "")))[0].upper()
+        name = game_map.get("name") or base
+        return "%s (%s)" % (name, base) if base and base.lower() != name.lower() else name
+
     def digest(self, length=60):
         """The last actions boiled down, so that going round in circles shows:
         where the character has been, what it did how often, what it got."""
@@ -488,7 +499,10 @@ class Run:
                  if effect.startswith(("XP +", "LEVEL UP", "NEW QUEST", "QUEST DONE", "caps ", "gained "))]
         same = {}
         for entry in entries:
-            same[entry["action"]] = same.get(entry["action"], 0) + 1
+            # Answers in a conversation and closing a screen look alike
+            # without being the same thing twice.
+            if entry["action"].split("(", 1)[0] not in ("say", "stop_trading", "barter", "close_screen", "press_key", "confirm", "cancel"):
+                same[entry["action"]] = same.get(entry["action"], 0) + 1
         repeated = sorted(((count, action) for action, count in same.items() if count >= 3), reverse=True)[:5]
         lines = ["THE LAST %d ACTIONS IN SHORT (decisions %d to %d):" % (len(entries), entries[0]["step"], entries[-1]["step"])]
         if trail:
@@ -1611,7 +1625,7 @@ class Run:
 
         self.state["step"] += 1
         entry = {"step": self.state["step"], "mode": obs["mode"], "action": action_text, "result": outcome.text[:500], "effects": [], "ok": outcome.ok,
-                 "why": thought[:160], "place": (obs.get("map") or {}).get("name") or (obs.get("map") or {}).get("file") or obs["mode"]}
+                 "why": thought[:160], "place": self.place_name(obs)}
         if dialog_choice:
             entry["dialog_choice"] = dialog_choice
         self.state["history"].append(entry)
