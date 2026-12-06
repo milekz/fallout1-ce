@@ -1618,6 +1618,13 @@ void write_player(JsonWriter& w, bool full)
         w.key("armor");
         if (armor != NULL) w.vstr(object_name(armor)); else w.vnull();
 
+        if (getenv("FALLOUT_AGENT_DEBUG") != NULL) {
+            // Testing aid: which weapon the character's picture is drawn with.
+            w.kint("stance", (dude->fid & 0xF000) >> 12);
+            w.kint("fid_anim", (dude->fid & 0xFF0000) >> 16);
+            w.kint("anim_busy", anim_busy(dude));
+        }
+
         int hitMode;
         bool aiming;
         if (intface_get_attack(&hitMode, &aiming) != -1) {
@@ -1625,6 +1632,9 @@ void write_player(JsonWriter& w, bool full)
             w.key("attack");
             w.beginObject();
             w.kstr("with", weapon != NULL ? object_name(weapon) : "unarmed");
+            if (getenv("FALLOUT_AGENT_DEBUG") != NULL && weapon != NULL) {
+                w.kint("weapon_stance", item_w_anim_code(weapon));
+            }
             w.kint("hit_mode", hitMode);
             w.kbool("aimed", aiming);
             w.kint("ap_cost", item_w_mp_cost(dude, hitMode, aiming));
@@ -3365,6 +3375,38 @@ void examine_sink(char* string)
     }
 }
 
+// The picture of the character has to hold what the character holds. A
+// change of weapon that is cut short (an enemy starts the fight while the old
+// weapon is being put away) leaves the picture with the old one, and the game
+// then drops every attack without a word: it has no frames of, say, a knife
+// thrust made from a pistol stance.
+void sync_stance()
+{
+    Object* dude = obj_dude;
+    if (dude == NULL || anim_busy(dude) != 0 || critter_is_prone(dude)) {
+        return;
+    }
+    if (FID_TYPE(dude->fid) != OBJ_TYPE_CRITTER || ((dude->fid & 0xFF0000) >> 16) != ANIM_STAND) {
+        return;
+    }
+
+    Object* held = intface_is_item_right_hand() != 0 ? inven_right_hand(dude) : inven_left_hand(dude);
+    int wanted = held != NULL && item_get_type(held) == ITEM_TYPE_WEAPON ? item_w_anim_code(held) : 0;
+    if (((dude->fid & 0xF000) >> 12) == wanted) {
+        return;
+    }
+
+    int fid = art_id(OBJ_TYPE_CRITTER, dude->fid & 0xFFF, ANIM_STAND, wanted, dude->rotation + 1);
+    if (!art_exists(fid)) {
+        return;
+    }
+
+    Rect rect;
+    if (obj_change_fid(dude, fid, &rect) == 0) {
+        tile_refresh_rect(&rect, dude->elevation);
+    }
+}
+
 void execute_world(const Request& request)
 {
     std::string cmd = request.str("cmd");
@@ -3375,6 +3417,8 @@ void execute_world(const Request& request)
         fail_action(error);
         return;
     }
+
+    sync_stance();
 
     Object* target = NULL;
     if (request.has("obj")) {
@@ -3805,7 +3849,14 @@ void execute_world(const Request& request)
         }
 
         // May not return until the whole fight is over (when it starts one).
+        bool fighting = isInCombat();
+        int pointsBefore = dude->data.critter.combat.ap;
         combat_attack_this(target);
+        // The game says nothing when it cannot put an attack in motion; an
+        // attack that was made has cost action points by now.
+        if (fighting && isInCombat() && dude->data.critter.combat.ap == pointsBefore && anim_busy(dude) == 0) {
+            fail_action("the game dropped the attack: nothing happened and no action points were spent");
+        }
         return;
     } else {
         fail_action("unknown command");

@@ -498,6 +498,11 @@ def walk(ctx, target, target_area):
             step = bridge.call("move_to", obj=door["id"])
             if not step.get("ok") or (step.get("info") or {}).get("arrived", True) or step.get("mode") != "map":
                 break
+        if step.get("mode") != "map":
+            # A fight or a conversation began on the way to the door: the door
+            # has nothing to do with it and is not touched.
+            answer = step
+            break
         step = bridge.call("use", obj=door["id"])
         if not step.get("ok"):
             return Outcome(False, "FAILED: could not open door #%d %s on the way: %s" % (door["id"], door["name"], step.get("error", "?")))
@@ -507,7 +512,10 @@ def walk(ctx, target, target_area):
             return Outcome(False, "FAILED: door #%d %s on the way does not open by hand. Game says: %s" % (door["id"], door["name"], said))
         opened.append("#%d %s" % (door["id"], door["name"]))
     text = _answer_text(answer)
-    if answer.get("ok") and not (answer.get("info") or {}).get("arrived", True):
+    if answer.get("mode") not in (None, "map") and not (answer.get("info") or {}).get("arrived", True):
+        said = " / ".join((answer.get("messages") or [])[-6:])
+        text = "INTERRUPTED on the way: the walk did not finish, the screen is now '%s'%s" % (answer["mode"], ". Game says: " + said if said else "")
+    elif answer.get("ok") and not (answer.get("info") or {}).get("arrived", True):
         text = "still on the way (%s hexes left); call go_to again" % (answer.get("info") or {}).get("remaining", "?")
     elif not answer.get("ok") and "no path" in answer.get("error", "") and "standing in the way" not in answer.get("error", "") and target_area is not None:
         # Say why, so that the same way is not tried over and over.

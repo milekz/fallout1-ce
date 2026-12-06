@@ -15,7 +15,8 @@ COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 CRIT_BONUS = {"eyes": 60, "head": 40, "groin": 30, "arms": 30, "legs": 20, "torso": 0}
 
 # What the combat code remembers within one fight.
-_fight = {"flares": set(), "sidesteps": 0, "swaps": 0, "flee": False, "good_turns": 0, "odds_turn": None, "odds_said": False, "melee_only": False}
+_fight = {"flares": set(), "sidesteps": 0, "swaps": 0, "flee": False, "good_turns": 0, "odds_turn": None, "odds_said": False, "melee_only": False,
+          "dropped": 0}
 
 
 _asked_for = {"next": False}
@@ -37,6 +38,7 @@ def new_fight():
     _fight["odds_turn"] = None  # the turn in which the odds were last weighed
     _fight["odds_said"] = False
     _fight["melee_only"] = False  # weak enemies: no ammunition spent on them
+    _fight["dropped"] = 0      # attacks the game did not carry out
 
 
 def _attacks_per_turn(ap, cost):
@@ -565,9 +567,21 @@ def play_turn(bridge, cfg, log):
                 how["mode"] = plan["mode"]
             if plan.get("aim"):
                 how["aim"] = plan["aim"]
-            if not act("attack", obj=target["id"], **how).get("ok"):
+            answer = act("attack", obj=target["id"], **how)
+            if not answer.get("ok"):
+                # An attack the game will not carry out is not tried turn
+                # after turn while the enemy bites: the second time, out.
+                if "dropped the attack" in answer.get("error", ""):
+                    _fight["dropped"] += 1
+                    if _fight["dropped"] >= 2 and not _fight["flee"]:
+                        _fight["flee"] = True
+                        _fight["good_turns"] = -10 ** 6  # never turn back in this one
+                        log("    walka: gra nie wykonuje atakow - ucieczka do wyjscia z mapy")
+                        done.append("the game does not carry out the attacks: running for the way off the map")
+                        continue
                 act("end_turn")
                 break
+            _fight["dropped"] = 0
             continue
 
         # 8. No good shot: get closer if that can help, otherwise hold fire.
