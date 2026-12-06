@@ -381,14 +381,16 @@ def execute(name, args, ctx):
     if name == "rest":
         return rest(args, ctx)
 
+    if name in ("save_game", "load_game") and ctx.get("saves") is None:
+        # No keeper of saves at hand: still never the game's default slot,
+        # which may hold somebody's game, but the first one set aside for us.
+        slots = (cfg.get("saves") or {}).get("slots") or [cfg.get("save_slot", 9)]
+        return call("save" if name == "save_game" else "load", slot=int(slots[0]))
+
     if name == "save_game":
-        if ctx.get("saves") is None:
-            return call("save")
         return Outcome(*ctx["saves"].by_model(obs))
 
     if name == "load_game":
-        if ctx.get("saves") is None:
-            return call("load")
         return Outcome(*ctx["saves"].load(need_int("back") or 0))
 
     if name == "write_note":
