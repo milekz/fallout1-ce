@@ -292,10 +292,24 @@ class Run:
 
     def ask_strategist(self, obs, reason):
         system = STRATEGIST_SYSTEM.replace("LANGUAGE", self.language)
-        user = self.context_text(obs, for_pilot=False) + "\n\nWhy you are asked now: " + reason
+        user = (self.context_text(obs, for_pilot=False) + "\n\nWhy you are asked now: " + reason
+                + "\n\nAnswer with the JSON object only; write its texts in %s." % self.language)
         reply = self.strategist.chat(system, user, json_mode=True, images=self.frame("strategist"))
         data = llm.extract_json(reply.text) or {}
         advice = str(data.get("advice") or reply.text.strip()[:600] or "").strip()
+        if not advice:
+            # Thinking can eat the whole answer budget and leave nothing. Ask
+            # once more, briefly; failing that, the previous advice stands.
+            self.log("STRATEG (%s, %.1fs): pusta odpowiedz (zakonczenie: %s, %d tokenow) - pytam ponownie" % (
+                self.strategist.model, reply.seconds, reply.finish, reply.tokens_out), "cyan")
+            reply = self.strategist.chat(system, user + "\nBe brief: decide quickly and keep every text short.", json_mode=True)
+            data = llm.extract_json(reply.text) or {}
+            advice = str(data.get("advice") or reply.text.strip()[:600] or "").strip()
+        if not advice:
+            self.log("STRATEG: znowu brak odpowiedzi - zostaje poprzednia rada", "cyan")
+            self.journal.record({"type": "strategist", "step": self.state["step"], "reason": reason, "failed": True, "advice": self.state["advice"],
+                                 "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out, "seconds": round(reply.seconds, 2)})
+            return
         if isinstance(data.get("plan"), list):
             self.state["plan"] = [str(line)[:200] for line in data["plan"][:6]]
         if isinstance(data.get("notes"), list):

@@ -369,9 +369,15 @@ def effects(prev, cur, gvar_names=None):
             if a["special"][key] != b["special"].get(key):
                 out.append("%s %d -> %d" % (key, a["special"][key], b["special"].get(key, 0)))
 
+        # While somebody's pockets are open the game puts aside what the
+        # character holds and wears: that is not a loss, and not a gain after.
+        aside = (prev["mode"] == "loot") != (cur["mode"] == "loot")
+
         def bag(player):
             counts = {}
             for item in player.get("inventory", []):
+                if aside and item.get("equipped"):
+                    continue
                 counts[item["name"]] = counts.get(item["name"], 0) + item["qty"]
             return counts
 
@@ -383,7 +389,7 @@ def effects(prev, cur, gvar_names=None):
             elif delta < 0:
                 out.append("lost %dx %s" % (-delta, name))
         for key in ("left_hand", "right_hand", "armor"):
-            if a.get(key) != b.get(key):
+            if a.get(key) != b.get(key) and not aside:
                 out.append("%s: %s -> %s" % (key.replace("_", " "), a.get(key) or "empty", b.get(key) or "empty"))
         if a.get("injuries") != b.get("injuries"):
             out.append("injuries now: %s" % (", ".join(b.get("injuries") or []) or "none"))

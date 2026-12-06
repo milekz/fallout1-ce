@@ -3897,6 +3897,25 @@ void handle_request(const Request& request)
         return;
     }
 
+    if (cmd == "debug_hp") {
+        // Testing aid: sets the character's hit points (to stage a death).
+        if (getenv("FALLOUT_AGENT_DEBUG") == NULL || !in_game()) {
+            send_error(id, "not available");
+            return;
+        }
+        int wanted = request.num("hp", 1);
+        critter_adjust_hits(obj_dude, wanted - critter_get_hits(obj_dude));
+        intface_update_hit_points(false);
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kint("hp", critter_get_hits(obj_dude));
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
     if (cmd == "debug_place") {
         // Testing aid: puts a critter on a hex (to stage a blocked doorway).
         Object* critter = in_game() ? object_from_handle(request.num("obj", -1)) : NULL;
