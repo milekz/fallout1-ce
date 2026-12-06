@@ -4,6 +4,8 @@ Fallout Community Edition is a fully working re-implementation of Fallout, with 
 
 There is also [Fallout 2 Community Edition](https://github.com/alexbatalov/fallout2-ce).
 
+> **This branch (`llm-players`)** adds a way for language models to play the game: a remote-control bridge inside the engine and a Python program in which one model advises and another one acts. See [LLM players](#llm-players). Everything else is the original project.
+
 ## Installation
 
 You must own the game to play. Purchase your copy on [GOG](https://www.gog.com/game/fallout) or [Steam](https://store.steampowered.com/app/38400). Download latest [release](https://github.com/alexbatalov/fallout1-ce/releases) or build from source. You can also check latest [debug](https://github.com/alexbatalov/fallout1-ce/actions) build intended for testers.
@@ -101,6 +103,195 @@ Recommendations:
 - **Mobile phones**: Set height to 480, calculate width according to your device screen (aspect) ratio, for example Samsung S21 is 20:9 device, so the width should be 480 * 20 / 9 = 1067.
 
 In time this stuff will receive in-game interface, right now you have to do it manually.
+
+## LLM players
+
+Two language models play Fallout together. The **strategist** reads the situation and gives advice; the **pilot** follows it by calling one tool per decision (walk there, talk to him, pick this dialog line). Code does everything that needs precision or speed: it finds routes, opens doors, plays combat turns, spends skill points. The game is frozen whenever a model is thinking, so slow models are not at a disadvantage.
+
+By default the models never look at the screen. What they know is read straight from the engine: the character, the inventory, every creature and object on the map with distances and hit chances, the rooms of the map and how doors connect them, dialog options with their requirements, a merchant's goods and prices.
+
+```
+ strategist model            pilot model
+   (advice, plan)           (one tool call)
+         \                      /
+          agent/play.py  ---------------  journal, notes, bestiary, map memory
+                |
+        JSON lines over TCP (127.0.0.1)
+                |
+   src/game/agent_bridge.cc  inside the game: observes, pauses, executes
+```
+
+### Requirements
+
+- macOS. This has been developed and run on Apple Silicon only. The bridge is compiled out on Windows. On Linux it should compile, but the launcher in `agent/bridge.py` expects the macOS application bundle, and nothing has been tried there.
+- Your own copy of Fallout (see [Installation](#installation)), CMake and Ninja to build, and `innoextract` if you start from the GOG installer.
+- Python 3. The player uses the standard library only.
+- An API key for the models. The default configuration uses [Verda Inference](https://inference.verda.com), which serves an OpenAI-compatible API.
+
+### Setup
+
+1. Put the game data into `game/`, so that `game/MASTER.DAT`, `game/CRITTER.DAT` and `game/DATA` exist. From the GOG installer:
+
+   ```console
+   $ brew install innoextract
+   $ innoextract --gog -d game setup_fallout_*.exe
+   ```
+
+2. Build the game and copy the application next to the data. `./start.sh` does both when `game/` has no application yet, and then starts the game for a human player.
+
+   ```console
+   $ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+       "-DCMAKE_CXX_FLAGS=-ftrivial-auto-var-init=zero -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks"
+   $ cmake --build build
+   $ cp -R "build/Fallout Community Edition.app" game/
+   ```
+
+   The extra compiler flags matter. The engine is decompiled code and in places relies on behaviour that current compilers treat as undefined. One such place crashed the game in combat when built with Apple clang 21; that one is fixed, and the flags guard against others. `CMAKE_POLICY_VERSION_MINIMUM` is needed with CMake 4.
+
+3. Save the API key in `agent/.verda-key` (the file is ignored by git), or set `VERDA_INFERENCE_API_KEY`.
+
+4. Optional but recommended: build the offline knowledge base. It takes a few minutes.
+
+   ```console
+   $ python3 agent/knowledge_build.py
+   ```
+
+   This writes `agent/knowledge/dialogs.json` (for every dialog option in the game: what it requires and what the script behind it may do, found by reading the script bytecode) and `agent/knowledge/maps.json` (an atlas: where the exits of each map lead, who lives there, what is locked). The models get both as part of the situation.
+
+### Playing
+
+```console
+$ ./play-ai.sh                      # new game, plays until stopped
+$ ./play-ai.sh --steps 50           # stop after 50 decisions
+$ ./play-ai.sh --resume agent/runs/20261206-085515
+```
+
+The program starts the game itself, prints where the log is, and plays. Press Ctrl+C in that terminal to stop: the game is saved (when the character stands on a map and is not fighting) and the run can be continued later with `--resume`. While the models play, the keyboard and mouse in the game window are ignored, the intro movies are skipped, and the game keeps running when its window is not in front.
+
+| Option | Meaning |
+|---|---|
+| `--steps N` | Stop after N decisions of the pilot. Default: no limit. |
+| `--resume RUN_DIR` | Continue an earlier run: its notes, plan, counters and saved game. |
+| `--strategist-model NAME`, `--pilot-model NAME` | Which model plays which role (see [Models](#models-and-switching-them-during-a-game)). |
+| `--combat code\|model` | Who plays combat turns. Default `code`. |
+| `--strategist off` | The pilot plays alone. |
+| `--strategist-every N` | Ask the strategist at least every N actions. |
+| `--screenshots none\|pilot\|strategist\|both` | Also send a picture of the screen. Default `none`; slow, and never used in combat. |
+| `--frames` | Save a PNG of the screen at every step. |
+| `--no-ascii-map` | Leave the text map of the surroundings out of the situation. |
+| `--attach`, `--keep-game`, `--port` | Connect to a game that is already running in agent mode; leave the game running at the end; bridge port (default 47113). |
+| `--config FILE` | Another configuration file instead of `agent/config.json`. |
+
+Do not run two games from the same `game/` folder at once. The engine keeps the state of every visited map as a file in `game/DATA/MAPS`, and a second game there overwrites the files of the first. `knowledge_build.py` avoids this by starting its game in a throwaway folder with its own copy of the application.
+
+### Following a run
+
+Every run gets a folder `agent/runs/<date-time>/`:
+
+| File | Content |
+|---|---|
+| `decisions.log` | The readable log: every question to the strategist, every decision of the pilot, the result and its effects. `agent/runs/latest.log` always points at the newest one. |
+| `journal.jsonl` | The same as data, one JSON object per line, with model names, token counts and seconds. |
+| `state.json` | Plan, notes, recent history and counters; what `--resume` continues from. |
+| `game.log` | Output of the game process. |
+
+The log labels are in Polish: `STRATEG` strategist, `POSTAC` pilot, `akcja` action, `wynik` result, `skutki` effects, `WALKA` combat, `bramka walki` the check before a fight, `AWANS` level-up, `ZMIANA MODELU` model change, `BEZPIECZNIK` loop guard, `KONIEC` end. The language the models write in is the `language` setting.
+
+What the models learn is kept across runs in `agent/knowledge/`: `bestiary.json` (how fights against each kind of creature went), `world.json` (maps visited and their rooms), `dialogs_seen.json` (what dialog lines turned out to do).
+
+### Models and switching them during a game
+
+`agent/config.json` lists the available models under `models` and the default roles under `roles`. Three are set up: `glm` (GLM-5.4, usually 15 to 60 seconds per answer), `kimi` (Kimi K3.1 Pro, 2 to 3 seconds at low reasoning effort) and `deepseek` (DeepSeek V4.1 Flash, 1 to 5 seconds without reasoning). Any of them can play either role.
+
+```console
+$ ./switch-model.sh                          # who plays what, and the models to choose from
+$ ./switch-model.sh strategist deepseek
+$ ./switch-model.sh pilot kimi:high          # with a reasoning effort: none, low, high, max
+$ ./switch-model.sh swap                     # the two change places
+```
+
+This works while a game is running: the choice is stored in `agent/roles.json`, and the player reads it again before every question to a model. The change is noted in the log. The command answers in Polish (`Kto gra` who plays, `Modele do wyboru` models to choose from) and also accepts the Polish words `strateg`, `postac` and `zamien`. The settings of a model can also be edited in `config.json` during a game, and a new entry under `models` can be used right away.
+
+A model entry needs `model`, `api` and `base_url`. `api` is `openai` for any endpoint that speaks the OpenAI chat completions format with streaming and tool calls, or `anthropic` for the Messages format (written but not tried against a live endpoint). Optional: `max_tokens`, `reasoning_effort`, `forced_tools: false` for models that reject `tool_choice: "required"`, `api_key_file` or `api_key_env` for a key of its own, prices per million tokens (`usd_per_mtok_in`, `usd_per_mtok_out`) and budgets (`budget_usd`, `budget_tokens`). Prices are zero and budgets are off by default, so the log counts tokens but shows no cost.
+
+### Who does what
+
+**The strategist** gets the situation as text, the journal about the creatures in sight, the maps visited and the atlas, the conversation so far, recent actions with their effects, and its own plan and notes. It answers with a short assessment, advice for the next steps, a plan, and notes to keep. It is asked at the start, when the screen or the map changes, at every new line of a conversation, after a failed action, after a fight, a level-up or a quest change, when its advice is a few actions old, and when the pilot asks for it.
+
+**The pilot** gets the same situation plus the advice, and calls exactly one tool. The tools depend on the screen:
+
+| Screen | Tools |
+|---|---|
+| Map | `go_to`, `go`, `talk`, `use`, `search`, `pick_up`, `use_skill`, `use_item`, `use_item_on`, `equip`, `reload_weapon`, `holster_weapon`, `draw_weapon`, `examine`, `steal`, `give_item`, `take_item`, `request_fight`, `rest`, `sneak`, `wait`, `save_game`, `load_game`, `write_note`, `ask_strategist` |
+| Conversation | `say`, `barter` |
+| Trade | `trade`, `stop_trading` |
+| Pickpocket | `take`, `plant`, `close_screen` |
+| World map, town map | `travel_to`, `enter_location`, `write_note`; `choose_entrance`, `back_to_world_map` |
+| Menus | `new_game`, `load_game`, `take_character`, `confirm`, `cancel`, `close_screen`, `press_key` |
+| Combat, with `--combat model` | `attack` (optionally aimed at a body part, or the weapon's second mode), `go_to`, `use_item`, `equip`, `reload`, `end_turn`, `end_combat` |
+
+**Code** does the rest:
+
+- **Fights.** The pilot asks for a fight with `request_fight`. Code simulates it a few hundred times and allows it only when winning is more likely than dying. Then it plays every turn: picks the weapon, holds fire when the hit chance is poor, aims at a body part or fires a burst when that promises more damage, never fires a burst with a companion or a bystander in the spray, lights and throws a flare at a target in the dark, uses stimpaks, runs when badly hurt with poor odds.
+- **Movement.** Routes are planned over the whole level, walked in legs, and unlocked doors on the way are opened. A companion standing in a doorway is told to step aside.
+- **Level-ups.** Skill points and perks follow `skill_plan` and `perk_plan` from the configuration.
+- **Trade, rest, stealing.** The pilot says what to give and take, how long to rest, whose pockets to pick; code operates the screens. For stealing it walks up from behind and shows the chance of being caught for each item.
+- **Companions.** They are listed with their health, weapon and what they carry; `give_item` and `take_item` move things between them and the character, and they count in the odds of a fight.
+- **Safety.** When the same action fails five times in a row the pilot is warned, and the next failure ends the run. Doing the same thing repeatedly with no effect counts as failing.
+
+### Settings of the player
+
+`agent/config.json`, besides `models` and `roles`:
+
+| Key | Meaning |
+|---|---|
+| `language` | Language the models write their advice and thoughts in. |
+| `strategist_every` | Ask the strategist when its advice is this many actions old. |
+| `history_length` | How many recent actions the models are shown. |
+| `combat.played_by` | `code` or `model`. |
+| `combat.min_to_hit` | Below this hit chance code holds fire and closes in. |
+| `combat.min_win_chance` | A fight is allowed only above this chance to win (and only when it is higher than the chance to die). |
+| `combat.heal_below` | Use a stimpak below this share of hit points. |
+| `combat.aimed_shots`, `combat.aim_min_to_hit`, `combat.crit_value` | Whether code aims at body parts, the lowest hit chance it accepts for that, and how much more a critical hit is worth. |
+| `combat.burst` | `auto` or `never`. |
+| `combat.use_flares`, `combat.dark_below` | Throw a flare at targets darker than this. |
+| `combat.fight_join_radius` | Enemies this close to the target are expected to join the fight. |
+| `loop_guard.warn_after` | Identical failures before the warning. |
+| `skill_plan`, `perk_plan` | Skill points per level and the order of perks. |
+| `save_slot` | Save slot the player uses, counted from 0. The default 9 is the tenth slot, `game/DATA/SAVEGAME/SLOT10`. |
+| `travel_leg_ms` | How long one leg of travel on the world map may take before the models are asked again. |
+
+### The bridge
+
+The engine side is `src/game/agent_bridge.cc` with its interface in `src/game/agent_bridge.h`; every hook elsewhere in the engine is marked `CE (agent)`. It is switched on only when the environment variable `FALLOUT_AGENT_PORT` is set. The game then listens on `127.0.0.1:<port>` and exchanges one JSON object per line. While no command is running the game is paused and its clock stands still.
+
+```
+-> {"id": 1, "cmd": "observe"}
+<- {"id": 1, "ok": true, "mode": "map", "player": {...}, "critters": [...], "objects": [...], "areas": [...], ...}
+-> {"id": 2, "cmd": "move_to", "obj": 17}
+<- {"id": 2, "ok": true, "cmd": "move_to", "mode": "map", "info": {"arrived": true, "remaining": 0}, "messages": [...]}
+```
+
+- **Looking:** `observe`, `examine`, `screenshot`, `map_survey`, `list_files`, `read_file`, `ping`.
+- **In the world:** `move_to`, `move_dir`, `talk`, `use`, `loot`, `pickup`, `use_skill`, `use_item`, `use_item_on`, `equip`, `unequip`, `reload`, `holster`, `draw`, `switch_hand`, `sneak`.
+- **Combat:** `attack` (with optional `mode` and `aim`), `end_turn`, `end_combat`, `start_combat`.
+- **Screens:** `say`, `barter_offer`, `steal_take`, `steal_plant`, `travel`, `enter`, `stop`, `choose_entrance`, `save`, `load`, `skill_up`, `perk_plan`, `note`.
+- **Raw input**, for screens without a command of their own: `key`, `keys`, `type`, `click`, `drag`, `mouse_move`, `wait`.
+
+`mode` in an answer names the screen: `main_menu`, `character_select`, `map`, `combat`, `dialog`, `barter`, `loot`, `worldmap`, `townmap`, `pipboy`, `message_box`, `death` and others. `agent/bridge.py` is a small client, and `agent/tools.py` shows how the commands are combined.
+
+With `FALLOUT_AGENT_DEBUG` set as well, a few commands for scripted tests are available: `debug_xp`, `debug_hp`, `debug_item`, `debug_party`, `debug_place`, `debug_tile`.
+
+Other changes to the engine on this branch: SDL is 2.32.10 (with 2.26.1 the macOS cursor froze outside the window), `ai_find_attackers` no longer reads an uninitialized pointer, and `proto_ptr` survives an empty slot in the prototype list.
+
+### Status and limits
+
+- The models have played the opening of the game: the cave, the trip to Shady Sands, conversations, trade, picking a pocket, handing items to a companion, fights with rats. The game has not been played to the end.
+- Checked by scripted tests in the game, without models: trade, rest, level-up with a perk, stealing and being caught, aimed shots and bursts, flares, companions, death followed by loading a save.
+- Checked with models only lightly: `--combat model`. Not checked: screenshots, the `anthropic` format.
+- Only the three ready-made characters can be chosen; there is no character creation.
+- The atlas covers 47 maps, including every town. The survey that builds it can crash once in a while, because the engine redraws the screen from inside a file read while a map loads; run it again when that happens. An interrupted run leaves the existing files untouched.
+- Models have no memory between separate runs beyond the bestiary, the visited maps and the dialog effects, so a new game repeats early mistakes, such as trying to get back into Vault 13.
 
 ## Contributing
 
