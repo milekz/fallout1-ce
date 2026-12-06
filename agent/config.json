@@ -50,7 +50,8 @@
     "fight_turns": 5,
     "shown": 12,
     "max": 60,
-    "comment": "after_fight: notable = strateg wyciaga wnioski tylko po walce, ktora cos kosztowala (strata HP, stimpak, 5+ tur, nowy wrog, smierc); always; never."
+    "per_creature": 3,
+    "comment": "after_fight: notable = strateg wyciaga wnioski tylko po walce, ktora cos kosztowala (strata HP, stimpak, 5+ tur, nowy wrog, smierc); always; never. per_creature: ile wnioskow z walk trzymac o jednym rodzaju stworzenia."
   },
   "character": null,
   "character_comment": "null = modele same wybieraja gotowa postac albo projektuja wlasna (create_character). Wlasna postac z gory: {\"name\": \"Vic\", \"special\": {\"ST\": 5, \"PE\": 7, \"EN\": 5, \"CH\": 4, \"IN\": 8, \"AG\": 8, \"LK\": 3}, \"tag_skills\": [\"small_guns\", \"speech\", \"lockpick\"], \"traits\": [\"Gifted\"], \"gender\": \"male\", \"age\": 25} - siedem cech musi dawac razem 40.",

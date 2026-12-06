@@ -3961,14 +3961,29 @@ void handle_request(const Request& request)
             send_error(id, "not available");
             return;
         }
-        int wanted = request.num("hp", 1);
-        critter_adjust_hits(obj_dude, wanted - critter_get_hits(obj_dude));
+        // Of the character, or of the critter given as "obj". "poison" and
+        // "rads" add to the character's poison and radiation levels.
+        Object* who = request.has("obj") ? object_from_handle(request.num("obj")) : obj_dude;
+        if (who == NULL || FID_TYPE(who->fid) != OBJ_TYPE_CRITTER) {
+            who = obj_dude;
+        }
+        if (request.has("hp")) {
+            critter_adjust_hits(who, request.num("hp", 1) - critter_get_hits(who));
+        }
+        if (request.has("poison")) {
+            critter_adjust_poison(obj_dude, request.num("poison", 0));
+        }
+        if (request.has("rads")) {
+            critter_adjust_rads(obj_dude, request.num("rads", 0));
+        }
         intface_update_hit_points(false);
         JsonWriter w;
         w.beginObject();
         w.kint("id", id);
         w.kbool("ok", true);
-        w.kint("hp", critter_get_hits(obj_dude));
+        w.kint("hp", critter_get_hits(who));
+        w.kint("poison", critter_get_poison(obj_dude));
+        w.kint("rads", critter_get_rads(obj_dude));
         w.endObject();
         net_send(w.s);
         return;

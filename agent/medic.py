@@ -22,7 +22,7 @@ def _has(player, names):
 def _said_enough(messages):
     """The game refuses a skill that has been used too much for now."""
     text = " ".join(messages or []).lower()
-    return any(word in text for word in ("taxed", "too tired", "wait a while", "cannot use", "can't use"))
+    return any(word in text for word in ("too tired", "strain might kill", "taxed", "wait a while", "cannot use", "can't use"))
 
 
 def care(bridge, obs, cfg, state, log):

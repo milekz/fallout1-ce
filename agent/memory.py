@@ -184,9 +184,10 @@ class Lessons:
     creatures, a town, or "general"). Saying the same thing again does not add
     a line; it counts as a confirmation."""
 
-    def __init__(self, path, limit=60):
+    def __init__(self, path, limit=60, per_topic=3):
         self.path = path
         self.limit = limit
+        self.per_topic = per_topic  # lessons kept about one kind of creature
         self.items = _load(path, [])
         if not isinstance(self.items, list):
             self.items = []
@@ -204,10 +205,12 @@ class Lessons:
             return a.strip().lower() == b.strip().lower()
         return len(first & second) / float(len(first | second)) >= 0.7
 
-    def add(self, texts, topics, run="", day=""):
-        """Adds lessons; returns the ones that were new."""
+    def add(self, texts, topics, run="", day="", creatures=()):
+        """Adds lessons; returns the ones that were new. `creatures` are the
+        enemies a lesson from a fight is about."""
         fresh = []
         topics = sorted(set(str(topic).lower() for topic in topics if topic))
+        creatures = sorted(set(str(name).lower() for name in creatures if name))
         for text in texts if isinstance(texts, list) else []:
             text = " ".join(str(text).split())[:300]
             if len(text) < 8:
@@ -219,6 +222,14 @@ class Lessons:
                 continue
             self.items.append({"text": text, "topics": topics or ["general"], "run": run, "day": day, "confirmed": 0})
             fresh.append(text)
+            # The same thing said in other words would pile up: about one
+            # kind of creature only the newest few are kept, the confirmed
+            # ones first.
+            for creature in creatures:
+                def about():
+                    return [index for index, item in enumerate(self.items) if creature in item.get("topics", []) and "fight" in item.get("topics", [])]
+                while len(about()) > self.per_topic:
+                    del self.items[min(about(), key=lambda index: (self.items[index].get("confirmed", 0), index))]
         # Too many: the oldest unconfirmed ones go first.
         while len(self.items) > self.limit:
             victim = min(range(len(self.items)), key=lambda index: (self.items[index].get("confirmed", 0), index))

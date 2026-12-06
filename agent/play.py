@@ -158,7 +158,8 @@ class Run:
         self.world = memory.World(os.path.join(memory_dir, "world.json"))
         self.bestiary = memory.Bestiary(os.path.join(memory_dir, "bestiary.json"))
         self.dialogs = memory.DialogMemory(os.path.join(memory_dir, "dialogs_seen.json"))
-        self.lessons = memory.Lessons(os.path.join(memory_dir, "lessons.json"), int((self.cfg.get("lessons") or {}).get("max", 60)))
+        self.lessons = memory.Lessons(os.path.join(memory_dir, "lessons.json"), int((self.cfg.get("lessons") or {}).get("max", 60)),
+                                      int((self.cfg.get("lessons") or {}).get("per_creature", 3)))
         # Read from the game's own files, not learned: always available.
         self.knowledge = memory.Knowledge(os.path.join(knowledge_dir, "dialogs.json"), os.path.join(knowledge_dir, "maps.json"))
         self.gvar_names = load_gvar_names()
@@ -399,7 +400,6 @@ class Run:
             self.state["plan"] = [str(line)[:200] for line in data["plan"][:6]]
         if isinstance(data.get("notes"), list):
             self.state["notes"] = [str(line)[:240] for line in data["notes"][:12]]
-        self.learn(data.get("lessons"), obs)
         self.fight_report = None
         self.state["advice"] = advice
         self.state["advice_step"] = self.state["step"]
@@ -410,6 +410,7 @@ class Run:
         self.log("  rada:  " + advice)
         for line in self.state["plan"]:
             self.log("  plan:  - " + line, "dim")
+        self.learn(data.get("lessons"), obs)
         self.journal.record({"type": "strategist", "step": self.state["step"], "model": self.strategist.model, "reason": reason, "assessment": data.get("assessment"), "advice": advice,
                              "plan": self.state["plan"], "notes": self.state["notes"], "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out, "seconds": round(reply.seconds, 2)})
         if obs.get("in_game") and advice:
@@ -419,15 +420,13 @@ class Run:
         """Keeps the strategist's conclusions for later fights and games."""
         if not isinstance(texts, list) or not texts:
             return
-        topics = []
-        if self.fight_report_topics:
-            topics += self.fight_report_topics
+        # A lesson from a fight is about those enemies; any other one is about
+        # the place, and general.
+        topics = list(self.fight_report_topics) if self.fight_report_topics else ["general"]
         if obs.get("in_game"):
-            topics += [critter["name"] for critter in obs.get("critters", []) if not critter.get("dead")][:8]
             topics += [obs["map"].get("town", ""), obs["map"].get("name", "")]
-        if not topics:
-            topics = ["general"]
-        fresh = self.lessons.add(texts[:3], topics, os.path.basename(self.run_dir), time.strftime("%Y-%m-%d"))
+        enemies = [topic for topic in (self.fight_report_topics or []) if topic != "fight"]
+        fresh = self.lessons.add(texts[:3], topics, os.path.basename(self.run_dir), time.strftime("%Y-%m-%d"), creatures=enemies)
         for text in fresh:
             self.log("WNIOSEK NA PRZYSZLOSC: " + text, "magenta")
         if fresh:
@@ -479,7 +478,7 @@ class Run:
             lines.append("  first fight ever against: " + ", ".join(fight["first_time"]))
         for verdict in self.bestiary.render(enemies):
             lines.append("  journal: " + verdict)
-        lines.append("  Draw your conclusions in \"lessons\": what to do differently next time against these enemies.")
+        lines.append("  Draw your conclusions in \"lessons\": what to do differently next time against these enemies. If the LESSONS above already say it, leave \"lessons\" empty.")
         self.journal.record({"type": "fight", "step": self.state["step"], "enemies": enemies, "turns": fight["turns"], "hp_start": fight["hp_start"],
                              "hp_low": min(fight["hp_low"], hp_end), "hp_end": hp_end, "stimpaks_used": used, "xp": gained, "died": died, "notable": notable})
         if mode == "never" or (mode != "always" and not notable):

@@ -262,7 +262,7 @@ A model entry needs `model`, `api` and `base_url`. `api` is `openai` for any end
 |---|---|
 | `language` | Language the models write their advice and thoughts in. |
 | `memory_between_runs` | The switch for memory between games. |
-| `lessons.after_fight` | `notable` (default: only fights that cost something are reported to the strategist), `always` or `never`. `fight_hp_share` and `fight_turns` say what counts as costly; `shown` and `max` limit how many lessons are shown and kept. |
+| `lessons.after_fight` | `notable` (default: only fights that cost something are reported to the strategist), `always` or `never`. `fight_hp_share` and `fight_turns` say what counts as costly; `shown` and `max` limit how many lessons are shown and kept, `per_creature` how many from fights with one kind of creature. |
 | `character` | `null`: the models choose or build the character. Or a design to build: `name`, `special` (`ST`, `PE`, `EN`, `CH`, `IN`, `AG`, `LK`, adding up to 40), `tag_skills` (three), `traits` (up to two), `gender`, `age`. |
 | `medic` | Health between fights: `enabled`, `first_aid_below` (share of hit points under which First Aid is tried), `antidote_above`, `radaway_above`, `doctor_for_injuries`, `heal_companions`, `companion_below`, `companion_stimpak_below`, `keep_stimpaks`, `retry_hours` (how long to leave a skill alone after the game refused it). |
 | `watch` | Pauses for a person watching: `reply_ms`, `dialog_ms`, `trade_ms`, `steal_ms`, `character_ms`, `enabled`. |
@@ -300,18 +300,18 @@ The engine side is `src/game/agent_bridge.cc` with its interface in `src/game/ag
 
 `mode` in an answer names the screen: `main_menu`, `character_select`, `map`, `combat`, `dialog`, `barter`, `loot`, `worldmap`, `townmap`, `pipboy`, `message_box`, `death` and others. `agent/bridge.py` is a small client, and `agent/tools.py` shows how the commands are combined.
 
-With `FALLOUT_AGENT_DEBUG` set as well, a few commands for scripted tests are available: `debug_xp`, `debug_hp`, `debug_item`, `debug_party`, `debug_place`, `debug_tile`.
+With `FALLOUT_AGENT_DEBUG` set as well, a few commands for scripted tests are available: `debug_xp`, `debug_hp` (hit points, poison, radiation), `debug_item`, `debug_party`, `debug_place`, `debug_tile`.
 
 Other changes to the engine on this branch: SDL is 2.32.10 (with 2.26.1 the macOS cursor froze outside the window), `ai_find_attackers` no longer reads an uninitialized pointer, and `proto_ptr` survives an empty slot in the prototype list.
 
 ### Status and limits
 
-- The models have played the opening of the game: the cave, the trip to Shady Sands, conversations, trade, picking a pocket, handing items to a companion, fights with rats. The game has not been played to the end.
-- Checked by scripted tests in the game, without models: trade, rest, level-up with a perk, stealing and being caught, aimed shots and bursts, flares, companions, death followed by loading a save.
+- The models have played the first part of the game: building their own character, the cave, Shady Sands, Vault 15 and the Hub, conversations, trade, picking a pocket, handing items to a companion, fights with rats, and writing lessons that the next game then followed. The game has not been played to the end.
+- Checked by scripted tests in the game, without models: trade, rest, level-up with a perk, stealing and being caught, aimed shots and bursts, flares, companions, death followed by loading a save, building a character and the refusals for a bad design, orders for a companion (all of Ian's), healing by code (antidote, RadAway, First Aid, a stimpak for a hurt companion), the pauses for a person watching.
+- Not seen in the game yet: the Doctor skill on a crippled limb, orders for companions other than Ian, a fight report after a costly fight or a death (the reports seen so far were after rat fights).
 - Checked with models only lightly: `--combat model`. Not checked: screenshots, the `anthropic` format.
-- Written and checked only against stand-ins for the game, not yet run in the game itself: building one's own character, orders for companions, healing by code, lessons and fight reports, the pauses for a person watching.
 - The atlas covers 47 maps, including every town. The survey that builds it can crash once in a while, because the engine redraws the screen from inside a file read while a map loads; run it again when that happens. An interrupted run leaves the existing files untouched.
-- Lessons start empty. The first games still make the early mistakes, such as trying to get back into Vault 13, until the strategist has written them down.
+- Lessons start empty and are only as good as the strategist's conclusions. In the test games the second game followed the first one's lessons at once, but still tried the door of Vault 13 twice before writing that down too.
 
 ## Contributing
 
