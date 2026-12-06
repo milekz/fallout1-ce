@@ -1,4 +1,5 @@
 #include "game/credits.h"
+#include "game/agent_bridge.h"
 
 #include <string.h>
 
@@ -44,6 +45,7 @@ static int title_color;
 // 0x426FE0
 void credits(const char* filePath, int backgroundFid, bool useReversedStyle)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_CREDITS);
     int oldFont = text_curr();
 
     loadColorTable("color.pal");

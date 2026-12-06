@@ -42,6 +42,8 @@ target_include_directories(${EXECUTABLE_NAME} PUBLIC src)
 
 target_sources(${EXECUTABLE_NAME} PUBLIC
     "src/game/actions.cc"
+    "src/game/agent_bridge.cc"
+    "src/game/agent_bridge.h"
     "src/game/actions.h"
     "src/game/amutex.cc"
     "src/game/amutex.h"

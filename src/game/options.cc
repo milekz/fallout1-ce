@@ -1,4 +1,5 @@
 #include "game/options.h"
+#include "game/agent_bridge.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -380,6 +381,7 @@ static PreferenceDescription btndat[PREF_COUNT] = {
 // 0x481328
 int do_options()
 {
+    AgentModeScope agentModeScope(AGENT_MODE_OPTIONS);
     if (OptnStart() == -1) {
         debug_printf("\nOPTION MENU: Error loading option dialog data!\n");
         return -1;
@@ -614,6 +616,7 @@ static int OptnEnd()
 // 0x481974
 int PauseWindow(bool is_world_map)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_OPTIONS);
     // 0x4812EC
     static const int graphicIds[PAUSE_WINDOW_FRM_COUNT] = {
         208, // charwin.frm - character editor

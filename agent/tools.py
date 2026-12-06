@@ -1,0 +1,660 @@
+"""The tools the pilot model can call, and what each of them does in the game."""
+
+import combat
+
+PREMADE = ["Max Stone", "Natalia", "Albert"]
+
+
+def _tool(name, description, properties=None, required=None):
+    return {"type": "function", "function": {"name": name, "description": description,
+            "parameters": {"type": "object", "properties": properties or {}, "required": required or []}}}
+
+
+ID = {"type": "integer", "description": "Object id from the state (the number after #)."}
+PID = {"type": "integer", "description": "Item pid from the INVENTORY list."}
+
+MAP_TOOLS = [
+    _tool("go_to", "Walk to an object (stops next to it), to a tile, or into an area of the map. Give exactly one of id, tile, area. Closed doors on the way must be opened first.",
+          {"id": ID, "tile": {"type": "integer", "description": "Tile number, e.g. the tile of an EXIT."}, "area": {"type": "string", "description": "Area letter from AREAS OF THIS MAP."}}),
+    _tool("go", "Walk in a compass direction as far as the path allows.",
+          {"direction": {"type": "string", "enum": ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]}, "hexes": {"type": "integer", "description": "How far, 1-40."}}, ["direction", "hexes"]),
+    _tool("talk", "Walk up to a person and start a conversation.", {"id": ID}, ["id"]),
+    _tool("use", "Use an object: open or close a door, climb a ladder or stairs, operate a computer or a switch.", {"id": ID}, ["id"]),
+    _tool("search", "Search a container or a dead body and take everything inside.", {"id": ID}, ["id"]),
+    _tool("pick_up", "Pick up an item lying on the ground.", {"id": ID}, ["id"]),
+    _tool("use_skill", "Use a skill on an object or person. Use id 0 for yourself (first_aid, doctor).",
+          {"skill": {"type": "string", "enum": ["first_aid", "doctor", "lockpick", "traps", "science", "repair"]}, "id": ID}, ["skill", "id"]),
+    _tool("use_item", "Use an item from the inventory on yourself (stimpak and other drugs, books, flares).", {"pid": PID}, ["pid"]),
+    _tool("use_item_on", "Use an item from the inventory on an object or person.", {"pid": PID, "id": ID}, ["pid", "id"]),
+    _tool("equip", "Put a weapon or item from the inventory into the active hand, or put on armor.", {"pid": PID}, ["pid"]),
+    _tool("reload_weapon", "Reload the weapon in hand from ammo in the inventory."),
+    _tool("holster_weapon", "Put the weapon away (some towns do not allow drawn weapons)."),
+    _tool("draw_weapon", "Take the best weapon into the hand."),
+    _tool("examine", "Look closely at an object or person and read its description. Costs no time.", {"id": ID}, ["id"]),
+    _tool("steal", "Pick a person's pockets: code walks up from behind when it can (from the front the risk is higher) and opens their pockets; then you see what they carry and the risk for each item. Getting caught usually starts a fight, so save first.",
+          {"id": ID}, ["id"]),
+    _tool("give_item", "Hand an item from your inventory to one of YOUR COMPANIONS (a weapon, ammo, stimpaks, things to carry). Always works.",
+          {"id": ID, "pid": PID, "qty": {"type": "integer"}}, ["id", "pid"]),
+    _tool("take_item", "Take an item back from one of YOUR COMPANIONS (pid from what it carries). Always works.",
+          {"id": ID, "pid": {"type": "integer", "description": "Item pid from the companion's list."}, "qty": {"type": "integer"}}, ["id", "pid"]),
+    _tool("request_fight", "Ask for a fight with a critter. Code checks the odds (win must be likelier than death) and, if it agrees, fights the whole battle for you.",
+          {"id": ID, "reason": {"type": "string"}}, ["id", "reason"]),
+    _tool("rest", "Rest to heal and pass time (Pip-Boy alarm clock). Not possible with enemies around or where the map forbids it. Costs game time.",
+          {"hours": {"type": "integer", "description": "1 to 6 hours."},
+           "until": {"type": "string", "enum": ["healed", "morning", "noon", "evening", "midnight"], "description": "Rest until this instead of a number of hours."}}),
+    _tool("sneak", "Toggle sneaking."),
+    _tool("wait", "Let game time pass for a few seconds without doing anything.", {"seconds": {"type": "integer"}}),
+    _tool("save_game", "Save the game (one slot, overwritten)."),
+    _tool("load_game", "Load the last saved game."),
+    _tool("write_note", "Add a lasting note for yourself and the strategist.", {"text": {"type": "string"}}, ["text"]),
+    _tool("ask_strategist", "Ask the strategist for new advice when the current advice no longer fits.", {"question": {"type": "string"}}, ["question"]),
+]
+
+AIM = {"type": "string", "enum": ["eyes", "head", "torso", "groin", "arms", "legs"],
+       "description": "Optional aimed shot: costs 1 AP more and is harder to hit (see the chances for each body part), but is far more likely to be a critical hit. Not possible with bursts."}
+ATTACK_MODE = {"type": "string", "enum": ["primary", "secondary"],
+               "description": "Optional attack mode of the weapon in hand (see ATTACK MODES; secondary is the burst of automatic weapons). A burst also hits whoever stands near the line of fire."}
+
+COMBAT_TOOLS = [
+    _tool("attack", "Attack a critter with the weapon in hand.", {"id": ID, "aim": AIM, "mode": ATTACK_MODE}, ["id"]),
+    _tool("go_to", "Move towards an object or a tile (costs action points).", {"id": ID, "tile": {"type": "integer"}}),
+    _tool("use_item", "Use an item from the inventory on yourself (costs 2 AP).", {"pid": PID}, ["pid"]),
+    _tool("equip", "Take a weapon into the active hand (costs 2 AP).", {"pid": PID}, ["pid"]),
+    _tool("reload", "Reload the weapon in hand."),
+    _tool("end_turn", "End your turn."),
+    _tool("end_combat", "Try to end combat (works when no enemy wants to fight)."),
+]
+
+DIALOG_TOOLS = [
+    _tool("say", "Pick one of YOUR OPTIONS in the conversation.", {"option": {"type": "integer", "description": "Option number."}}, ["option"]),
+    _tool("barter", "Open trading with the person you are talking to (not everybody trades)."),
+]
+
+TRADE_ITEMS = {"type": "array", "items": {"type": "object", "properties": {"pid": {"type": "integer"}, "qty": {"type": "integer"}}, "required": ["pid", "qty"]}}
+
+BARTER_TOOLS = [
+    _tool("trade", "Propose an exchange. It is accepted when the value of what you give is at least the price of what you take. Caps are pid 41: to buy, give caps; to sell, take caps.",
+          {"give": dict(TRADE_ITEMS, description="Items from YOUR inventory, e.g. [{\"pid\": 41, \"qty\": 120}]"),
+           "take": dict(TRADE_ITEMS, description="Items from THEIR GOODS.")}, ["give", "take"]),
+    _tool("stop_trading", "Close the trade screen and go back to the conversation."),
+]
+
+STEAL_TOOLS = [
+    _tool("take", "Steal one kind of item from THEIR ITEMS. A whole stack is no riskier than one piece; every further move in the same attempt is a little riskier.",
+          {"pid": {"type": "integer", "description": "Item pid from THEIR ITEMS."}, "qty": {"type": "integer", "description": "How many (default: all of them)."}}, ["pid"]),
+    _tool("plant", "Slip one of YOUR ITEMS into their pockets.",
+          {"pid": {"type": "integer", "description": "Item pid from YOUR ITEMS."}, "qty": {"type": "integer"}}, ["pid"]),
+    _tool("close_screen", "Stop and step away."),
+]
+
+WORLDMAP_TOOLS = [
+    _tool("travel_to", "Travel on the world map to a town (by name) or to coordinates. Long trips are made in legs; call again to continue.",
+          {"town": {"type": "string"}, "x": {"type": "integer"}, "y": {"type": "integer"}}),
+    _tool("enter_location", "Enter the place where you are standing on the world map."),
+    _tool("write_note", "Add a lasting note.", {"text": {"type": "string"}}, ["text"]),
+]
+
+TOWNMAP_TOOLS = [
+    _tool("choose_entrance", "Enter the town through one of the listed entrances.", {"n": {"type": "integer"}}, ["n"]),
+    _tool("back_to_world_map", "Go to the world map instead."),
+]
+
+MENU_TOOLS = [
+    _tool("new_game", "Start a new game."),
+    _tool("load_game", "Load the last saved game."),
+]
+
+SELECT_TOOLS = [
+    _tool("take_character", "Start the game with one of the three ready-made characters.", {"name": {"type": "string", "enum": PREMADE}}, ["name"]),
+]
+
+BOX_TOOLS = [
+    _tool("confirm", "Press Enter / Yes / Done."),
+    _tool("cancel", "Press Escape / No."),
+]
+
+OTHER_TOOLS = [
+    _tool("close_screen", "Close the current screen (Escape)."),
+    _tool("press_key", "Press a key: a letter, a digit, or enter, escape, space, up, down, left, right, home, end.", {"key": {"type": "string"}}, ["key"]),
+]
+
+
+def tools_for(obs, combat_by_model=False):
+    mode = obs["mode"]
+    if mode == "map":
+        return MAP_TOOLS
+    if mode == "combat":
+        return COMBAT_TOOLS if combat_by_model else OTHER_TOOLS
+    if mode == "dialog":
+        return DIALOG_TOOLS
+    if mode == "barter":
+        return BARTER_TOOLS
+    if mode == "loot" and obs.get("steal"):
+        return STEAL_TOOLS
+    if mode == "worldmap":
+        return WORLDMAP_TOOLS
+    if mode == "townmap":
+        return TOWNMAP_TOOLS
+    if mode == "main_menu":
+        return MENU_TOOLS
+    if mode == "character_select":
+        return SELECT_TOOLS
+    if mode == "message_box":
+        return BOX_TOOLS + OTHER_TOOLS
+    return OTHER_TOOLS
+
+
+class Outcome:
+    def __init__(self, ok, text, ask_strategist=False, note=None):
+        self.ok = ok
+        self.text = text
+        self.ask_strategist = ask_strategist
+        self.note = note
+
+
+def _answer_text(answer):
+    if not answer.get("ok"):
+        return "FAILED: " + answer.get("error", "unknown error")
+    text = "done"
+    if answer.get("timeout"):
+        text = "still in progress (the action did not finish in time)"
+    messages = answer.get("messages") or []
+    if messages:
+        text += ". Game says: " + " / ".join(messages[-6:])
+    return text
+
+
+def execute(name, args, ctx):
+    """Runs one tool call. `ctx` gives access to the bridge, the latest
+    observation, the world knowledge and the configuration."""
+    bridge = ctx["bridge"]
+    obs = ctx["obs"]
+    cfg = ctx["cfg"]
+
+    def call(cmd, **kw):
+        answer = bridge.call(cmd, **kw)
+        return Outcome(bool(answer.get("ok")), _answer_text(answer))
+
+    def need_int(key):
+        value = args.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            return None
+        try:
+            return int(value)
+        except ValueError:
+            return None
+
+    if name == "go_to":
+        if args.get("id") is not None and need_int("id") is not None:
+            target = need_int("id")
+            thing = next((item for item in obs.get("critters", []) + obs.get("objects", []) if item["id"] == target), None)
+            return walk(ctx, {"obj": target}, thing.get("area") if thing else None)
+        if args.get("tile") is not None and need_int("tile") is not None:
+            tile = need_int("tile")
+            area_id = next((area["id"] for area in obs.get("areas", []) for exit_info in area.get("exits", []) if exit_info["tile"] == tile), None)
+            return walk(ctx, {"tile": tile}, area_id)
+        if args.get("area"):
+            wanted = str(args["area"]).strip().upper()
+            world = ctx["world"]
+            for area in obs.get("areas", []):
+                if world.alias(obs["map"]["file"], obs["map"]["level"], area["id"]).upper() == wanted:
+                    if area.get("here"):
+                        return Outcome(False, "FAILED: you are already in area %s" % wanted)
+                    return walk(ctx, {"tile": area["tile"]}, area["id"])
+            return Outcome(False, "FAILED: no area %s on this map" % wanted)
+        return Outcome(False, "FAILED: go_to needs id, tile or area")
+
+    if name == "go":
+        return call("move_dir", dir=str(args.get("direction", "")), dist=need_int("hexes") or 5)
+
+    if name in ("talk", "use", "search", "pick_up", "attack"):
+        target = need_int("id")
+        if target is None:
+            return Outcome(False, "FAILED: id is required")
+        thing = next((item for item in obs.get("critters", []) + obs.get("objects", []) if item["id"] == target), None)
+        if name != "attack" and obs["mode"] == "map" and thing is not None and thing["dist"] > 4:
+            reached = walk(ctx, {"obj": target}, thing.get("area"))
+            if not reached.ok and "already next" not in reached.text:
+                return Outcome(False, "FAILED: could not get to #%d: %s" % (target, reached.text))
+            if bridge.observe(map=False)["mode"] != "map":
+                return Outcome(True, "interrupted on the way: " + reached.text)
+        extra = {}
+        if name == "attack":
+            if args.get("aim") and args["aim"] != "torso":
+                extra["aim"] = str(args["aim"])
+            if args.get("mode"):
+                extra["mode"] = str(args["mode"])
+        outcome = call({"search": "loot", "pick_up": "loot"}.get(name, name), obj=target, **extra)
+        if name == "talk" and outcome.ok:
+            # People walk around: if the conversation did not start, try again.
+            for _ in range(2):
+                current = bridge.observe(map=False)
+                if current["mode"] != "map":
+                    break
+                person = next((critter for critter in current.get("critters", []) if critter["id"] == target), None)
+                if person is None or person.get("dead"):
+                    break
+                outcome = call("talk", obj=target)
+                if not outcome.ok:
+                    break
+            if bridge.observe(map=False)["mode"] == "map":
+                return Outcome(False, "FAILED: the conversation did not start (the person may be busy, moving away, or has nothing to say)")
+        return outcome
+
+    if name == "use_skill":
+        target = need_int("id") or 0
+        thing = next((item for item in obs.get("critters", []) + obs.get("objects", []) if item["id"] == target), None)
+        if target and thing is not None and thing["dist"] > 4 and obs["mode"] == "map":
+            walk(ctx, {"obj": target}, thing.get("area"))
+        return call("use_skill", skill=str(args.get("skill", "")), obj=target)
+
+    if name == "use_item":
+        return call("use_item", item=need_int("pid"))
+
+    if name == "use_item_on":
+        return call("use_item_on", item=need_int("pid"), obj=need_int("id"))
+
+    if name == "equip":
+        return call("equip", item=need_int("pid"))
+
+    if name == "holster_weapon":
+        return call("holster")
+
+    if name == "draw_weapon":
+        return call("draw")
+
+    if name in ("sneak", "reload", "end_turn", "end_combat"):
+        return call(name)
+
+    if name == "reload_weapon":
+        return call("reload")
+
+    if name == "barter":
+        outcome = call("key", key="b")
+        if bridge.observe(map=False)["mode"] != "barter":
+            return Outcome(False, "FAILED: this person does not trade. " + outcome.text)
+        return Outcome(True, "the trade screen is open")
+
+    if name == "stop_trading":
+        return call("key", key="t")
+
+    if name == "trade":
+        def encode(items):
+            parts = []
+            for item in items if isinstance(items, list) else []:
+                if isinstance(item, dict) and "pid" in item:
+                    parts.append("%d:%d" % (int(item["pid"]), max(1, int(item.get("qty", 1)))))
+            return ",".join(parts)
+
+        try:
+            give, take = encode(args.get("give")), encode(args.get("take"))
+        except (TypeError, ValueError):
+            return Outcome(False, "FAILED: give and take must be lists of {pid, qty}")
+        answer = bridge.call("barter_offer", give=give, take=take)
+        if not answer.get("ok"):
+            return Outcome(False, "TRADE REFUSED: " + answer.get("error", "?"))
+        info = answer.get("info") or {}
+        return Outcome(True, "trade done (you gave goods worth %s for goods priced %s). %s" % (info.get("offered", "?"), info.get("asked", "?"), _answer_text(answer)))
+
+    if name == "steal":
+        return open_pockets(ctx, need_int("id"))
+
+    if name in ("give_item", "take_item"):
+        return companion_transfer(ctx, need_int("id"), need_int("pid"), need_int("qty"), name == "give_item")
+
+    if name in ("take", "plant"):
+        pid = need_int("pid")
+        if pid is None:
+            return Outcome(False, "FAILED: pid is required")
+        return steal_move(ctx, pid, need_int("qty"), name == "plant")
+
+    if name == "examine":
+        answer = bridge.call("examine", obj=need_int("id") or -1)
+        if not answer.get("ok"):
+            return Outcome(False, "FAILED: " + answer.get("error", "?"))
+        return Outcome(True, "You see: " + (answer.get("text") or "nothing special"))
+
+    if name == "wait":
+        seconds = max(1, min(30, need_int("seconds") or 3))
+        return call("wait", ms=seconds * 1000)
+
+    if name == "rest":
+        return rest(args, ctx)
+
+    if name == "save_game":
+        return call("save")
+
+    if name == "load_game":
+        return call("load")
+
+    if name == "write_note":
+        text = str(args.get("text", "")).strip()
+        if not text:
+            return Outcome(False, "FAILED: empty note")
+        return Outcome(True, "noted", note=text[:240])
+
+    if name == "ask_strategist":
+        return Outcome(True, "the strategist will answer", ask_strategist=True, note=None)
+
+    if name == "request_fight":
+        return request_fight(need_int("id"), str(args.get("reason", "")), ctx)
+
+    if name == "say":
+        option = need_int("option")
+        if option is None:
+            return Outcome(False, "FAILED: option number is required")
+        return call("say", option=option)
+
+    if name == "travel_to":
+        if args.get("town"):
+            wanted = str(args["town"]).strip().lower()
+            for town in (obs.get("worldmap") or {}).get("towns", []):
+                if town["name"].lower() == wanted or wanted in town["name"].lower():
+                    return call("travel", town=town["index"], max_ms=int(cfg.get("travel_leg_ms", 20000)))
+            return Outcome(False, "FAILED: unknown town %r" % args["town"])
+        if need_int("x") is not None and need_int("y") is not None:
+            return call("travel", x=need_int("x"), y=need_int("y"), max_ms=int(cfg.get("travel_leg_ms", 20000)))
+        return Outcome(False, "FAILED: give a town name or x and y")
+
+    if name == "enter_location":
+        return call("enter")
+
+    if name == "choose_entrance":
+        return call("choose_entrance", n=need_int("n") or 0)
+
+    if name == "back_to_world_map":
+        return call("key", key="512")
+
+    if name == "new_game":
+        return call("key", key="n")
+
+    if name == "take_character":
+        wanted = str(args.get("name", PREMADE[0]))
+        for _ in range(4):
+            current = bridge.observe(map=False)
+            if current["mode"] != "character_select":
+                return Outcome(False, "FAILED: the character selection screen is not open")
+            if current.get("player", {}).get("name", "").lower() == wanted.lower():
+                return call("key", key="t")
+            bridge.call("key", key="right")
+        return Outcome(False, "FAILED: no such character; choose one of " + ", ".join(PREMADE))
+
+    if name == "confirm":
+        return call("key", key="enter")
+
+    if name in ("cancel", "close_screen"):
+        return call("key", key="escape")
+
+    if name == "press_key":
+        return call("key", key=str(args.get("key", "")))
+
+    return Outcome(False, "FAILED: unknown tool %s" % name)
+
+
+def walk(ctx, target, target_area):
+    """Walks to a target, opening closed doors that lie on the way."""
+    bridge = ctx["bridge"]
+    opened = []
+    answer = None
+    for _ in range(40):
+        answer = bridge.call("move_to", **target)
+        if answer.get("mode") != "map":
+            break  # a fight, a conversation or a new map interrupted the walk
+        if answer.get("ok"):
+            if (answer.get("info") or {}).get("arrived", True):
+                break
+            continue  # a long way is walked in legs
+        if "no path" not in answer.get("error", "") or target_area is None or len(opened) >= 4:
+            break
+        current = bridge.observe(map=False)
+        door = _next_door(current, target_area)
+        if door is None or door.get("open"):
+            break
+        if door.get("locked"):
+            return Outcome(False, "FAILED: the way is blocked by a LOCKED door: #%d %s (try use_skill lockpick on it, or find a key or another way)" % (door["id"], door["name"]))
+        # Walk up to the door, then open it.
+        for _leg in range(20):
+            step = bridge.call("move_to", obj=door["id"])
+            if not step.get("ok") or (step.get("info") or {}).get("arrived", True) or step.get("mode") != "map":
+                break
+        step = bridge.call("use", obj=door["id"])
+        if not step.get("ok"):
+            return Outcome(False, "FAILED: could not open door #%d %s on the way: %s" % (door["id"], door["name"], step.get("error", "?")))
+        after = next((obj for obj in bridge.observe(map=False).get("objects", []) if obj["id"] == door["id"]), None)
+        if after is None or not after.get("open"):
+            said = " / ".join(step.get("messages") or []) or "nothing"
+            return Outcome(False, "FAILED: door #%d %s on the way does not open by hand. Game says: %s" % (door["id"], door["name"], said))
+        opened.append("#%d %s" % (door["id"], door["name"]))
+    text = _answer_text(answer)
+    if answer.get("ok") and not (answer.get("info") or {}).get("arrived", True):
+        text = "still on the way (%s hexes left); call go_to again" % (answer.get("info") or {}).get("remaining", "?")
+    if opened:
+        text += " (opened on the way: %s)" % ", ".join(opened)
+    return Outcome(bool(answer.get("ok")), text)
+
+
+def _next_door(obs, target_area):
+    """First door on the shortest chain of areas from here to `target_area`."""
+    here = obs.get("area")
+    if not here or here == target_area:
+        return None
+    doors = [obj for obj in obs.get("objects", []) if obj["kind"] == "door" and len(obj.get("connects", [])) >= 2]
+    frontier = [(here, None)]
+    seen = {here}
+    while frontier:
+        area, first = frontier.pop(0)
+        if area == target_area:
+            return first
+        for door in doors:
+            if area in door["connects"]:
+                for other in door["connects"]:
+                    if other not in seen:
+                        seen.add(other)
+                        frontier.append((other, first or door))
+    return None
+
+
+def _critter(obs, target_id):
+    return next((critter for critter in obs.get("critters", []) if critter["id"] == target_id), None)
+
+
+def open_pockets(ctx, target_id, from_behind=True):
+    """Gets into position and opens the pickpocket window on a person."""
+    bridge = ctx["bridge"]
+    obs = ctx["obs"]
+    person = _critter(obs, target_id)
+    if person is None:
+        return Outcome(False, "FAILED: no person with that id")
+    if person.get("dead"):
+        return Outcome(False, "FAILED: it is dead; use search")
+    if obs["combat"].get("active"):
+        return Outcome(False, "FAILED: not possible during combat")
+
+    # From behind the victim notices far less often.
+    behind = person.get("behind_tile")
+    if from_behind and behind is not None and obs["player"].get("tile") != behind:
+        for _ in range(20):
+            step = bridge.call("move_to", tile=behind)
+            if not step.get("ok") or (step.get("info") or {}).get("arrived", True) or step.get("mode") != "map":
+                break
+    elif person["dist"] > 4:
+        walk(ctx, {"obj": target_id}, person.get("area"))
+    if bridge.observe(map=False)["mode"] != "map":
+        return Outcome(True, "interrupted on the way")
+
+    answer = bridge.call("use_skill", skill="steal", obj=target_id)
+    current = bridge.observe(map=False)
+    pockets = current.get("steal")
+    if current["mode"] != "loot" or not pockets:
+        return Outcome(False, "FAILED: could not get at their pockets. " + _answer_text(answer))
+    position = "you are in front of them, which makes it riskier" if pockets.get("from_front") else "you are behind them"
+    return Outcome(True, "the pockets of %s are open (%s): %d kinds of items" % (pockets.get("target", "?"), position, len(pockets.get("their_items", []))))
+
+
+def steal_move(ctx, pid, qty, planting):
+    """One item across in the open pickpocket window."""
+    bridge = ctx["bridge"]
+    pockets = ctx["obs"].get("steal") or {}
+    side = pockets.get("your_items" if planting else "their_items", [])
+    item = next((entry for entry in side if entry["pid"] == pid), None)
+    if item is None:
+        return Outcome(False, "FAILED: no item with pid %s in %s" % (pid, "YOUR ITEMS" if planting else "THEIR ITEMS"))
+    amount = item["qty"] if not qty or qty < 1 else min(qty, item["qty"])
+
+    answer = bridge.call("steal_plant" if planting else "steal_take", pid=pid, qty=amount)
+    if not answer.get("ok"):
+        return Outcome(False, "FAILED: " + answer.get("error", "?"))
+    info = answer.get("info") or {}
+    said = " / ".join(answer.get("messages") or [])
+    if info.get("caught"):
+        return Outcome(False, "CAUGHT %s %s! %s" % ("planting" if planting else "stealing", item["name"], said))
+    if not info.get("moved"):
+        return Outcome(False, "FAILED: there is no room for it (too heavy or too bulky). " + said)
+    return Outcome(True, "%s %dx %s unnoticed. %s" % ("planted" if planting else "stole", info["moved"], item["name"], said))
+
+
+def companion_transfer(ctx, target_id, pid, qty, giving):
+    """Moves an item between the character and a companion. Done through the
+    pickpocket window, where a companion never objects."""
+    bridge = ctx["bridge"]
+    obs = ctx["obs"]
+    person = _critter(obs, target_id)
+    if person is None or person.get("dead"):
+        return Outcome(False, "FAILED: no living companion with that id")
+    if not person.get("party_member"):
+        return Outcome(False, "FAILED: #%d %s is not your companion (for strangers use steal, or trade in a conversation)" % (target_id, person["name"]))
+    if pid is None:
+        return Outcome(False, "FAILED: pid is required")
+
+    opened = open_pockets(ctx, target_id, from_behind=False)
+    if not opened.ok or bridge.observe(map=False)["mode"] != "loot":
+        return Outcome(False, "FAILED: could not reach %s. %s" % (person["name"], opened.text))
+
+    pockets = bridge.observe(map=False).get("steal") or {}
+    outcome = steal_move(dict(ctx, obs={"steal": pockets}), pid, qty, giving)
+    for _ in range(3):
+        if bridge.observe(map=False)["mode"] != "loot":
+            break
+        bridge.call("key", key="escape")
+    if outcome.ok:
+        outcome.text = outcome.text.replace("planted", "gave %s" % person["name"]).replace("stole", "took from %s" % person["name"]).replace(" unnoticed", "")
+    return outcome
+
+
+def rest(args, ctx):
+    """Drives the Pip-Boy alarm clock: open it, pick a duration, close it."""
+    bridge = ctx["bridge"]
+    obs = ctx["obs"]
+    if not (obs.get("map") or {}).get("can_rest_here", False):
+        return Outcome(False, "FAILED: you cannot rest here (enemies nearby, or resting is not allowed on this map)")
+
+    until = {"morning": 8, "noon": 9, "evening": 10, "midnight": 11, "healed": 12}
+    if args.get("until") in until:
+        choice = until[args["until"]]
+        label = "until " + args["until"]
+    else:
+        try:
+            hours = max(1, min(6, int(args.get("hours") or 1)))
+        except (TypeError, ValueError):
+            hours = 1
+        choice = 1 + hours
+        label = "%d hour(s)" % hours
+
+    before = obs["time"]["ticks"]
+    hp_before = obs["player"]["hp"]
+    # 'z' opens the alarm clock; 510 + n is the n-th line of its list.
+    bridge.call("keys", keys="z,%d" % (510 + choice), delay=900)
+
+    # Any key interrupts a rest, so wait until the clock stops running before
+    # closing the Pip-Boy.
+    last = bridge.observe(map=False)
+    for _ in range(90):
+        if last["mode"] != "pipboy" or not last.get("in_game"):
+            break
+        bridge.call("wait", ms=1000)
+        current = bridge.observe(map=False)
+        if not current.get("in_game") or current["time"]["ticks"] - last["time"]["ticks"] < 600:
+            last = current
+            break
+        last = current
+
+    for _ in range(6):
+        current = bridge.observe(map=False)
+        if current["mode"] == "map":
+            break
+        bridge.call("key", key="enter" if current["mode"] == "message_box" else "escape")
+    current = bridge.observe(map=False)
+    if not current.get("in_game"):
+        return Outcome(False, "FAILED: something interrupted the rest")
+    hours_passed = (current["time"]["ticks"] - before) / 36000.0
+    if hours_passed < 0.1:
+        return Outcome(False, "FAILED: the game did not let you rest")
+    return Outcome(True, "rested %s: %.1f hours passed, HP %d -> %d" % (label, hours_passed, hp_before, current["player"]["hp"]))
+
+
+def request_fight(target_id, reason, ctx):
+    bridge = ctx["bridge"]
+    obs = ctx["obs"]
+    cfg = ctx["cfg"]
+    log = ctx["log"]
+
+    target = next((critter for critter in obs.get("critters", []) if critter["id"] == target_id), None)
+    if target is None:
+        return Outcome(False, "FAILED: no critter with that id")
+    if target.get("dead"):
+        return Outcome(False, "FAILED: it is already dead")
+    if target.get("party_member"):
+        return Outcome(False, "FAILED: that is your companion")
+
+    # Everybody on its side who stands close will join.
+    radius = int(cfg.get("fight_join_radius", 12))
+    opponents = [critter for critter in obs.get("critters", [])
+                 if not critter.get("dead") and critter.get("team") == target.get("team")
+                 and (critter["id"] == target_id or abs(critter["dist"] - target["dist"]) <= radius and critter["dist"] <= target["dist"] + radius)]
+    win, death, weapon = combat.estimate(obs, opponents)
+    odds = "win %d%%, death %d%% against %d opponent(s) [%s], using %s" % (
+        round(win * 100), round(death * 100), len(opponents), ", ".join(sorted(set(c["name"] for c in opponents))), weapon["name"])
+    friends = combat.companions(obs)
+    if friends:
+        odds += ", with %s at your side" % ", ".join(c["name"] for c in friends)
+    log("    bramka walki: " + odds)
+
+    if win <= death or win < float(cfg.get("min_win_chance", 0.5)):
+        return Outcome(False, "FIGHT DENIED by the safety check: " + odds + ". Get stronger, heal, find a better weapon, or avoid it.")
+
+    # Free before the fight starts: the right weapon in hand.
+    holding = (obs["player"].get("attack") or {}).get("with", "unarmed")
+    if weapon["pid"] is not None and weapon["name"] != holding:
+        bridge.call("equip", item=weapon["pid"])
+    elif weapon["pid"] is None and holding != "unarmed":
+        bridge.call("unequip")
+
+    # Close in until the first attack is possible.
+    for _ in range(4):
+        current = bridge.observe(map=False)
+        if current["mode"] != "map":
+            break
+        fresh = next((critter for critter in current.get("critters", []) if critter["id"] == target_id), None)
+        if fresh is None or fresh.get("dead"):
+            return Outcome(False, "FAILED: the target is gone")
+        if fresh.get("shot") == "ok" and (fresh.get("to_hit", 0) >= int(cfg.get("min_to_hit", 35)) or fresh["dist"] <= 1):
+            break
+        step = bridge.call("move_to", obj=target_id)
+        if not step.get("ok"):
+            break
+
+    # The opening attack is made the same way as every later one: plain,
+    # aimed or a burst, whichever promises the most.
+    how = {}
+    current = bridge.observe(map=False)
+    fresh = next((critter for critter in current.get("critters", []) if critter["id"] == target_id), None)
+    if fresh is not None and current["mode"] == "map":
+        plan = combat.choose_attack(current["player"], fresh, current["player"].get("ap_max", 6), cfg)
+        if plan and plan.get("mode"):
+            how["mode"] = plan["mode"]
+        if plan and plan.get("aim"):
+            how["aim"] = plan["aim"]
+    answer = bridge.call("attack", obj=target_id, **how)
+    if not answer.get("ok"):
+        return Outcome(False, "Fight was approved (" + odds + ") but the attack could not start: " + answer.get("error", "?"))
+    return Outcome(True, "FIGHT APPROVED (" + odds + "). " + _answer_text(answer))

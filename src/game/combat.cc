@@ -1,4 +1,5 @@
 #include "game/combat.h"
+#include "game/agent_bridge.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -2142,6 +2143,7 @@ void combat_turn_run()
 // 0x4206B0
 static int combat_input()
 {
+    AgentModeScope agentModeScope(AGENT_MODE_COMBAT);
     int input;
 
     while ((combat_state & COMBAT_STATE_0x02) != 0) {
@@ -2168,6 +2170,7 @@ static int combat_input()
         }
 
         input = get_input();
+        agent_bridge_run_pending();
 
         if (input == KEY_SPACE) {
             break;
@@ -3475,6 +3478,8 @@ void death_checks(Attack* attack)
 // 0x422418
 void apply_damage(Attack* attack, bool animated)
 {
+    agent_bridge_on_attack(attack->attacker, attack->defender, attack->defenderDamage, attack->defenderFlags, attack->attackerDamage, attack->attackerFlags);
+
     Object* attacker = attack->attacker;
     bool attackerIsCritter = attacker != NULL && FID_TYPE(attacker->fid) == OBJ_TYPE_CRITTER;
 
@@ -4472,11 +4477,24 @@ bool combat_to_hit(Object* target, int* accuracy)
 }
 
 // 0x423D98
+// CE (agent): an attack mode or a body part picked through the bridge is good
+// for one attack; however this function is left, the plain attack is back.
+struct AgentAttackReset {
+    ~AgentAttackReset()
+    {
+        if (agent_bridge_enabled()) {
+            agent_bridge_attack_reset();
+        }
+    }
+};
+
 void combat_attack_this(Object* a1)
 {
     if (a1 == NULL) {
         return;
     }
+
+    AgentAttackReset agentAttackReset;
 
     if ((combat_state & 0x02) == 0) {
         return;
@@ -4566,6 +4584,13 @@ void combat_attack_this(Object* a1)
     }
 
     int hitLocation;
+    // CE (agent): the body part comes with the command; there is nobody to
+    // click through the picker window.
+    if (agent_bridge_enabled()) {
+        combat_attack(obj_dude, a1, hitMode, agent_bridge_called_shot());
+        return;
+    }
+
     if (get_called_shot_location(a1, &hitLocation, hitMode) != -1) {
         combat_attack(obj_dude, a1, hitMode, hitLocation);
     }
@@ -4752,6 +4777,28 @@ void combat_delete_critter(Object* obj)
 
     obj->data.critter.combat.whoHitMe = NULL;
     combatai_delete_critter(obj);
+}
+
+// CE (agent): true while an attack started by a combatant is still playing.
+bool agent_combat_busy()
+{
+    return combat_turn_running > 0;
+}
+
+// CE (agent): true if `obj` takes part in the current fight.
+bool agent_combat_is_combatant(Object* obj)
+{
+    if (!isInCombat() || combat_list == NULL) {
+        return false;
+    }
+
+    for (int index = 0; index < list_com; index++) {
+        if (combat_list[index] == obj) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 } // namespace fallout

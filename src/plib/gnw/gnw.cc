@@ -1,4 +1,5 @@
 #include "plib/gnw/gnw.h"
+#include "game/agent_bridge.h"
 
 #include <algorithm>
 
@@ -1328,6 +1329,53 @@ bool GNWSystemError(const char* text)
     SDL_SetCursor(prev);
     SDL_FreeCursor(cursor);
     return true;
+}
+
+// CE (agent): lists enabled buttons of visible windows, top-most first. Stops
+// after the first modal window because nothing below it receives input.
+int agent_gnw_collect_buttons(AgentButtonInfo* out, int capacity, bool* hasModalPtr)
+{
+    int count = 0;
+    bool hasModal = false;
+
+    for (int index = num_windows - 1; index >= 1; index--) {
+        Window* w = window[index];
+        if (w == NULL || (w->flags & WINDOW_HIDDEN) != 0) {
+            continue;
+        }
+
+        for (Button* button = w->buttonListHead; button != NULL; button = button->next) {
+            if ((button->flags & BUTTON_FLAG_DISABLED) != 0) {
+                continue;
+            }
+
+            int key = button->leftMouseUpEventCode != -1 ? button->leftMouseUpEventCode : button->lefMouseDownEventCode;
+            if (key == -1 && button->leftMouseUpProc == NULL && button->leftMouseDownProc == NULL) {
+                continue;
+            }
+
+            if (count < capacity) {
+                out[count].x = w->rect.ulx + button->rect.ulx;
+                out[count].y = w->rect.uly + button->rect.uly;
+                out[count].width = button->rect.lrx - button->rect.ulx + 1;
+                out[count].height = button->rect.lry - button->rect.uly + 1;
+                out[count].key = key;
+                out[count].window = w->id;
+                count++;
+            }
+        }
+
+        if ((w->flags & WINDOW_MODAL) != 0) {
+            hasModal = true;
+            break;
+        }
+    }
+
+    if (hasModalPtr != NULL) {
+        *hasModalPtr = hasModal;
+    }
+
+    return count;
 }
 
 } // namespace fallout

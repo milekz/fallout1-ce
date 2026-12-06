@@ -1,4 +1,5 @@
 #include "main.h"
+#include "game/agent_bridge.h"
 
 // NOTE: Actual file name is unknown. Functions in this module do not present
 // in debug symbols from `mapper2.exe`. In OS X binary these functions appear
@@ -310,6 +311,7 @@ static void main_unload_new()
 // 0x472A54
 static void main_game_loop()
 {
+    AgentModeScope agentModeScope(AGENT_MODE_MAP);
     bool cursorWasHidden = mouse_hidden();
     if (cursorWasHidden) {
         mouse_show();
@@ -323,6 +325,7 @@ static void main_game_loop()
         sharedFpsLimiter.mark();
 
         int keyCode = get_input();
+        agent_bridge_run_pending();
         game_handle_input(keyCode, false);
 
         scripts_check_state();
@@ -336,6 +339,7 @@ static void main_game_loop()
         if ((obj_dude->data.critter.combat.results & (DAM_DEAD | DAM_KNOCKED_OUT)) != 0) {
             main_show_death_scene = 1;
             game_user_wants_to_quit = 2;
+            agent_bridge_on_event("player_died", "");
         }
 
         renderPresent();
@@ -483,6 +487,7 @@ static void main_selfrun_play()
 // 0x472D90
 static void main_death_scene()
 {
+    AgentModeScope agentModeScope(AGENT_MODE_DEATH);
     // 0x4725B0
     static const char* deathFileNameList[] = {
         "narrator\\nar_3",

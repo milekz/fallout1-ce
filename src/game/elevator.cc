@@ -1,4 +1,5 @@
 #include "game/elevator.h"
+#include "game/agent_bridge.h"
 
 #include <ctype.h>
 #include <string.h>
@@ -240,6 +241,7 @@ static unsigned char* grphbmp[ELEVATOR_FRM_COUNT];
 // 0x437E8C
 int elevator_select(int elevator, int* mapPtr, int* elevationPtr, int* tilePtr)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_ELEVATOR);
     if (elevator < 0 || elevator >= ELEVATOR_COUNT) {
         return -1;
     }

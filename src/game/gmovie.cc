@@ -1,4 +1,5 @@
 #include "game/gmovie.h"
+#include "game/agent_bridge.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -103,6 +104,11 @@ int gmovie_play(int game_movie, int game_movie_flags)
 {
     dir_entry de;
     char movieFilePath[COMPAT_MAX_PATH];
+
+    // CE (agent): cutscenes are skipped when an LLM is playing.
+    if (agent_bridge_enabled()) {
+        return 0;
+    }
 
     debug_printf("\nPlaying movie: %s\n", movie_list[game_movie]);
 

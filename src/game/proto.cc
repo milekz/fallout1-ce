@@ -1750,7 +1750,8 @@ int proto_ptr(int pid, Proto** protoPtr)
     while (protoListExtent != NULL) {
         for (int index = 0; index < protoListExtent->length; index++) {
             Proto* proto = (Proto*)protoListExtent->proto[index];
-            if (pid == proto->pid) {
+            // CE: A prototype that failed to load leaves an empty slot behind.
+            if (proto != NULL && pid == proto->pid) {
                 *protoPtr = proto;
                 return 0;
             }

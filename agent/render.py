@@ -1,0 +1,417 @@
+"""Turns a bridge observation into the text the models read, and compares two
+observations to tell what an action changed."""
+
+SKILL_ORDER = ["small_guns", "big_guns", "energy_weapons", "unarmed", "melee_weapons", "throwing", "first_aid", "doctor",
+               "sneak", "lockpick", "steal", "traps", "science", "repair", "speech", "barter", "gambling", "outdoorsman"]
+
+MAP_LEGEND = "@ you, # wall/obstacle, . floor, + closed door, / open door, E exit, c critter, H hostile, x corpse, C container, i item, > stairs/ladder/elevator, * usable object"
+
+CONTROLS = {
+    "inventory": "This is the inventory screen. Close it with close_screen.",
+    "pipboy": "This is the Pip-Boy. Close it with close_screen.",
+    "automap": "This is the automap. Close it with close_screen.",
+    "options": "This is the options menu. Close it with close_screen.",
+    "skilldex": "This is the skilldex. Close it with close_screen.",
+    "character_editor": "This is the character screen. Close it with press_key 'enter' (done) or close_screen.",
+    "loadsave": "This is the save/load screen. press_key up/down picks a slot, 'enter' confirms, 'escape' cancels.",
+    "message_box": "A message box is open. confirm (Enter/Yes) or cancel (Escape/No).",
+    "death": "The character is dead. press_key 'escape' to continue to the main menu.",
+    "credits": "press_key 'escape' to leave.",
+    "endgame": "press_key 'escape' to continue.",
+    "quantity": "A quantity picker is open. press_key 'enter' accepts.",
+    "loot": "This is a container screen. close_screen closes it.",
+    "steal": "Pick what to take (or plant), one kind of item per move, or close_screen to step away. If you are caught the owner usually attacks.",
+    "use_item_on": "Pick-an-item screen. close_screen cancels.",
+    "elevator": "Elevator panel: press_key '1'..'4' picks a floor, 'escape' cancels.",
+}
+
+
+def clock(hour):
+    return "%02d:%02d" % (hour // 100, hour % 100)
+
+
+def _weapon_text(item, melee_damage):
+    weapon = item.get("weapon") or {}
+    dmg_max = weapon.get("dmg_max", 0)
+    if weapon.get("range", 1) <= 2:
+        dmg_max += melee_damage
+    text = "%d-%d dmg, range %d, %d AP, %s %d%%" % (weapon.get("dmg_min", 0), dmg_max, weapon.get("range", 1), weapon.get("ap", 0),
+                                                 weapon.get("skill", "?"), weapon.get("skill_level", 0))
+    if "ammo_max" in weapon:
+        text += ", ammo %d/%d" % (weapon.get("ammo", 0), weapon["ammo_max"])
+    return text
+
+
+def render_player(player, full=True):
+    lines = []
+    head = "YOU: %s, level %d, HP %d/%d, AC %d, AP %d, XP %d/%d" % (
+        player["name"], player["level"], player["hp"], player["max_hp"], player["ac"], player["ap_max"], player["xp"], player["next_level_xp"])
+    if player.get("poison"):
+        head += ", POISONED %d" % player["poison"]
+    if player.get("radiation"):
+        head += ", RADIATION %d" % player["radiation"]
+    if player.get("injuries"):
+        head += ", " + ", ".join(player["injuries"])
+    if player.get("sneaking"):
+        head += ", sneaking"
+    lines.append(head)
+    special = player["special"]
+    lines.append("SPECIAL: " + " ".join("%s %d" % (key, special[key]) for key in ("ST", "PE", "EN", "CH", "IN", "AG", "LK")))
+    skills = player["skills"]
+    lines.append("SKILLS: " + ", ".join("%s %d" % (name, skills[name]) for name in SKILL_ORDER if name in skills))
+    if not full:
+        return lines
+
+    def hand(name):
+        value = player.get(name)
+        return value if value else "empty"
+
+    active = player.get("active_hand", "left")
+    attack = player.get("attack") or {}
+    lines.append("HANDS: left=%s, right=%s, active=%s | ARMOR: %s | attack now: %s, %d-%d dmg, range %d, %d AP" % (
+        hand("left_hand"), hand("right_hand"), active, player.get("armor") or "none",
+        attack.get("with", "?"), attack.get("dmg_min", 0), attack.get("dmg_max", 0), attack.get("range", 1), attack.get("ap_cost", 0)))
+    modes = player.get("attack_modes") or []
+    if len(modes) > 1 or any(mode.get("can_aim") for mode in modes):
+        parts = []
+        for mode in modes:
+            text = "%s = %s, %d AP, range %d" % (mode["mode"], mode["kind"], mode.get("ap", 0), mode.get("range", 1))
+            if mode["kind"] == "burst":
+                text += ", %d rounds a burst" % mode.get("rounds", 0)
+            text += ", can be aimed (+1 AP)" if mode.get("can_aim") else ", cannot be aimed"
+            parts.append(text)
+        lines.append("ATTACK MODES of the weapon in hand: " + "; ".join(parts))
+    lines.append("CAPS: %d | WEIGHT: %d/%d" % (player.get("caps", 0), player.get("carry_weight", 0), player.get("carry_max", 0)))
+
+    items = []
+    for item in player.get("inventory", []):
+        text = "%s x%d (pid %d, %s" % (item["name"], item["qty"], item["pid"], item.get("type", "?"))
+        if item.get("type") == "weapon":
+            text += ": " + _weapon_text(item, player.get("melee_damage", 0))
+        if item.get("equipped"):
+            text += ", in " + item["equipped"].replace("_", " ")
+        items.append(text + ")")
+    lines.append("INVENTORY: " + ("; ".join(items) if items else "empty"))
+    return lines
+
+
+def _carried_text(critter):
+    items = []
+    for item in critter.get("carries", []):
+        text = "%s x%d (pid %d" % (item["name"], item["qty"], item["pid"])
+        weapon = item.get("weapon") or {}
+        if "ammo_max" in weapon:
+            text += ", ammo %d/%d" % (weapon.get("ammo", 0), weapon["ammo_max"])
+        if item.get("equipped"):
+            text += ", in hand" if item["equipped"] != "armor" else ", worn"
+        items.append(text + ")")
+    return "; ".join(items) if items else "nothing"
+
+
+def _companion_line(critter):
+    import combat
+    arms = combat.companion_arms(critter)
+    text = "#%d %s HP %d/%d, %d hexes %s | fights with %s (%d-%d dmg)" % (
+        critter["id"], critter["name"], critter["hp"], critter["max_hp"], critter["dist"], critter["dir"],
+        arms["name"], arms["dmg"][0], arms["dmg"][1])
+    if critter.get("armor"):
+        text += ", wears " + critter["armor"]
+    if critter.get("knocked_out"):
+        text += " [knocked out]"
+    if critter["hp"] < critter["max_hp"] * 0.5:
+        text += " [BADLY HURT: heal with use_skill first_aid/doctor or use_item_on a stimpak]"
+    return text + " | carries: " + _carried_text(critter)
+
+
+def _combat_detail(critter):
+    """Hit chances for every attack mode and body part (when the model fights)."""
+    parts = []
+    for name, numbers in sorted((critter.get("modes") or {}).items()):
+        text = "%s %d%%" % (name, max(0, numbers.get("to_hit", 0)))
+        if numbers.get("shot") and numbers["shot"] != "ok":
+            text += " (%s)" % numbers["shot"].replace("_", " ")
+        aimed = numbers.get("aimed") or {}
+        if aimed:
+            text += " [aimed: " + ", ".join("%s %d%%" % (spot, max(0, aimed[spot])) for spot in ("eyes", "head", "groin", "arms", "legs") if spot in aimed) + "]"
+        if "burst_enemies" in numbers:
+            also = numbers.get("burst_also_hits") or []
+            text += " [burst also hits %d more enemies%s]" % (numbers["burst_enemies"], "; WOULD HIT " + ", ".join(also) if also else "")
+        parts.append(text)
+    return "; ".join(parts)
+
+
+def _critter_line(critter, area_alias, combat, detail=False):
+    if critter.get("dead"):
+        return "#%d %s (dead, %d items to search), %d hexes %s%s" % (
+            critter["id"], critter["name"], critter.get("items", 0), critter["dist"], critter["dir"], area_alias(critter.get("area")))
+    tags = []
+    if critter.get("party_member"):
+        tags.append("your companion")
+    if combat:
+        tags.append("HOSTILE" if critter.get("hostile") else "not fighting")
+    if critter.get("knocked_out"):
+        tags.append("knocked out")
+    if critter.get("can_talk") and not combat:
+        tags.append("can talk")
+    threat = critter.get("threat") or {}
+    text = "#%d %s HP %d/%d, %d hexes %s%s" % (critter["id"], critter["name"], critter["hp"], critter["max_hp"],
+                                             critter["dist"], critter["dir"], area_alias(critter.get("area")))
+    if tags:
+        text += " [" + ", ".join(tags) + "]"
+    text += " | your hit chance %d%%" % max(0, critter.get("to_hit", 0))
+    if critter.get("shot") and critter["shot"] != "ok":
+        text += " (%s)" % critter["shot"].replace("_", " ")
+    if critter.get("blocked_by"):
+        text += ", line of fire blocked by %s" % critter["blocked_by"]
+    if detail and critter.get("hostile") and critter.get("modes"):
+        text += " | " + _combat_detail(critter)
+    text += " | it: %s, hits you %d%% for %d-%d" % (critter.get("weapon", "unarmed"), threat.get("to_hit_you", 0),
+                                                  threat.get("dmg_min", 0), threat.get("dmg_max", 0))
+    return text
+
+
+def _object_line(obj, area_alias):
+    kind = obj["kind"]
+    text = "#%d %s (%s" % (obj["id"], obj["name"], kind.replace("_", " "))
+    if kind == "door":
+        text += ", open" if obj.get("open") else ", closed"
+        if obj.get("locked"):
+            text += ", LOCKED"
+    elif kind == "container":
+        text += ", LOCKED" if obj.get("locked") else ""
+        text += ", %d items inside" % obj.get("items", 0)
+    if obj.get("leads_to"):
+        text += ", leads to " + obj["leads_to"]
+    text += "), %d hexes %s%s" % (obj["dist"], obj["dir"], area_alias(obj.get("area")))
+    return text
+
+
+def render(obs, world=None, opts=None):
+    """The whole situation as text."""
+    opts = opts or {}
+    mode = obs["mode"]
+    lines = ["SCREEN: " + mode.replace("_", " ")]
+
+    def area_alias(area_id):
+        if not area_id or world is None or "map" not in obs:
+            return ""
+        return ", area " + world.alias(obs["map"]["file"], obs["map"]["level"], area_id)
+
+    if obs.get("in_game"):
+        game_map = obs["map"]
+        when = obs["time"]
+        lines.append("PLACE: %s (%s), level %d%s | DATE: %s %s, day %d of the journey" % (
+            game_map.get("name", "?"), game_map["file"], game_map["level"],
+            ", town: " + game_map["town"] if game_map.get("town") else "", when["date"], clock(when["hour"]), when["days_played"] + 1))
+        if "vault_water_days_left" in obs:
+            lines.append("VAULT 13 WATER: %d days left" % obs["vault_water_days_left"])
+        lines += render_player(obs["player"])
+        quests = obs.get("quests") or []
+        if quests:
+            lines.append("QUESTS: " + "; ".join("[%s] %s%s" % (q["location"], q["text"], " (done)" if q["completed"] else "") for q in quests))
+    elif "player" in obs:
+        lines += render_player(obs["player"], full=False)
+
+    if mode in ("map", "combat") and obs.get("in_game"):
+        combat = obs["combat"]
+        if combat.get("active"):
+            lines.append("COMBAT: your turn, AP %d (+%d move only), turn %d" % (combat.get("ap", 0), combat.get("free_move", 0), combat.get("turn", 0)))
+
+        here = obs.get("area")
+        area_lines = []
+        for area in obs.get("areas", []):
+            alias = world.alias(obs["map"]["file"], obs["map"]["level"], area["id"]) if world else area["id"]
+            text = "%s%s: %d hexes" % (alias, " (YOU ARE HERE)" if area.get("here") else ", %d hexes %s, tile %d" % (area.get("dist", 0), area.get("dir", "?"), area["tile"]), area["size"])
+            if area.get("doors"):
+                text += ", doors " + ", ".join("#%d" % door for door in area["doors"])
+            for index, exit_info in enumerate(area.get("exits", [])):
+                text += " | EXIT to %s: tile %d, %d hexes %s" % (exit_info["to"], exit_info["tile"], exit_info["dist"], exit_info["dir"])
+            area_lines.append(text)
+        if area_lines:
+            lines.append("AREAS OF THIS MAP (rooms joined by doors):")
+            lines += ["  " + text for text in area_lines]
+
+        critters = obs.get("critters", [])
+        limit = int(opts.get("max_critters", 14))
+        friends = [c for c in critters if c.get("party_member") and not c.get("dead")]
+        if friends:
+            lines.append("YOUR COMPANIONS (they follow you and fight on their own; give_item / take_item move things between you; to make one wait, leave or change tactics, talk to it):")
+            lines += ["  " + _companion_line(c) for c in friends]
+        if critters:
+            lines.append("CRITTERS (nearest first, %d in total):" % len(critters))
+            lines += ["  " + _critter_line(c, area_alias, combat.get("active"), opts.get("combat_detail", False)) for c in critters[:limit]]
+        else:
+            lines.append("CRITTERS: none in sight")
+
+        objects = obs.get("objects", [])
+        limit = int(opts.get("max_objects", 24))
+        if objects:
+            lines.append("OBJECTS (nearest first, %d in total):" % len(objects))
+            lines += ["  " + _object_line(o, area_alias) for o in objects[:limit]]
+
+        opened = obs.get("open") or {}
+        if opened:
+            lines.append("FREE HEXES IN A STRAIGHT LINE: " + ", ".join("%s %d" % (key, opened[key]) for key in ("NW", "NE", "E", "SE", "SW", "W") if key in opened))
+
+        if opts.get("ascii_map", True) and obs.get("ascii_map"):
+            lines.append("MAP AROUND YOU, north is up (%s):" % MAP_LEGEND)
+            lines += [line.rstrip() for line in obs["ascii_map"]]
+
+    dialog = obs.get("dialog")
+    if dialog and mode == "dialog":
+        lines.append("CONVERSATION WITH: %s" % dialog.get("npc", "?"))
+        if dialog.get("last_choice_reaction"):
+            lines.append("Their reaction to your last line: %s" % dialog["last_choice_reaction"])
+        lines.append("THEY SAY: " + dialog.get("reply", "").strip())
+        lines.append("YOUR OPTIONS:")
+        for option in dialog.get("options", []):
+            text = "  %d. %s" % (option["n"], option["text"].lstrip("* ").strip())
+            extra = []
+            if option.get("requires_iq"):
+                iq = option["requires_iq"]
+                extra.append("requires Intelligence %s %d" % (">=" if iq > 0 else "<=", abs(iq)))
+            if option.get("reaction"):
+                extra.append("they will take it as: " + option["reaction"])
+            if option.get("known"):
+                extra.append(option["known"])
+            if extra:
+                text += "   [" + "; ".join(extra) + "]"
+            lines.append(text)
+        for option in dialog.get("unavailable", []):
+            iq = option.get("requires_iq", 0)
+            lines.append("  (not available to you, requires Intelligence %s %d: %s)" % (">=" if iq > 0 else "<=", abs(iq), option["text"].strip()))
+
+    barter = obs.get("barter")
+    if barter and mode == "barter":
+        lines.append("TRADING WITH: %s. You have %d caps. Prices below already include your Barter skill; what you give counts at its listed value." % (
+            barter.get("merchant", "?"), barter.get("your_caps", 0)))
+        lines.append("THEIR GOODS:")
+        for item in barter.get("goods", []):
+            text = "  %s x%d (pid %d, %s) price %d each" % (item["name"], item["qty"], item["pid"], item.get("type", "?"), item.get("price", 0))
+            if item.get("type") == "weapon":
+                text += " [" + _weapon_text(item, 0) + "]"
+            elif "ac" in item:
+                text += " [armor class %d]" % item["ac"]
+            lines.append(text)
+        lines.append("YOUR GOODS (value each): " + "; ".join("%s x%d (pid %d) %d%s" % (
+            item["name"], item["qty"], item["pid"], item.get("value", 0), ", in use" if item.get("equipped") else "") for item in obs["player"].get("inventory", [])))
+
+    pockets = obs.get("steal")
+    if pockets and mode == "loot":
+        lines.append("PICKING THE POCKETS OF: %s (#%d). Your Steal skill: %d%%. %s" % (
+            pockets.get("target", "?"), pockets.get("target_id", 0), pockets.get("your_skill", 0),
+            "It is your companion: nothing here can fail." if pockets.get("party_member") else
+            ("You stand IN FRONT of them, which adds 25 points of risk to every item." if pockets.get("from_front") else "You stand behind them.")))
+        lines.append("THEIR ITEMS (what they hold in their hands or wear cannot be taken):")
+        for item in pockets.get("their_items", []):
+            lines.append("  %s x%d (pid %d, %s, value %d each) - chance of being caught: %d%%" % (
+                item["name"], item["qty"], item["pid"], item.get("type", "?"), item.get("value", 0), item.get("caught_chance", 0)))
+        if not pockets.get("their_items"):
+            lines.append("  nothing")
+        mine = pockets.get("your_items", [])
+        lines.append("YOUR ITEMS (to plant): " + ("; ".join("%s x%d (pid %d, caught %d%%)" % (item["name"], item["qty"], item["pid"], item.get("caught_chance", 0)) for item in mine) or "nothing"))
+        lines.append(CONTROLS["steal"])
+
+    worldmap = obs.get("worldmap")
+    if worldmap and mode == "worldmap":
+        lines.append("WORLD MAP: you are at x=%d y=%d (the map is 1400 wide, 1500 tall; x grows east, y grows south), terrain %s%s%s" % (
+            worldmap["x"], worldmap["y"], worldmap.get("terrain", "?"),
+            ", at " + worldmap["town_here"] if worldmap.get("town_here") else "",
+            ", travelling" if worldmap.get("moving") else ", standing still"))
+        lines.append("TOWNS (travel_to accepts a town name or x,y):")
+        for town in worldmap.get("towns", []):
+            dx = town["x"] - worldmap["x"]
+            dy = town["y"] - worldmap["y"]
+            lines.append("  %s at x=%d y=%d (%s%d east, %s%d south)%s" % (town["name"], town["x"], town["y"], "+" if dx >= 0 else "", dx,
+                                                                         "+" if dy >= 0 else "", dy, " - marked on your map" if town["known"] else " - not on your map yet"))
+
+    townmap = obs.get("townmap")
+    if townmap and mode == "townmap":
+        lines.append("TOWN MAP of %s. Entrances you know:" % townmap.get("town", "?"))
+        for entrance in townmap.get("entrances", []):
+            lines.append("  %d. %s (%s)" % (entrance["n"], entrance["name"], entrance["map"]))
+
+    box = obs.get("message_box")
+    if box:
+        lines.append("MESSAGE BOX: %s %s" % (box.get("title", ""), " ".join(box.get("body", []))))
+
+    if mode in CONTROLS and not (mode == "loot" and obs.get("steal")):
+        lines.append(CONTROLS[mode])
+
+    return "\n".join(lines)
+
+
+def effects(prev, cur, gvar_names=None):
+    """What changed between two observations, as short sentences."""
+    out = []
+    if prev is None:
+        return out
+
+    if prev["mode"] != cur["mode"]:
+        out.append("screen changed: %s -> %s" % (prev["mode"], cur["mode"]))
+
+    a = prev.get("player") if prev.get("in_game") else None
+    b = cur.get("player") if cur.get("in_game") else None
+    if a and b:
+        if a["hp"] != b["hp"]:
+            out.append("HP %d -> %d" % (a["hp"], b["hp"]))
+        if a["xp"] != b["xp"]:
+            out.append("XP %+d (now %d)" % (b["xp"] - a["xp"], b["xp"]))
+        if a["level"] != b["level"]:
+            out.append("LEVEL UP: now level %d" % b["level"])
+        for key, label in (("caps", "caps"), ("karma", "karma"), ("reputation", "reputation"), ("poison", "poison"), ("radiation", "radiation"), ("max_hp", "max HP")):
+            if a.get(key, 0) != b.get(key, 0):
+                out.append("%s %+d (now %d)" % (label, b.get(key, 0) - a.get(key, 0), b.get(key, 0)))
+        for name in SKILL_ORDER:
+            if a["skills"].get(name) != b["skills"].get(name):
+                out.append("skill %s %d -> %d" % (name, a["skills"].get(name, 0), b["skills"].get(name, 0)))
+        for key in a["special"]:
+            if a["special"][key] != b["special"].get(key):
+                out.append("%s %d -> %d" % (key, a["special"][key], b["special"].get(key, 0)))
+
+        def bag(player):
+            counts = {}
+            for item in player.get("inventory", []):
+                counts[item["name"]] = counts.get(item["name"], 0) + item["qty"]
+            return counts
+
+        before, after = bag(a), bag(b)
+        for name in sorted(set(before) | set(after)):
+            delta = after.get(name, 0) - before.get(name, 0)
+            if delta > 0:
+                out.append("gained %dx %s" % (delta, name))
+            elif delta < 0:
+                out.append("lost %dx %s" % (-delta, name))
+        for key in ("left_hand", "right_hand", "armor"):
+            if a.get(key) != b.get(key):
+                out.append("%s: %s -> %s" % (key.replace("_", " "), a.get(key) or "empty", b.get(key) or "empty"))
+        if a.get("injuries") != b.get("injuries"):
+            out.append("injuries now: %s" % (", ".join(b.get("injuries") or []) or "none"))
+
+    if prev.get("in_game") and cur.get("in_game"):
+        if prev["map"]["file"] != cur["map"]["file"] or prev["map"]["level"] != cur["map"]["level"]:
+            out.append("moved to %s (%s) level %d" % (cur["map"].get("name", "?"), cur["map"]["file"], cur["map"]["level"]))
+        elif a and b and a.get("tile") != b.get("tile"):
+            out.append("you moved (tile %d -> %d)" % (a["tile"], b["tile"]))
+        if prev["combat"].get("active") != cur["combat"].get("active"):
+            out.append("COMBAT STARTED" if cur["combat"].get("active") else "combat is over")
+        old_quests = dict(((q["location"], q["text"]), q["completed"]) for q in prev.get("quests") or [])
+        for quest in cur.get("quests") or []:
+            key = (quest["location"], quest["text"])
+            if key not in old_quests:
+                out.append("NEW QUEST: [%s] %s" % key)
+            elif quest["completed"] and not old_quests[key]:
+                out.append("QUEST DONE: [%s] %s" % key)
+        hours = (cur["time"]["ticks"] - prev["time"]["ticks"]) / 36000.0
+        if hours >= 0.25:
+            out.append("%.1f hours of game time passed" % hours)
+        for index, old, new in cur.get("gvar_changes") or []:
+            name = (gvar_names or {}).get(index, "GVAR_%d" % index)
+            if name == "GVAR_VAULT_WATER":
+                continue
+            out.append("game flag %s: %d -> %d" % (name, old, new))
+        if cur.get("dialog") and prev.get("dialog") and "npc_reaction" in cur["dialog"] and "npc_reaction" in prev["dialog"]:
+            if cur["dialog"]["npc_reaction"] != prev["dialog"]["npc_reaction"]:
+                out.append("their attitude towards you: %d -> %d" % (prev["dialog"]["npc_reaction"], cur["dialog"]["npc_reaction"]))
+
+    return out

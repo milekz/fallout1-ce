@@ -1,4 +1,5 @@
 #include "plib/gnw/winmain.h"
+#include "game/agent_bridge.h"
 
 #include <stdlib.h>
 
@@ -58,7 +59,9 @@ int main(int argc, char* argv[])
     chdir(SDL_AndroidGetExternalStoragePath());
 #endif
 
-    SDL_ShowCursor(SDL_DISABLE);
+    // CE (agent): in agent mode the user's cursor stays visible and free.
+    agent_bridge_init();
+    SDL_ShowCursor(agent_bridge_enabled() ? SDL_ENABLE : SDL_DISABLE);
 
     GNW95_isActive = true;
     rc = gnw_main(argc, argv);

@@ -1,4 +1,5 @@
 #include "game/object.h"
+#include "game/agent_bridge.h"
 
 #include <assert.h>
 #include <string.h>
@@ -4924,6 +4925,36 @@ static int obj_preload_sort(const void* a1, const void* a2)
 
     cmp = ((v1 & 0xFF0000) >> 16) - (((v2 & 0xFF0000) >> 16));
     return cmp;
+}
+
+// CE (agent): head of the list of objects standing on `tile` (all elevations).
+ObjectListNode* agent_object_table_head(int tile)
+{
+    if (!hexGridTileIsValid(tile)) {
+        return NULL;
+    }
+
+    return objectTable[tile];
+}
+
+// CE (agent): true if `obj` is still placed on the current map.
+bool agent_object_exists(Object* obj)
+{
+    if (obj == NULL) {
+        return false;
+    }
+
+    for (int tile = 0; tile < HEX_GRID_SIZE; tile++) {
+        ObjectListNode* node = objectTable[tile];
+        while (node != NULL) {
+            if (node->obj == obj) {
+                return true;
+            }
+            node = node->next;
+        }
+    }
+
+    return false;
 }
 
 } // namespace fallout

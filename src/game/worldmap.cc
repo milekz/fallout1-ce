@@ -1,4 +1,5 @@
 #include "game/worldmap.h"
+#include "game/agent_bridge.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -938,6 +939,7 @@ int load_world_map(DB_FILE* stream)
 // 0x4AA360
 int world_map(WorldMapContext ctx)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_WORLDMAP);
     const char* title;
     const char* text;
     const char* body[1];
@@ -1152,8 +1154,60 @@ int world_map(WorldMapContext ctx)
             if (is_entering_random_encounter || is_entering_city || is_entering_random_terrain) {
                 break;
             }
+            if (agent_bridge_enabled()) {
+                AgentWorldmapState agentState;
+                agentState.x = world_xpos;
+                agentState.y = world_ypos;
+                agentState.target_x = target_xpos;
+                agentState.target_y = target_ypos;
+                agentState.moving = is_moving != 0;
+                agentState.can_enter = dropbtn != 0 && !is_moving;
+                agentState.town_here = InCity(world_xpos, world_ypos);
+                agentState.known_towns = first_visit_flag;
+                agentState.viewport_x = viewport_x;
+                agentState.viewport_y = viewport_y;
+                agentState.terrain = WorldTerraTable[world_ypos / 50][world_xpos / 50];
+                agent_bridge_worldmap_publish(&agentState);
+            }
+
             time = get_time();
             input = get_input();
+
+            if (agent_bridge_enabled()) {
+                int agentRequest;
+                int agentX;
+                int agentY;
+                if (agent_bridge_worldmap_take_request(&agentRequest, &agentX, &agentY)) {
+                    if (agentRequest == AGENT_WM_REQUEST_GOTO) {
+                        // Same as clicking on the map.
+                        autofollow = 1;
+                        target_xpos = agentX;
+                        target_ypos = agentY;
+                        is_moving = 1;
+                        world_move_init();
+                        dropbtn = 0;
+                        is_moving_to_town = InCity(target_xpos, target_ypos) != -1;
+                    } else if (agentRequest == AGENT_WM_REQUEST_STOP) {
+                        target_xpos = world_xpos;
+                        target_ypos = world_ypos;
+                    } else if (agentRequest == AGENT_WM_REQUEST_ENTER && dropbtn && !is_moving) {
+                        // Same as clicking on the triangle under the player.
+                        is_entering_city = 0;
+                        reselect = 0;
+                        is_entering_random_encounter = 0;
+                        is_entering_random_terrain = 1;
+                        temp_town = InCity(world_xpos, world_ypos);
+                        if (temp_town != -1) {
+                            entering_city = temp_town;
+                            is_entering_city = 1;
+                            is_entering_random_terrain = 0;
+                        }
+
+                        break;
+                    }
+                }
+            }
+
             mouseGetPositionInWindow(world_win, &mouse_x, &mouse_y);
 
             mouse_dx = abs(mouse_x - (world_xpos - viewport_x + 22));
@@ -3085,6 +3139,7 @@ static void map_num(int value, int digits, int x, int y, int is_town_map)
 // 0x4AD988
 WorldMapContext town_map(WorldMapContext ctx)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_TOWNMAP);
     const char* title;
     const char* text;
     const char* body[1];
@@ -3384,6 +3439,22 @@ WorldMapContext town_map(WorldMapContext ctx)
 
     while (new_ctx.state == -1) {
         sharedFpsLimiter.mark();
+
+        if (agent_bridge_enabled()) {
+            AgentTownmapState agentState;
+            memset(&agentState, 0, sizeof(agentState));
+            agentState.town = ctx.town;
+            agentState.count = tmap_sels_count < AGENT_TOWNMAP_MAX_ENTRANCES ? tmap_sels_count : AGENT_TOWNMAP_MAX_ENTRANCES;
+            for (int agentIndex = 0; agentIndex < agentState.count; agentIndex++) {
+                int agentSection = tcode_xref[agentIndex];
+                if (ctx.town >= 0 && ctx.town < TOWN_COUNT) {
+                    MessageListItem agentMesg;
+                    snprintf(agentState.names[agentIndex], sizeof(agentState.names[agentIndex]), "%s", getmsg(&wrldmap_mesg_file, &agentMesg, 10 * ctx.town + agentSection + 200));
+                    snprintf(agentState.maps[agentIndex], sizeof(agentState.maps[agentIndex]), "%s", TownHotSpots[ctx.town][agentSection].name);
+                }
+            }
+            agent_bridge_townmap_publish(&agentState);
+        }
 
         time = get_time();
         input = get_input();

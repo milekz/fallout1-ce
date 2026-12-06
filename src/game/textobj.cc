@@ -1,4 +1,5 @@
 #include "game/textobj.h"
+#include "game/agent_bridge.h"
 
 #include <string.h>
 
@@ -197,6 +198,8 @@ int text_object_create(Object* object, char* string, int font, int color, int a5
     if (string == NULL) {
         return -1;
     }
+
+    agent_bridge_on_float_text(object, string);
 
     if (*string == '\0') {
         return -1;

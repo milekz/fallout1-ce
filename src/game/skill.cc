@@ -859,6 +859,65 @@ int skill_check_stealing(Object* a1, Object* a2, Object* item, bool isPlanting)
     }
 }
 
+// CE (agent): the chance (in percent) that `skill_check_stealing` ends with
+// the thief caught, by the same numbers but without rolling the dice.
+int agent_steal_catch_chance(Object* thief, Object* target, Object* item)
+{
+    if (thief == obj_dude && isPartyMember(target)) {
+        return 0;
+    }
+
+    int stealModifier = 1 - gStealCount;
+
+    if (thief != obj_dude || !perk_level(PERK_PICKPOCKET)) {
+        stealModifier -= 4 * item_size(item);
+
+        if (FID_TYPE(target->fid) == OBJ_TYPE_CRITTER) {
+            if (is_hit_from_front(thief, target)) {
+                stealModifier -= 25;
+            }
+        }
+    }
+
+    if ((target->data.critter.combat.results & (DAM_KNOCKED_OUT | DAM_KNOCKED_DOWN)) != 0) {
+        stealModifier += 20;
+    }
+
+    int stealChance = stealModifier + skill_level(thief, SKILL_STEAL);
+    if (stealChance > 95) {
+        stealChance = 95;
+    }
+    if (stealChance < 0) {
+        stealChance = 0;
+    }
+
+    int catchChance;
+    if (PID_TYPE(target->pid) == OBJ_TYPE_CRITTER) {
+        catchChance = skill_level(target, SKILL_STEAL) - stealModifier;
+    } else {
+        catchChance = 30 - stealModifier;
+    }
+    if (catchChance < 0) {
+        catchChance = 0;
+    }
+    if (catchChance > 100) {
+        catchChance = 100;
+    }
+
+    // A critical on the thief's own roll settles it either way, whatever the
+    // victim rolls; otherwise the victim's roll decides.
+    double failure = (100 - stealChance) / 100.0;
+    double criticalFailure = failure * ((100 - stealChance) / 20.0) / 100.0;
+    double criticalSuccess = (stealChance / 100.0) * ((stealChance / 20.0 + stat_level(thief, STAT_CRITICAL_CHANCE)) / 100.0);
+    double caught = criticalFailure + (1.0 - criticalFailure - criticalSuccess) * catchChance / 100.0;
+
+    int chance = (int)(caught * 100.0 + 0.5);
+    if (chance < 0) {
+        chance = 0;
+    }
+    return chance > 100 ? 100 : chance;
+}
+
 // 0x4993D0
 static int skill_game_difficulty(int skill)
 {

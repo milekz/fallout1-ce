@@ -1,4 +1,5 @@
 #include "game/display.h"
+#include "game/agent_bridge.h"
 
 #include <string.h>
 
@@ -189,6 +190,8 @@ void display_exit()
 // 0x42BE3C
 void display_print(char* str)
 {
+    agent_bridge_on_display_print(str);
+
     // 0x56E2E8
     static unsigned int lastTime;
 

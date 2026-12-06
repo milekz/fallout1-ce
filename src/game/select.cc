@@ -1,4 +1,5 @@
 #include "game/select.h"
+#include "game/agent_bridge.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -199,6 +200,7 @@ static unsigned char* previous_button_down;
 // 0x495260
 int select_character()
 {
+    AgentModeScope agentModeScope(AGENT_MODE_CHARACTER_SELECT);
     if (!select_init()) {
         return 0;
     }

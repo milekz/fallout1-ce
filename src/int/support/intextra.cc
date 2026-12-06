@@ -1,4 +1,5 @@
 #include "int/support/intextra.h"
+#include "game/agent_bridge.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -3197,6 +3198,23 @@ static void op_giq_option(Program* program)
 
     int intelligence = stat_level(obj_dude, STAT_INTELLIGENCE);
     intelligence += perk_level(PERK_SMOOTH_TALKER);
+
+    // CE (agent): remember what each option requires, including the ones the
+    // player is not smart (or dumb) enough to get.
+    if (agent_bridge_enabled()) {
+        bool agentRejected = iq < 0 ? (-intelligence < iq) : (intelligence < iq);
+        if (agentRejected) {
+            const char* agentText = NULL;
+            if ((msg.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING) {
+                agentText = interpretGetString(program, msg.opcode, msg.integerValue);
+            } else if (msg.opcode == VALUE_TYPE_INT) {
+                agentText = scr_get_msg_str(messageListId, msg.integerValue);
+            }
+            agent_gdialog_option_rejected(iq, agentText);
+        } else {
+            agent_gdialog_pending_iq(iq);
+        }
+    }
 
     if (iq < 0) {
         if (-intelligence < iq) {

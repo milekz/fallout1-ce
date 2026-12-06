@@ -1,4 +1,5 @@
 #include "int/intrpret.h"
+#include "game/agent_bridge.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -3266,6 +3267,29 @@ bool ProgramValue::isEmpty()
 
     // Should be unreachable.
     return true;
+}
+
+// CE (agent): name of the procedure with the given index, or NULL.
+const char* agent_program_procedure_name(Program* program, int index)
+{
+    if (program == NULL || program->procedures == NULL) {
+        return NULL;
+    }
+
+    int procedureCount = fetchLong(program->procedures, 0);
+    if (index < 0 || index >= procedureCount) {
+        return NULL;
+    }
+
+    unsigned char* ptr = program->procedures + 4 + sizeof(Procedure) * index;
+    int identifierOffset = fetchLong(ptr, offsetof(Procedure, field_0));
+    return (const char*)(program->identifiers + identifierOffset);
+}
+
+// CE (agent): file name of the script.
+const char* agent_program_name(Program* program)
+{
+    return program != NULL ? program->name : NULL;
 }
 
 } // namespace fallout

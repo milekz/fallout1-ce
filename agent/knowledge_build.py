@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Builds the offline knowledge base from the game's own files.
+
+    python3 agent/knowledge_build.py
+
+It starts the game in agent mode, reads every dialog script (.int) and its
+texts (.msg) through the game's file system, and writes
+agent/knowledge/dialogs.json: for each dialog option, what it requires and
+what the script behind it may do.
+
+The analysis is static. It reads the bytecode of the procedure an option
+leads to and lists the effects found there; which of them really happen can
+depend on rolls and conditions the analysis does not evaluate, so every effect
+is a possibility, not a promise.
+"""
+
+import base64
+import json
+import os
+import re
+import struct
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+
+import bridge as bridge_module  # noqa: E402
+
+PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC = 0xC001, 0x9001, 0xA001, 0x9801
+OP_CALL = 0x8005
+
+SKILLS = ["small guns", "big guns", "energy weapons", "unarmed", "melee weapons", "throwing", "first aid", "doctor", "sneak",
+          "lockpick", "steal", "traps", "science", "repair", "speech", "barter", "gambling", "outdoorsman"]
+STATS = ["Strength", "Perception", "Endurance", "Charisma", "Intelligence", "Agility", "Luck"]
+
+# name -> (number of arguments, pushes a result)
+OPS = {
+    "give_exp_points": (1, False), "set_global_var": (2, False), "global_var": (1, True), "set_map_var": (2, False), "map_var": (1, True),
+    "set_local_var": (2, False), "local_var": (1, True), "add_obj_to_inven": (2, False), "add_mult_objs_to_inven": (3, False),
+    "rm_obj_from_inven": (2, False), "rm_mult_objs_from_inven": (3, True), "item_caps_adjust": (2, False), "item_caps_total": (1, True),
+    "roll_vs_skill": (3, True), "do_check": (3, True), "has_skill": (2, True), "get_critter_stat": (2, True), "is_success": (1, True),
+    "is_critical": (1, True), "attack": (8, False), "attack_setup": (2, False), "kill_critter": (2, False), "critter_damage": (2, False),
+    "critter_injure": (2, False), "critter_heal": (2, False), "poison": (2, False), "radiation_inc": (2, False), "radiation_dec": (2, False),
+    "party_add": (1, False), "party_remove": (1, False), "gdialog_barter": (1, False), "gdialog_set_barter_mod": (1, False),
+    "load_map": (2, False), "world_map": (0, False), "town_map": (0, False), "game_time_advance": (1, False), "dialogue_reaction": (1, False),
+    "reaction_influence": (3, True), "reaction_roll": (3, True), "critter_mod_skill": (3, True), "set_critter_stat": (3, True),
+    "gsay_reply": (2, False), "gsay_message": (3, False), "gsay_option": (4, False), "giq_option": (5, False), "gsay_start": (0, False),
+    "gsay_end": (0, False), "start_gdialog": (5, False), "end_dialogue": (0, False), "obj_is_carrying_obj_pid": (2, True),
+    "create_object_sid": (4, True), "destroy_object": (1, False), "display_msg": (1, False), "float_msg": (3, False), "message_str": (2, True),
+    "self_obj": (0, True), "dude_obj": (0, True), "source_obj": (0, True), "target_obj": (0, True), "game_time": (0, True),
+    "game_time_hour": (0, True), "cur_map_index": (0, True), "has_trait": (3, True), "random": (2, True), "get_pc_stat": (1, True),
+    "difficulty_level": (0, True), "combat_difficulty": (0, True), "elevation": (1, True), "obj_pid": (1, True), "tile_num": (1, True),
+    "play_gmovie": (1, False), "endgame_slideshow": (0, False), "endgame_movie": (0, False), "terminate_combat": (0, False),
+}
+
+
+def opcode_names():
+    names = {}
+    source = open(os.path.join(ROOT, "src", "int", "support", "intextra.cc"), encoding="latin-1").read()
+    for code, name in re.findall(r"interpretAddFunc\((0x[0-9A-Fa-f]+), op_([a-z_0-9]+)\)", source):
+        names[int(code, 16)] = name
+    return names
+
+
+def gvar_names():
+    names = {}
+    index = 0
+    for line in open(os.path.join(ROOT, "src", "game", "game_vars.h")):
+        match = re.match(r"\s*(GVAR_[A-Za-z0-9_]+)\s*(?:=\s*(\d+))?\s*,", line)
+        if match:
+            if match.group(2):
+                index = int(match.group(2))
+            names[index] = match.group(1)[5:].lower()
+            index += 1
+    return names
+
+
+class Script:
+    def __init__(self, data, names):
+        self.data = data
+        self.names = names
+        count = struct.unpack(">i", data[42:46])[0]
+        if count < 0 or count > 2000:
+            raise ValueError("not a script")
+        self.identifiers = 46 + 24 * count
+        identifier_size = struct.unpack(">i", data[self.identifiers:self.identifiers + 4])[0]
+        self.strings = self.identifiers + 4 + identifier_size
+        self.procs = []
+        for index in range(count):
+            base = 46 + 24 * index
+            name_offset, _flags, _time, _cond, body, _args = struct.unpack(">6i", data[base:base + 24])
+            self.procs.append({"index": index, "name": self.cstring(self.identifiers + name_offset), "body": body})
+        bodies = sorted(set(proc["body"] for proc in self.procs if proc["body"] > 0))
+        for proc in self.procs:
+            later = [body for body in bodies if body > proc["body"]]
+            proc["end"] = later[0] if later else len(data)
+
+    def cstring(self, offset):
+        if offset < 0 or offset >= len(self.data):
+            return ""
+        end = self.data.find(b"\0", offset)
+        return self.data[offset:end if end != -1 else offset].decode("latin-1")
+
+    def analyse(self, proc):
+        """Linear pass over one procedure with a toy stack for constants."""
+        info = {"effects": [], "calls": [], "reply": None, "options": [], "ends": False}
+        if proc["body"] <= 0:
+            return info
+        data = self.data
+        stack = []
+        position = proc["body"]
+        while position + 2 <= proc["end"]:
+            opcode = struct.unpack(">H", data[position:position + 2])[0]
+            position += 2
+            if opcode in (PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC):
+                value = struct.unpack(">i", data[position:position + 4])[0]
+                position += 4
+                if opcode == PUSH_INT:
+                    stack.append(value)
+                elif opcode == PUSH_STRING:
+                    stack.append(("str", self.cstring(self.strings + 4 + value)))
+                else:
+                    stack.append(None)
+                continue
+            if opcode == OP_CALL:
+                target = stack[-1] if stack else None
+                if isinstance(target, int) and 0 <= target < len(self.procs):
+                    info["calls"].append(target)
+                stack = []
+                continue
+            name = self.names.get(opcode)
+            if name not in OPS:
+                stack = []
+                continue
+            arity, pushes = OPS[name]
+            args = ([None] * arity + stack)[-arity:] if arity else []
+            del stack[len(stack) - min(arity, len(stack)):]
+            self.effect(name, args, info)
+            if pushes:
+                stack.append(None)
+        return info
+
+    def proc_ref(self, value):
+        if isinstance(value, int) and 0 <= value < len(self.procs):
+            return value
+        if isinstance(value, tuple):
+            for proc in self.procs:
+                if proc["name"].lower() == value[1].lower():
+                    return proc["index"]
+        return None
+
+    def effect(self, name, args, info):
+        add = info["effects"].append
+
+        def number(value):
+            return value if isinstance(value, int) else None
+
+        if name == "give_exp_points":
+            add("+%d XP" % args[0] if number(args[0]) is not None else "gives XP")
+        elif name == "set_global_var":
+            if number(args[0]) is not None:
+                add(("gvar", args[0], number(args[1])))
+        elif name in ("add_obj_to_inven", "add_mult_objs_to_inven"):
+            add("an item changes hands (given)")
+        elif name in ("rm_obj_from_inven", "rm_mult_objs_from_inven"):
+            add("an item changes hands (taken)")
+        elif name == "item_caps_adjust":
+            add("caps %+d" % args[1] if number(args[1]) is not None else "caps change hands")
+        elif name == "roll_vs_skill":
+            skill = number(args[1])
+            add("skill roll: %s%s" % (SKILLS[skill] if skill is not None and 0 <= skill < len(SKILLS) else "?",
+                                    " (%+d)" % args[2] if number(args[2]) else ""))
+        elif name == "do_check":
+            stat = number(args[1])
+            add("stat roll: %s%s" % (STATS[stat] if stat is not None and 0 <= stat < len(STATS) else "?",
+                                   " (%+d)" % args[2] if number(args[2]) else ""))
+        elif name == "has_skill":
+            skill = number(args[1])
+            if skill is not None and 0 <= skill < len(SKILLS):
+                add("depends on your %s skill" % SKILLS[skill])
+        elif name == "get_critter_stat":
+            stat = number(args[1])
+            if stat is not None and 0 <= stat < len(STATS):
+                add("depends on %s" % STATS[stat])
+        elif name in ("attack", "attack_setup"):
+            add("may start a fight")
+        elif name in ("kill_critter", "critter_damage", "critter_injure", "poison", "radiation_inc"):
+            add("someone may get hurt (%s)" % name.replace("_", " "))
+        elif name == "critter_heal":
+            add("heals")
+        elif name == "party_add":
+            add("they join your party")
+        elif name == "party_remove":
+            add("they leave your party")
+        elif name in ("gdialog_barter", "gdialog_set_barter_mod"):
+            add("opens trading")
+        elif name in ("load_map", "world_map", "town_map"):
+            add("takes you to another place")
+        elif name == "game_time_advance":
+            add("game time passes")
+        elif name == "dialogue_reaction":
+            value = number(args[0])
+            add("they react %s" % ("well" if value is not None and value > 0 else "badly" if value is not None and value < 0 else "to it"))
+        elif name in ("reaction_influence", "reaction_roll"):
+            add("attitude roll")
+        elif name == "critter_mod_skill":
+            skill = number(args[1])
+            add("skill change: %s %s" % (SKILLS[skill] if skill is not None and 0 <= skill < len(SKILLS) else "?",
+                                       "%+d" % args[2] if number(args[2]) is not None else ""))
+        elif name == "set_critter_stat":
+            add("a stat changes")
+        elif name in ("play_gmovie", "endgame_slideshow", "endgame_movie"):
+            add("a cutscene plays")
+        elif name == "gsay_reply":
+            info["reply"] = number(args[1])
+        elif name == "gsay_message":
+            info["reply"] = number(args[1])
+            info["ends"] = True
+        elif name == "gsay_option":
+            info["options"].append({"iq": 0, "msg": number(args[1]), "proc": self.proc_ref(args[2])})
+        elif name == "giq_option":
+            info["options"].append({"iq": number(args[0]) or 0, "msg": number(args[2]), "proc": self.proc_ref(args[3])})
+
+
+def parse_messages(raw):
+    text = raw.decode("latin-1")
+    return dict((int(number), re.sub(r"\s+", " ", body).strip()) for number, body in re.findall(r"\{(\d+)\}\{[^}]*\}\{([^}]*)\}", text))
+
+
+def describe(script, infos, index, messages, gvars, depth=0, seen=None):
+    """Everything that may happen once the procedure `index` runs."""
+    seen = seen if seen is not None else set()
+    if index is None or index in seen or depth > 3:
+        return [], None
+    seen.add(index)
+    info = infos[index]
+    effects = []
+    for effect in info["effects"]:
+        if isinstance(effect, tuple):
+            effect = "sets %s%s" % (gvars.get(effect[1], "flag %d" % effect[1]), " = %d" % effect[2] if effect[2] is not None else "")
+        if effect not in effects:
+            effects.append(effect)
+    reply = info["reply"]
+    for called in info["calls"]:
+        more, more_reply = describe(script, infos, called, messages, gvars, depth + 1, seen)
+        for effect in more:
+            if effect not in effects:
+                effects.append(effect)
+        if reply is None:
+            reply = more_reply
+    return effects, reply
+
+
+def build(bridge, out_path):
+    names = opcode_names()
+    gvars = gvar_names()
+    files = bridge.call("list_files", pattern="scripts\\*.int").get("files") or []
+    result = {}
+    options = 0
+    for name in sorted(files):
+        answer = bridge.call("read_file", path="scripts\\" + name)
+        if not answer.get("ok"):
+            continue
+        data = base64.b64decode(answer["base64"])
+        try:
+            script = Script(data, names)
+        except (ValueError, struct.error):
+            continue
+        infos = [script.analyse(proc) for proc in script.procs]
+        if not any(info["options"] or info["reply"] is not None for info in infos):
+            continue
+
+        base = os.path.splitext(name)[0].lower()
+        messages = {}
+        text = bridge.call("read_file", path="text\\english\\dialog\\%s.msg" % base)
+        if text.get("ok"):
+            messages = parse_messages(base64.b64decode(text["base64"]))
+
+        procs = {}
+        for proc, info in zip(script.procs, infos):
+            effects, reply = describe(script, infos, proc["index"], messages, gvars)
+            entry = {}
+            if effects:
+                entry["effects"] = effects[:8]
+            if reply is not None and reply in messages:
+                entry["says"] = messages[reply][:140]
+            listed = []
+            for option in info["options"]:
+                item = {"iq": option["iq"]}
+                if option["msg"] is not None and option["msg"] in messages:
+                    item["text"] = messages[option["msg"]][:120]
+                if option["proc"] is not None:
+                    item["leads_to"] = script.procs[option["proc"]]["name"]
+                listed.append(item)
+                options += 1
+            if listed:
+                entry["options"] = listed
+            if entry:
+                procs[proc["name"].lower()] = entry
+        if procs:
+            result[base] = procs
+
+    with open(out_path, "w") as stream:
+        json.dump(result, stream, indent=0, sort_keys=True)
+    return len(result), options
+
+
+def survey_maps(bridge, out_path):
+    """Loads every map of the game (with its scripts switched off) and notes
+    where its exits lead, who lives there and what is locked."""
+    bridge.call("key", key="n")
+    bridge.call("key", key="t")
+    result = {}
+    for index in range(0, 80):
+        answer = bridge.call("kb_load_map", index=index, timeout=60)
+        if not answer.get("ok"):
+            continue
+        for _ in range(4):
+            mode = bridge.observe(map=False)["mode"]
+            if mode == "map":
+                break
+            bridge.call("key", key="escape")
+        survey = bridge.call("map_survey")
+        if not survey.get("ok") or survey.get("index") != index:
+            continue
+        if not survey.get("file"):
+            continue
+        # Encounter maps belong to no town; a visited map is reported as .SAV.
+        wild = survey.get("name", "") in ("Desert", "Coast", "City Ruins", "Mountains", "Mountain", "Cavern", "Caves")
+        result[str(index)] = {"file": survey["file"].replace(".SAV", ".MAP"), "name": survey.get("name", ""),
+                              "town": "" if wild else survey.get("town", ""), "levels": survey["levels"]}
+    with open(out_path, "w") as stream:
+        json.dump(result, stream, indent=0, sort_keys=True)
+    return len(result)
+
+
+def main():
+    port = bridge_module.DEFAULT_PORT + 1
+    process = bridge_module.launch_game(ROOT, port)
+    bridge = bridge_module.Bridge(port)
+    try:
+        bridge.connect(90)
+        knowledge_dir = os.path.join(HERE, "knowledge")
+        os.makedirs(knowledge_dir, exist_ok=True)
+        if "--maps-only" not in sys.argv:
+            out_path = os.path.join(knowledge_dir, "dialogs.json")
+            scripts, options = build(bridge, out_path)
+            print("%d dialog scripts, %d options -> %s" % (scripts, options, out_path))
+        out_path = os.path.join(knowledge_dir, "maps.json")
+        print("%d maps -> %s" % (survey_maps(bridge, out_path), out_path))
+    finally:
+        bridge.close()
+        process.terminate()
+
+
+if __name__ == "__main__":
+    main()

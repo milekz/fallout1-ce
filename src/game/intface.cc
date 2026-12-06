@@ -2610,4 +2610,73 @@ bool disable_box_bar_win()
     return oldIsVisible;
 }
 
+// CE (agent): the two hit modes of the item in the active hand; -1 when the
+// item has no secondary attack.
+bool agent_intface_hit_modes(int* primaryPtr, int* secondaryPtr)
+{
+    if (interfaceWindow == -1) {
+        return false;
+    }
+
+    InterfaceItemState* itemState = &(itemButtonItems[itemCurrentItem]);
+    if (itemState->isWeapon == 0) {
+        return false;
+    }
+
+    *primaryPtr = itemState->primaryHitMode;
+    *secondaryPtr = -1;
+    if (itemState->item != NULL
+        && itemState->secondaryHitMode != HIT_MODE_PUNCH
+        && itemState->secondaryHitMode != HIT_MODE_KICK
+        && item_w_subtype(itemState->item, itemState->secondaryHitMode) != ATTACK_TYPE_NONE) {
+        *secondaryPtr = itemState->secondaryHitMode;
+    }
+
+    return true;
+}
+
+// CE (agent): what clicking through the attack modes does, in one step.
+int agent_intface_set_attack(bool secondary, bool aiming)
+{
+    int primaryHitMode;
+    int secondaryHitMode;
+    if (!agent_intface_hit_modes(&primaryHitMode, &secondaryHitMode)) {
+        return -1;
+    }
+
+    if (secondary && secondaryHitMode == -1) {
+        return -1;
+    }
+
+    if (aiming && !item_w_called_shot(obj_dude, secondary ? secondaryHitMode : primaryHitMode)) {
+        return -1;
+    }
+
+    int action;
+    if (secondary) {
+        action = aiming ? INTERFACE_ITEM_ACTION_SECONDARY_AIMING : INTERFACE_ITEM_ACTION_SECONDARY;
+    } else {
+        action = aiming ? INTERFACE_ITEM_ACTION_PRIMARY_AIMING : INTERFACE_ITEM_ACTION_PRIMARY;
+    }
+
+    InterfaceItemState* itemState = &(itemButtonItems[itemCurrentItem]);
+    if (itemState->action != action) {
+        itemState->action = action;
+        intface_redraw_items();
+    }
+
+    return 0;
+}
+
+// CE (agent): true when the secondary attack mode is the selected one.
+bool agent_intface_secondary_selected()
+{
+    if (interfaceWindow == -1) {
+        return false;
+    }
+
+    int action = itemButtonItems[itemCurrentItem].action;
+    return action == INTERFACE_ITEM_ACTION_SECONDARY || action == INTERFACE_ITEM_ACTION_SECONDARY_AIMING;
+}
+
 } // namespace fallout

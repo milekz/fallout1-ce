@@ -1,4 +1,5 @@
 #include "game/inventry.h"
+#include "game/agent_bridge.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -387,6 +388,7 @@ static int inventry_msg_unload()
 // 0x462480
 void handle_inventory()
 {
+    AgentModeScope agentModeScope(AGENT_MODE_INVENTORY);
     if (isInCombat()) {
         if (combat_whose_turn() != inven_dude) {
             return;
@@ -2281,6 +2283,7 @@ void adjust_fid()
 // 0x464F00
 void use_inventory_on(Object* a1)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_USE_ITEM_ON);
     if (inven_init() == -1) {
         return;
     }
@@ -3603,9 +3606,16 @@ void inven_action_cursor(int keyCode, int inventoryWindowType)
     adjust_fid();
 }
 
+// CE (agent): what the bridge did in the pickpocket window since it opened.
+static bool agentStealCaught = false;
+static int agentStealXp = 0;
+static int agentStealXpBonus = 10;
+static bool agentStealOpen = false;
+
 // 0x466B10
 int loot_container(Object* a1, Object* a2)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_LOOT);
     // 0x46E708
     static const int arrowFrmIds[INVENTORY_ARROW_FRM_COUNT] = {
         122, // left arrow up
@@ -3650,6 +3660,12 @@ int loot_container(Object* a1, Object* a2)
                 }
             }
         }
+    }
+
+    // CE (agent): take everything, there is nobody to drag items around.
+    if (agent_bridge_enabled() && !gIsSteal) {
+        agent_bridge_auto_loot(a1, a2);
+        return 0;
     }
 
     if (inven_init() == -1) {
@@ -3793,11 +3809,20 @@ int loot_container(Object* a1, Object* a2)
     bool isCaughtStealing = false;
     int stealingXp = 0;
     int stealingXpBonus = 10;
+    agentStealCaught = false;
+    agentStealXp = 0;
+    agentStealXpBonus = 10;
+    agentStealOpen = gIsSteal != 0;
     for (;;) {
         sharedFpsLimiter.mark();
 
         if (game_user_wants_to_quit != 0) {
             break;
+        }
+
+        // CE (agent): moves made through the bridge count like dragged ones.
+        if (agentStealCaught) {
+            isCaughtStealing = true;
         }
 
         if (isCaughtStealing) {
@@ -3988,6 +4013,9 @@ int loot_container(Object* a1, Object* a2)
         renderPresent();
         sharedFpsLimiter.throttle();
     }
+
+    agentStealOpen = false;
+    stealingXp += agentStealXp;
 
     if (critterCount != 0) {
         obj_delete_list(critters);
@@ -4562,6 +4590,7 @@ static void display_table_inventories(int win, Object* a2, Object* a3, int a4)
 // 0x4684E4
 void barter_inventory(int win, Object* a2, Object* a3, Object* a4, int a5)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_BARTER);
     barter_mod = a5;
 
     if (inven_init() == -1) {
@@ -5107,6 +5136,7 @@ void draw_amount(int value, int inventoryWindowType)
 // 0x469458
 static int do_move_timer(int inventoryWindowType, Object* item, int max)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_QUANTITY);
     setup_move_timer_win(inventoryWindowType, item);
 
     int value;
@@ -5396,6 +5426,165 @@ int inven_set_timer(Object* a1)
     }
 
     return seconds;
+}
+
+// CE (agent): the functions below are valid only while the barter screen is
+// open (`barter_inventory` is running).
+
+Object* agent_barter_merchant()
+{
+    return target_stack[0];
+}
+
+// Same modifier as in `barter_compute_value`: the price of the merchant's
+// goods is 100 * value / modifier.
+int agent_barter_price_mod()
+{
+    int mod = 100;
+    if (perk_level(PERK_MASTER_TRADER)) {
+        mod += 25;
+    }
+
+    mod += skill_level(obj_dude, SKILL_BARTER) - skill_level(target_stack[0], SKILL_BARTER) + barter_mod;
+    return std::clamp(mod, 10, 300);
+}
+
+// Takes everything off both tables.
+void agent_barter_reset()
+{
+    item_move_all(btable, target_stack[0]);
+    item_move_all(ptable, obj_dude);
+}
+
+// Puts `quantity` of an item on the table of its owner. Returns the quantity
+// moved, -1 if the owner has no such item, -2 if the item is in use.
+int agent_barter_put(bool fromPlayer, int pid, int quantity)
+{
+    Object* owner = fromPlayer ? obj_dude : target_stack[0];
+    Object* table = fromPlayer ? ptable : btable;
+
+    Object* item = inven_pid_is_carried_ptr(owner, pid);
+    if (item == NULL) {
+        return -1;
+    }
+
+    if ((item->flags & OBJECT_EQUIPPED) != 0) {
+        return -2;
+    }
+
+    int have = item_count(owner, item);
+    if (quantity > have) {
+        quantity = have;
+    }
+
+    if (quantity <= 0 || item_move(owner, table, item, quantity) == -1) {
+        return -1;
+    }
+
+    return quantity;
+}
+
+void agent_barter_values(int* askedPtr, int* offeredPtr)
+{
+    *askedPtr = barter_compute_value(obj_dude, target_stack[0]);
+    *offeredPtr = item_total_cost(ptable);
+}
+
+void agent_barter_refresh()
+{
+    display_target_inventory(target_stack_offset[target_curr_stack], -1, target_pud, INVENTORY_WINDOW_TYPE_TRADE);
+    display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_TRADE);
+    display_table_inventories(barter_back_win, ptable, btable, -1);
+}
+
+// CE (agent): the person whose pockets are open, or NULL.
+Object* agent_steal_target()
+{
+    if (!agentStealOpen || !gIsSteal) {
+        return NULL;
+    }
+    return target_stack[target_curr_stack];
+}
+
+// CE (agent): one move in the pickpocket window, with the same skill check
+// and the same bookkeeping as dragging an item across.
+//
+// Returns the quantity moved, 0 when there is no room for it, -1 when there
+// is no such item, -2 when the thief got caught, -3 when no window is open.
+int agent_steal_move(bool planting, int pid, int quantity)
+{
+    Object* target = agent_steal_target();
+    if (target == NULL) {
+        return -3;
+    }
+
+    Inventory* inventory = planting ? pud : target_pud;
+    Object* item = NULL;
+    int have = 0;
+    for (int index = 0; index < inventory->length; index++) {
+        if (inventory->items[index].item->pid == pid) {
+            item = inventory->items[index].item;
+            have = inventory->items[index].quantity;
+            break;
+        }
+    }
+
+    if (item == NULL) {
+        return -1;
+    }
+
+    if (planting && (item->flags & OBJECT_EQUIPPED) != 0) {
+        return -1;
+    }
+
+    if (quantity > have) {
+        quantity = have;
+    }
+    if (quantity < 1) {
+        quantity = 1;
+    }
+
+    gStealCount += 1;
+    gStealSize += item_size(item);
+
+    int moved = 0;
+    if (skill_check_stealing(inven_dude, target, item, planting) == 0) {
+        agentStealCaught = true;
+        moved = -2;
+    } else if (planting) {
+        if (item_move(inven_dude, target, item, quantity) != -1) {
+            moved = quantity;
+        } else {
+            // There is no space left for that item.
+            MessageListItem messageListItem;
+            messageListItem.num = 26;
+            if (message_search(&inventry_message_file, &messageListItem)) {
+                display_print(messageListItem.text);
+            }
+        }
+    } else {
+        if (item_move(target, inven_dude, item, quantity) == 0) {
+            item->flags &= ~OBJECT_EQUIPPED;
+            moved = quantity;
+        } else {
+            // You cannot pick that up. You are at your maximum weight capacity.
+            MessageListItem messageListItem;
+            messageListItem.num = 25;
+            if (message_search(&inventry_message_file, &messageListItem)) {
+                display_print(messageListItem.text);
+            }
+        }
+    }
+
+    if (moved > 0) {
+        agentStealXp += agentStealXpBonus;
+        agentStealXpBonus += 10;
+    }
+
+    display_target_inventory(target_stack_offset[target_curr_stack], -1, target_pud, INVENTORY_WINDOW_TYPE_LOOT);
+    display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_LOOT);
+
+    return moved;
 }
 
 } // namespace fallout

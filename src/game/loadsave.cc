@@ -1,4 +1,5 @@
 #include "game/loadsave.h"
+#include "game/agent_bridge.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -338,6 +339,7 @@ void ResetLoadSave()
 // 0x46D9C4
 int SaveGame(int mode)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_LOADSAVE);
     MessageListItem messageListItem;
 
     ls_error_code = 0;
@@ -846,6 +848,7 @@ static int QuickSnapShot()
 // 0x46E754
 int LoadGame(int mode)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_LOADSAVE);
     MessageListItem messageListItem;
 
     const char* body[] = {
@@ -2815,6 +2818,36 @@ static int EraseSave()
     compat_remove(str0);
 
     return 0;
+}
+
+// CE (agent): makes quick save/load (F6/F7) use `slot` without asking.
+void agent_quick_slot_prepare(int slot)
+{
+    if (slot < 0 || slot > 9) {
+        return;
+    }
+
+    slot_cursor = slot;
+    quick_done = true;
+
+    if (LSData[slot].description[0] == '\0') {
+        strcpy(LSData[slot].description, "AI");
+    }
+}
+
+// CE (agent): true if there is a saved game in `slot`.
+bool agent_save_slot_exists(int slot)
+{
+    char path[COMPAT_MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\%s%.2d\\SAVE.DAT", "SAVEGAME", "SLOT", slot + 1);
+
+    DB_FILE* stream = db_fopen(path, "rb");
+    if (stream == NULL) {
+        return false;
+    }
+
+    db_fclose(stream);
+    return true;
 }
 
 } // namespace fallout

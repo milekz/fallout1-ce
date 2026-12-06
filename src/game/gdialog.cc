@@ -1,4 +1,5 @@
 #include "game/gdialog.h"
+#include "game/agent_bridge.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -959,6 +960,8 @@ static int gdialog_unhide_reply()
 // 0x43E524
 void gdialog_display_msg(char* msg)
 {
+    agent_bridge_on_display_print(msg);
+
     if (gd_replyWin == -1) {
         debug_printf("\nError: Reply window doesn't exist!");
     }
@@ -988,9 +991,24 @@ void gdialog_display_msg(char* msg)
     win_draw(gReplyWin);
 }
 
+// CE (agent): reaction of the NPC to the last option the player picked.
+static int agentLastChoiceReaction = 0;
+static int agentChoicesMade = 0;
+
+// CE (agent): intelligence threshold of each option (0 - none), and options
+// that were not offered because the player did not meet the threshold.
+static int agentOptionIq[DIALOG_OPTION_ENTRIES_CAPACITY];
+static int agentPendingIq = 0;
+static AgentDialogRejectedOption agentRejected[AGENT_DIALOG_MAX_REJECTED];
+static int agentRejectedCount = 0;
+static int agentRejectedNode = -1;
+
 // 0x43E5E4
 int gDialogStart()
 {
+    // CE (agent): a new node, forget what was recorded for the previous one.
+    agentChoicesMade++;
+
     curReviewSlot = 0;
     gdNumOptions = 0;
     return 0;
@@ -1005,6 +1023,8 @@ static int gdAddOption(int messageListId, int messageId, int reaction)
     }
 
     GameDialogOptionEntry* optionEntry = &(dialogBlock.options[gdNumOptions]);
+    agentOptionIq[gdNumOptions] = agentPendingIq;
+    agentPendingIq = 0;
     optionEntry->messageListId = messageListId;
     optionEntry->messageId = messageId;
     optionEntry->reaction = reaction;
@@ -1025,6 +1045,8 @@ static int gdAddOptionStr(int messageListId, const char* text, int reaction)
     }
 
     GameDialogOptionEntry* optionEntry = &(dialogBlock.options[gdNumOptions]);
+    agentOptionIq[gdNumOptions] = agentPendingIq;
+    agentPendingIq = 0;
     optionEntry->messageListId = -4;
     optionEntry->messageId = -4;
     optionEntry->reaction = reaction;
@@ -1256,9 +1278,11 @@ int gDialogSayMessage()
     return 0;
 }
 
+
 // 0x43EBD8
 static int gDialogProcess()
 {
+    AgentModeScope agentModeScope(AGENT_MODE_DIALOG);
     if (gdReenterLevel == 0) {
         if (gDialogProcessInit() == -1) {
             return -1;
@@ -1451,6 +1475,9 @@ static int gDialogProcessChoice(int a1)
     can_start_new_fidget = false;
 
     gdialog_free_speech();
+
+    agentLastChoiceReaction = dialogOptionEntry->reaction;
+    agentChoicesMade++;
 
     int v1 = GAME_DIALOG_REACTION_NEUTRAL;
     switch (dialogOptionEntry->reaction) {
@@ -4145,6 +4172,65 @@ static int about_lookup_name(const char* search)
     }
 
     return 0;
+}
+
+// CE (agent): what the dialog window currently shows.
+void agent_gdialog_get(AgentDialogInfo* info)
+{
+    memset(info, 0, sizeof(*info));
+
+    if (gdReenterLevel <= 0) {
+        return;
+    }
+
+    info->active = true;
+    info->state = dialogue_state;
+    info->reply = dialogBlock.replyText;
+    info->lastChoiceReaction = agentLastChoiceReaction;
+    info->choicesMade = agentChoicesMade;
+
+    int count = gdNumOptions;
+    if (count > AGENT_DIALOG_MAX_OPTIONS) {
+        count = AGENT_DIALOG_MAX_OPTIONS;
+    }
+
+    info->optionCount = count;
+    for (int index = 0; index < count; index++) {
+        info->options[index] = dialogBlock.options[index].text;
+        info->optionReactions[index] = dialogBlock.options[index].reaction;
+        info->optionIq[index] = agentOptionIq[index];
+        info->optionProc[index] = dialogBlock.options[index].proc;
+        info->optionMessageId[index] = dialogBlock.options[index].messageId;
+    }
+
+    info->program = dialogBlock.program;
+    info->replyMessageId = dialogBlock.replyMessageId;
+
+    if (agentRejectedNode == agentChoicesMade) {
+        info->rejected = agentRejected;
+        info->rejectedCount = agentRejectedCount;
+    }
+}
+
+// CE (agent): the next option added comes from `giq_option` with this threshold.
+void agent_gdialog_pending_iq(int iq)
+{
+    agentPendingIq = iq;
+}
+
+// CE (agent): `giq_option` dropped an option because of the threshold.
+void agent_gdialog_option_rejected(int iq, const char* text)
+{
+    if (agentRejectedNode != agentChoicesMade) {
+        agentRejectedNode = agentChoicesMade;
+        agentRejectedCount = 0;
+    }
+
+    if (agentRejectedCount < AGENT_DIALOG_MAX_REJECTED && text != NULL) {
+        agentRejected[agentRejectedCount].iq = iq;
+        snprintf(agentRejected[agentRejectedCount].text, sizeof(agentRejected[agentRejectedCount].text), "%s", text);
+        agentRejectedCount++;
+    }
 }
 
 } // namespace fallout

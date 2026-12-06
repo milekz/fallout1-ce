@@ -533,7 +533,9 @@ static int ai_find_attackers(Object* critter, Object** a2, Object** a3, Object**
         *a3 = NULL;
     }
 
-    if (*a4 != NULL) {
+    // CE: Fix reading uninitialized value (was `*a4 != NULL`), which modern
+    // compilers treat as license to drop the callers' NULL checks.
+    if (a4 != NULL) {
         *a4 = NULL;
     }
 

@@ -1,4 +1,5 @@
 #include "game/bmpdlog.h"
+#include "game/agent_bridge.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -125,6 +126,12 @@ int flgids2[FILE_DIALOG_FRM_COUNT] = {
 // 0x41BE70
 int dialog_out(const char* title, const char** body, int bodyLength, int x, int y, int titleColor, const char* a8, int bodyColor, int flags)
 {
+    // CE (agent): expose the box text; cleared when the box is closed.
+    struct AgentBoxScope {
+        AgentBoxScope(const char* title, const char** body, int bodyLength) { agent_bridge_push_mode(AGENT_MODE_MESSAGE_BOX); agent_bridge_set_box(title, body, bodyLength); }
+        ~AgentBoxScope() { agent_bridge_clear_box(); agent_bridge_pop_mode(); }
+    } agentBoxScope(title, body, bodyLength);
+
     MessageList messageList;
     MessageListItem messageListItem;
     int savedFont = text_curr();
@@ -505,6 +512,7 @@ int dialog_out(const char* title, const char** body, int bodyLength, int x, int 
 // 0x41CC40
 int file_dialog(char* title, char** fileList, char* dest, int fileListLength, int x, int y, int flags)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_OTHER);
     int oldFont = text_curr();
 
     bool isScrollable = false;
@@ -894,6 +902,7 @@ int file_dialog(char* title, char** fileList, char* dest, int fileListLength, in
 // 0x41D7A4
 int save_file_dialog(char* title, char** fileList, char* dest, int fileListLength, int x, int y, int flags)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_OTHER);
     int oldFont = text_curr();
 
     bool isScrollable = false;

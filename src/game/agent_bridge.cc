@@ -1,0 +1,4877 @@
+#include "game/agent_bridge.h"
+
+// CE (agent): see agent_bridge.h for what this is.
+//
+// Protocol: one JSON object per line in both directions.
+//
+//   -> {"id": 7, "cmd": "observe"}
+//   <- {"id": 7, "ok": true, "mode": "map", ...}
+//
+// Commands are of two kinds:
+//  - queries (observe, screenshot, examine, ...) are answered at once and the
+//    game stays frozen,
+//  - actions (move_to, talk, key, ...) let the game run until the action is
+//    over, then the game freezes again and the answer is sent.
+
+#include <SDL.h>
+
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <algorithm>
+#include <deque>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include "game/actions.h"
+#include "game/anim.h"
+#include "game/art.h"
+#include "game/combat.h"
+#include "game/critter.h"
+#include "game/display.h"
+#include "game/game.h"
+#include "game/game_vars.h"
+#include "game/gdialog.h"
+#include "game/gmouse.h"
+#include "game/intface.h"
+#include "game/inventry.h"
+#include "game/item.h"
+#include "game/map.h"
+#include "game/object.h"
+#include "game/party.h"
+#include "game/perk.h"
+#include "game/protinst.h"
+#include "game/proto.h"
+#include "game/reaction.h"
+#include "game/scripts.h"
+#include "game/skill.h"
+#include "game/stat.h"
+#include "game/tile.h"
+#include "game/worldmap.h"
+#include "plib/color/color.h"
+#include "plib/db/db.h"
+#include "plib/gnw/gnw.h"
+#include "plib/gnw/input.h"
+#include "plib/gnw/kb.h"
+#include "plib/gnw/memory.h"
+#include "plib/gnw/mouse.h"
+#include "plib/gnw/svga.h"
+
+namespace fallout {
+
+bool agent_bridge_active = false;
+
+#ifdef _WIN32
+
+// The bridge uses BSD sockets; it is not built for Windows.
+void agent_bridge_init() { }
+void agent_bridge_tick() { }
+void agent_bridge_run_pending() { }
+unsigned int agent_bridge_ticks() { return SDL_GetTicks(); }
+void agent_bridge_push_mode(int mode) { }
+void agent_bridge_pop_mode() { }
+void agent_bridge_on_display_print(const char* text) { }
+void agent_bridge_on_float_text(Object* owner, const char* text) { }
+void agent_bridge_on_attack(Object* attacker, Object* defender, int defenderDamage, int defenderFlags, int attackerDamage, int attackerFlags) { }
+void agent_bridge_on_event(const char* type, const char* detail) { }
+void agent_bridge_set_box(const char* title, const char** body, int bodyLength) { }
+void agent_bridge_clear_box() { }
+void agent_bridge_mouse_state(int* dx, int* dy, int* buttons) { *dx = 0; *dy = 0; *buttons = 0; }
+void agent_bridge_auto_loot(Object* looter, Object* target) { }
+int agent_bridge_called_shot() { return HIT_LOCATION_UNCALLED; }
+void agent_bridge_attack_reset() { }
+void agent_bridge_worldmap_publish(const AgentWorldmapState* state) { }
+bool agent_bridge_worldmap_take_request(int* type, int* x, int* y) { return false; }
+void agent_bridge_townmap_publish(const AgentTownmapState* state) { }
+void agent_bridge_choose_perk() { }
+
+#else
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// JSON output
+// ---------------------------------------------------------------------------
+
+class JsonWriter {
+public:
+    std::string s;
+
+    void beginObject()
+    {
+        pre();
+        s.push_back('{');
+        first.push_back(true);
+    }
+
+    void endObject()
+    {
+        s.push_back('}');
+        first.pop_back();
+    }
+
+    void beginArray()
+    {
+        pre();
+        s.push_back('[');
+        first.push_back(true);
+    }
+
+    void endArray()
+    {
+        s.push_back(']');
+        first.pop_back();
+    }
+
+    void key(const char* name)
+    {
+        pre();
+        escape(name);
+        s.push_back(':');
+        afterKey = true;
+    }
+
+    void vint(long long value)
+    {
+        pre();
+        s += std::to_string(value);
+    }
+
+    void vbool(bool value)
+    {
+        pre();
+        s += value ? "true" : "false";
+    }
+
+    void vstr(const char* value)
+    {
+        pre();
+        escape(value != NULL ? value : "");
+    }
+
+    void vstr(const std::string& value)
+    {
+        pre();
+        escape(value.c_str());
+    }
+
+    void vnull()
+    {
+        pre();
+        s += "null";
+    }
+
+    void raw(const std::string& json)
+    {
+        pre();
+        s += json;
+    }
+
+    void kint(const char* name, long long value)
+    {
+        key(name);
+        vint(value);
+    }
+
+    void kbool(const char* name, bool value)
+    {
+        key(name);
+        vbool(value);
+    }
+
+    void kstr(const char* name, const char* value)
+    {
+        key(name);
+        vstr(value);
+    }
+
+    void kstr(const char* name, const std::string& value)
+    {
+        key(name);
+        vstr(value);
+    }
+
+private:
+    std::vector<bool> first;
+    bool afterKey = false;
+
+    void pre()
+    {
+        if (afterKey) {
+            afterKey = false;
+            return;
+        }
+
+        if (!first.empty()) {
+            if (!first.back()) {
+                s.push_back(',');
+            }
+            first.back() = false;
+        }
+    }
+
+    // Game text is single-byte (ASCII plus a few CP1252 characters).
+    void escape(const char* text)
+    {
+        s.push_back('"');
+        for (const unsigned char* p = (const unsigned char*)text; *p != '\0'; p++) {
+            unsigned char ch = *p;
+            if (ch == '"') {
+                s += "\\\"";
+            } else if (ch == '\\') {
+                s += "\\\\";
+            } else if (ch == '\n') {
+                s += "\\n";
+            } else if (ch == '\r') {
+                // skip
+            } else if (ch == '\t') {
+                s += " ";
+            } else if (ch == 0x95) {
+                s += "*";
+            } else if (ch < 0x20 || ch >= 0x80) {
+                char buf[8];
+                snprintf(buf, sizeof(buf), "\\u%04x", ch);
+                s += buf;
+            } else {
+                s.push_back((char)ch);
+            }
+        }
+        s.push_back('"');
+    }
+};
+
+// ---------------------------------------------------------------------------
+// JSON input (flat objects only: strings, numbers, booleans)
+// ---------------------------------------------------------------------------
+
+struct Request {
+    std::map<std::string, std::string> fields;
+
+    bool has(const char* name) const
+    {
+        return fields.find(name) != fields.end();
+    }
+
+    std::string str(const char* name, const char* fallback = "") const
+    {
+        std::map<std::string, std::string>::const_iterator it = fields.find(name);
+        return it != fields.end() ? it->second : std::string(fallback);
+    }
+
+    int num(const char* name, int fallback = 0) const
+    {
+        std::map<std::string, std::string>::const_iterator it = fields.find(name);
+        if (it == fields.end() || it->second.empty()) {
+            return fallback;
+        }
+        if (it->second == "true") {
+            return 1;
+        }
+        if (it->second == "false" || it->second == "null") {
+            return 0;
+        }
+        return (int)strtol(it->second.c_str(), NULL, 10);
+    }
+
+    bool flag(const char* name, bool fallback = false) const
+    {
+        if (!has(name)) {
+            return fallback;
+        }
+        return num(name, fallback ? 1 : 0) != 0;
+    }
+};
+
+bool parse_request(const std::string& line, Request& request)
+{
+    size_t i = 0;
+    size_t n = line.size();
+
+    while (i < n && isspace((unsigned char)line[i])) {
+        i++;
+    }
+
+    if (i >= n || line[i] != '{') {
+        return false;
+    }
+
+    i++;
+
+    while (i < n) {
+        while (i < n && (isspace((unsigned char)line[i]) || line[i] == ',')) {
+            i++;
+        }
+
+        if (i < n && line[i] == '}') {
+            return true;
+        }
+
+        if (i >= n || line[i] != '"') {
+            return false;
+        }
+
+        std::string key;
+        i++;
+        while (i < n && line[i] != '"') {
+            key.push_back(line[i]);
+            i++;
+        }
+        i++;
+
+        while (i < n && (isspace((unsigned char)line[i]) || line[i] == ':')) {
+            i++;
+        }
+
+        std::string value;
+        if (i < n && line[i] == '"') {
+            i++;
+            while (i < n && line[i] != '"') {
+                if (line[i] == '\\' && i + 1 < n) {
+                    i++;
+                    switch (line[i]) {
+                    case 'n':
+                        value.push_back('\n');
+                        break;
+                    case 't':
+                        value.push_back(' ');
+                        break;
+                    case 'u':
+                        if (i + 4 < n) {
+                            unsigned int code = (unsigned int)strtoul(line.substr(i + 1, 4).c_str(), NULL, 16);
+                            value.push_back(code < 0x100 ? (char)code : '?');
+                            i += 4;
+                        }
+                        break;
+                    default:
+                        value.push_back(line[i]);
+                        break;
+                    }
+                } else {
+                    value.push_back(line[i]);
+                }
+                i++;
+            }
+            i++;
+        } else {
+            int depth = 0;
+            while (i < n) {
+                char ch = line[i];
+                if (ch == '[' || ch == '{') {
+                    depth++;
+                } else if (ch == ']' || ch == '}') {
+                    if (depth == 0) {
+                        break;
+                    }
+                    depth--;
+                } else if (ch == ',' && depth == 0) {
+                    break;
+                }
+                value.push_back(ch);
+                i++;
+            }
+            while (!value.empty() && isspace((unsigned char)value[value.size() - 1])) {
+                value.erase(value.size() - 1);
+            }
+        }
+
+        request.fields[key] = value;
+    }
+
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Socket
+// ---------------------------------------------------------------------------
+
+int g_listenFd = -1;
+int g_clientFd = -1;
+std::string g_inbuf;
+
+void net_close_client()
+{
+    if (g_clientFd != -1) {
+        close(g_clientFd);
+        g_clientFd = -1;
+    }
+    g_inbuf.clear();
+}
+
+bool net_open(int port)
+{
+    g_listenFd = socket(AF_INET, SOCK_STREAM, 0);
+    if (g_listenFd == -1) {
+        return false;
+    }
+
+    int yes = 1;
+    setsockopt(g_listenFd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (bind(g_listenFd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(g_listenFd, 1) != 0) {
+        close(g_listenFd);
+        g_listenFd = -1;
+        return false;
+    }
+
+    fcntl(g_listenFd, F_SETFL, fcntl(g_listenFd, F_GETFL, 0) | O_NONBLOCK);
+    return true;
+}
+
+// Waits up to `timeoutMs` for input and appends complete lines to `lines`.
+void net_poll(int timeoutMs, std::vector<std::string>& lines)
+{
+    struct pollfd fds[2];
+    int count = 0;
+
+    if (g_clientFd == -1) {
+        fds[count].fd = g_listenFd;
+        fds[count].events = POLLIN;
+        fds[count].revents = 0;
+        count++;
+    } else {
+        fds[count].fd = g_clientFd;
+        fds[count].events = POLLIN;
+        fds[count].revents = 0;
+        count++;
+    }
+
+    if (poll(fds, count, timeoutMs) <= 0) {
+        return;
+    }
+
+    if (g_clientFd == -1) {
+        int fd = accept(g_listenFd, NULL, NULL);
+        if (fd != -1) {
+            int yes = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+#ifdef SO_NOSIGPIPE
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+#endif
+            g_clientFd = fd;
+            g_inbuf.clear();
+        }
+        return;
+    }
+
+    char buf[65536];
+    ssize_t rc = recv(g_clientFd, buf, sizeof(buf), 0);
+    if (rc <= 0) {
+        if (rc == 0 || (errno != EAGAIN && errno != EINTR)) {
+            net_close_client();
+        }
+        return;
+    }
+
+    g_inbuf.append(buf, (size_t)rc);
+
+    size_t pos;
+    while ((pos = g_inbuf.find('\n')) != std::string::npos) {
+        std::string line = g_inbuf.substr(0, pos);
+        g_inbuf.erase(0, pos + 1);
+        if (!line.empty()) {
+            lines.push_back(line);
+        }
+    }
+}
+
+void net_send(const std::string& text)
+{
+    if (g_clientFd == -1) {
+        return;
+    }
+
+    std::string out = text;
+    out.push_back('\n');
+
+    size_t sent = 0;
+    while (sent < out.size()) {
+#ifdef MSG_NOSIGNAL
+        ssize_t rc = send(g_clientFd, out.data() + sent, out.size() - sent, MSG_NOSIGNAL);
+#else
+        ssize_t rc = send(g_clientFd, out.data() + sent, out.size() - sent, 0);
+#endif
+        if (rc <= 0) {
+            if (rc < 0 && (errno == EAGAIN || errno == EINTR)) {
+                continue;
+            }
+            net_close_client();
+            return;
+        }
+        sent += (size_t)rc;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+std::vector<int> g_modes;
+unsigned int g_pausedTotal = 0;
+bool g_running = false;
+bool g_inTick = false;
+int g_combatTurn = 0;
+
+struct LogLine {
+    unsigned int seq;
+    std::string text;
+};
+
+std::deque<LogLine> g_messages;
+unsigned int g_messageSeq = 0;
+bool g_suppressMessages = false;
+
+std::deque<LogLine> g_events;
+unsigned int g_eventSeq = 0;
+
+std::string g_boxTitle;
+std::vector<std::string> g_boxBody;
+bool g_boxActive = false;
+
+struct MouseStep {
+    int x;
+    int y;
+    int buttons;
+    int polls;
+};
+
+std::vector<MouseStep> g_mouseSteps;
+size_t g_mouseIndex = 0;
+int g_mouseButtons = 0;
+
+struct KeyStep {
+    int code;
+    unsigned int delay;
+};
+
+std::vector<KeyStep> g_keySteps;
+size_t g_keyIndex = 0;
+unsigned int g_keyTime = 0;
+
+struct ActionState {
+    int id;
+    std::string cmd;
+    unsigned int start;
+    bool started;
+    unsigned int minMs;
+    unsigned int maxMs;
+    unsigned int settleMs;
+    unsigned int idleSince;
+    bool idle;
+    bool failed;
+    bool executed;
+    std::string error;
+    std::string extra;
+    unsigned int messageSeq;
+    // The thing being acted on: its own animation (a door swinging open) is
+    // part of the action. Only ever compared, never dereferenced.
+    Object* target;
+};
+
+ActionState g_action;
+
+// Body part for the attack being started (see "attack" with "aim").
+int g_calledShot = HIT_LOCATION_UNCALLED;
+
+bool g_hasPending = false;
+Request g_pending;
+
+AgentWorldmapState g_worldmap;
+bool g_worldmapValid = false;
+int g_worldmapRequest = AGENT_WM_REQUEST_NONE;
+int g_worldmapRequestX = 0;
+int g_worldmapRequestY = 0;
+
+AgentTownmapState g_townmap;
+bool g_townmapValid = false;
+
+std::vector<Object*> g_handles;
+std::vector<int> g_handlePids;
+int g_handlesMap = -9999;
+
+std::vector<int> g_gvars;
+
+std::string g_shotPath;
+bool g_shotOk = false;
+
+// Perk names in order of preference, set by the player's development plan.
+std::vector<std::string> g_perkPlan;
+
+const char* const kModeNames[AGENT_MODE_COUNT] = {
+    "unknown",
+    "main_menu",
+    "character_select",
+    "character_editor",
+    "map",
+    "combat",
+    "dialog",
+    "barter",
+    "inventory",
+    "loot",
+    "use_item_on",
+    "quantity",
+    "worldmap",
+    "townmap",
+    "pipboy",
+    "automap",
+    "options",
+    "loadsave",
+    "skilldex",
+    "elevator",
+    "message_box",
+    "death",
+    "credits",
+    "endgame",
+    "other",
+};
+
+const char* const kSkillIds[SKILL_COUNT] = {
+    "small_guns",
+    "big_guns",
+    "energy_weapons",
+    "unarmed",
+    "melee_weapons",
+    "throwing",
+    "first_aid",
+    "doctor",
+    "sneak",
+    "lockpick",
+    "steal",
+    "traps",
+    "science",
+    "repair",
+    "speech",
+    "barter",
+    "gambling",
+    "outdoorsman",
+};
+
+const char* const kSpecialIds[7] = { "ST", "PE", "EN", "CH", "IN", "AG", "LK" };
+
+const char* const kItemTypes[ITEM_TYPE_COUNT] = { "armor", "container", "drug", "weapon", "ammo", "misc", "key" };
+
+const char* const kTownNames[TOWN_COUNT] = {
+    "Vault 13",
+    "Vault 15",
+    "Shady Sands",
+    "Junktown",
+    "Raiders",
+    "Necropolis",
+    "The Hub",
+    "Brotherhood of Steel",
+    "Military Base",
+    "The Glow",
+    "Boneyard",
+    "Cathedral",
+};
+
+// Column and row of each town on the 28x30 world grid (see worldmap.cc).
+const int kTownGrid[TOWN_COUNT][2] = {
+    { 16, 1 },
+    { 25, 1 },
+    { 21, 1 },
+    { 17, 10 },
+    { 22, 3 },
+    { 22, 13 },
+    { 17, 14 },
+    { 12, 9 },
+    { 3, 1 },
+    { 24, 25 },
+    { 15, 18 },
+    { 15, 20 },
+};
+
+int current_mode()
+{
+    return g_modes.empty() ? AGENT_MODE_NONE : g_modes.back();
+}
+
+bool mode_in_stack(int mode)
+{
+    return std::find(g_modes.begin(), g_modes.end(), mode) != g_modes.end();
+}
+
+bool in_game()
+{
+    return obj_dude != NULL && mode_in_stack(AGENT_MODE_MAP);
+}
+
+void add_message(const std::string& text)
+{
+    LogLine line;
+    line.seq = ++g_messageSeq;
+    line.text = text;
+    g_messages.push_back(line);
+    if (g_messages.size() > 400) {
+        g_messages.pop_front();
+    }
+}
+
+void add_event(const std::string& json)
+{
+    LogLine line;
+    line.seq = ++g_eventSeq;
+    line.text = json;
+    g_events.push_back(line);
+    if (g_events.size() > 400) {
+        g_events.pop_front();
+    }
+}
+
+std::string safe_name(Object* obj)
+{
+    if (obj == NULL) {
+        return "";
+    }
+
+    if (obj == obj_dude) {
+        return "You";
+    }
+
+    char* name = object_name(obj);
+    return name != NULL ? std::string(name) : std::string();
+}
+
+// ---------------------------------------------------------------------------
+// Geometry helpers
+// ---------------------------------------------------------------------------
+
+void tile_center(int tile, int elevation, int* x, int* y)
+{
+    tile_coord(tile, x, y, elevation);
+    *x += 16;
+    *y += 8;
+}
+
+// Compass direction on screen from one tile to another ("N" is up).
+const char* compass(int fromTile, int toTile, int elevation)
+{
+    static const char* const kNames[8] = { "E", "NE", "N", "NW", "W", "SW", "S", "SE" };
+
+    if (fromTile == toTile) {
+        return "here";
+    }
+
+    int x1;
+    int y1;
+    int x2;
+    int y2;
+    tile_center(fromTile, elevation, &x1, &y1);
+    tile_center(toTile, elevation, &x2, &y2);
+
+    // A hex is 32 pixels wide and rows are 12 pixels apart.
+    double dx = (double)(x2 - x1) / 32.0;
+    double dy = (double)(y1 - y2) / 12.0 / 1.5;
+    double angle = atan2(dy, dx);
+    int sector = (int)floor(angle / (M_PI / 4.0) + 0.5);
+    if (sector < 0) {
+        sector += 8;
+    }
+    return kNames[sector % 8];
+}
+
+// ---------------------------------------------------------------------------
+// Object handles: small stable numbers the player uses to point at objects
+// ---------------------------------------------------------------------------
+
+void handles_check_map()
+{
+    int mapIndex = map_get_index_number();
+    if (mapIndex != g_handlesMap || g_handles.size() > 6000) {
+        g_handles.clear();
+        g_handlePids.clear();
+        g_handlesMap = mapIndex;
+    }
+}
+
+int handle_of(Object* obj)
+{
+    for (size_t index = 0; index < g_handles.size(); index++) {
+        if (g_handles[index] == obj && g_handlePids[index] == obj->pid) {
+            return (int)index + 1;
+        }
+    }
+
+    g_handles.push_back(obj);
+    g_handlePids.push_back(obj->pid);
+    return (int)g_handles.size();
+}
+
+Object* object_from_handle(int handle)
+{
+    if (handle == 0) {
+        return obj_dude;
+    }
+
+    if (handle < 1 || handle > (int)g_handles.size()) {
+        return NULL;
+    }
+
+    Object* obj = g_handles[handle - 1];
+    if (!agent_object_exists(obj) || obj->pid != g_handlePids[handle - 1]) {
+        return NULL;
+    }
+
+    if ((obj->flags & OBJECT_HIDDEN) != 0) {
+        return NULL;
+    }
+
+    return obj;
+}
+
+// ---------------------------------------------------------------------------
+// Map analysis: which hexes are walkable, where are doors and exits, and how
+// the walkable space splits into areas (rooms) connected by doors
+// ---------------------------------------------------------------------------
+
+enum {
+    TILE_CLASS_UNKNOWN = 0,
+    TILE_CLASS_FREE,
+    TILE_CLASS_BLOCKED,
+    TILE_CLASS_DOOR,
+};
+
+bool is_exit_grid(Object* obj)
+{
+    return FID_TYPE(obj->fid) == OBJ_TYPE_MISC && obj->pid >= 0x5000010 && obj->pid <= 0x5000017;
+}
+
+int scenery_type(Object* obj)
+{
+    if (FID_TYPE(obj->fid) != OBJ_TYPE_SCENERY) {
+        return -1;
+    }
+
+    Proto* proto;
+    if (proto_ptr(obj->pid, &proto) == -1) {
+        return -1;
+    }
+
+    return proto->scenery.type;
+}
+
+// Playable rectangle of a map level, in pixels relative to tile 20100. Same
+// idea as `tile_update_bounds_base`, but independent of the scroll position.
+struct MapBounds {
+    int map;
+    int elevation;
+    bool valid;
+    int left;
+    int top;
+    int right;
+    int bottom;
+};
+
+MapBounds g_bounds = { -9999, -1, false, 0, 0, 0, 0 };
+
+void bounds_update(int elevation)
+{
+    int map = map_get_index_number();
+    if (g_bounds.map == map && g_bounds.elevation == elevation) {
+        return;
+    }
+
+    g_bounds.map = map;
+    g_bounds.elevation = elevation;
+    g_bounds.valid = false;
+
+    int centerX;
+    int centerY;
+    tile_coord(20100, &centerX, &centerY, elevation);
+
+    int minX = INT_MAX;
+    int minY = INT_MAX;
+    int maxX = INT_MIN;
+    int maxY = INT_MIN;
+    for (int tile = 1; tile < HEX_GRID_SIZE; tile++) {
+        if (obj_scroll_blocking_at(tile, elevation) == 0) {
+            int x;
+            int y;
+            tile_coord(tile, &x, &y, elevation);
+            x -= centerX;
+            y -= centerY;
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+        }
+    }
+
+    if (minX == INT_MAX) {
+        return;
+    }
+
+    // Scroll blockers mark how far the centre of a 640x380 view may go.
+    g_bounds.left = minX + 32 - 320;
+    g_bounds.right = maxX - 32 + 320;
+    g_bounds.top = minY + 16 - 190;
+    g_bounds.bottom = maxY - 16 + 190;
+    g_bounds.valid = true;
+}
+
+bool bounds_contain(int tile, int elevation)
+{
+    if (!g_bounds.valid) {
+        return true;
+    }
+
+    int centerX;
+    int centerY;
+    int x;
+    int y;
+    tile_coord(20100, &centerX, &centerY, elevation);
+    tile_coord(tile, &x, &y, elevation);
+    x -= centerX;
+    y -= centerY;
+    return x >= g_bounds.left && x <= g_bounds.right && y >= g_bounds.top && y <= g_bounds.bottom;
+}
+
+struct TileInfo {
+    int cls;
+    Object* door;
+    Object* exitGrid;
+    bool outside;
+};
+
+// Critters are ignored on purpose: they move, the map does not.
+void classify_tile(int tile, int elevation, TileInfo* info)
+{
+    info->cls = TILE_CLASS_FREE;
+    info->door = NULL;
+    info->exitGrid = NULL;
+    info->outside = false;
+
+    if (!hexGridTileIsValid(tile)) {
+        info->cls = TILE_CLASS_BLOCKED;
+        return;
+    }
+
+    // Outside the playable rectangle of the map there is nothing but void.
+    if (!bounds_contain(tile, elevation)) {
+        info->cls = TILE_CLASS_BLOCKED;
+        info->outside = true;
+        return;
+    }
+
+    bool blocked = false;
+    for (ObjectListNode* node = agent_object_table_head(tile); node != NULL; node = node->next) {
+        Object* obj = node->obj;
+        if (obj->elevation != elevation || (obj->flags & OBJECT_HIDDEN) != 0) {
+            continue;
+        }
+
+        int type = FID_TYPE(obj->fid);
+        if (type == OBJ_TYPE_SCENERY && scenery_type(obj) == SCENERY_TYPE_DOOR) {
+            info->door = obj;
+        } else if (type == OBJ_TYPE_MISC) {
+            if (is_exit_grid(obj)) {
+                info->exitGrid = obj;
+            }
+        } else if ((type == OBJ_TYPE_SCENERY || type == OBJ_TYPE_WALL) && (obj->flags & OBJECT_NO_BLOCK) == 0) {
+            blocked = true;
+        }
+    }
+
+    if (info->door != NULL) {
+        info->cls = TILE_CLASS_DOOR;
+        return;
+    }
+
+    if (!blocked) {
+        for (int rotation = 0; rotation < ROTATION_COUNT && !blocked; rotation++) {
+            int neighbor = tile_num_in_direction(tile, rotation, 1);
+            if (neighbor == tile || !hexGridTileIsValid(neighbor)) {
+                continue;
+            }
+
+            for (ObjectListNode* node = agent_object_table_head(neighbor); node != NULL; node = node->next) {
+                Object* obj = node->obj;
+                if ((obj->flags & OBJECT_MULTIHEX) == 0 || obj->elevation != elevation) {
+                    continue;
+                }
+                if ((obj->flags & OBJECT_HIDDEN) != 0 || (obj->flags & OBJECT_NO_BLOCK) != 0) {
+                    continue;
+                }
+                int type = FID_TYPE(obj->fid);
+                if (type == OBJ_TYPE_SCENERY || type == OBJ_TYPE_WALL) {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (blocked) {
+        info->cls = TILE_CLASS_BLOCKED;
+    }
+}
+
+bool tile_has_floor(int tile, int elevation)
+{
+    int squareTile = (tile / HEX_GRID_WIDTH / 2) * SQUARE_GRID_WIDTH + (tile % HEX_GRID_WIDTH / 2);
+    if (squareTile < 0 || squareTile >= SQUARE_GRID_SIZE) {
+        return false;
+    }
+
+    int frmId = square[elevation]->field_0[squareTile] & 0xFFF;
+    return frmId != 1;
+}
+
+struct AreaExit {
+    int map;
+    int destElevation;
+    int destTile;
+    int tile;
+    int count;
+};
+
+struct Area {
+    int id; // smallest tile number in the area: stable between observations
+    int size;
+    int entryTile;
+    bool hasFloor;
+    std::vector<Object*> doors;
+    std::vector<AreaExit> exits;
+};
+
+unsigned char g_tileClass[HEX_GRID_SIZE];
+short g_tileArea[HEX_GRID_SIZE];
+int g_bfsQueue[HEX_GRID_SIZE];
+std::vector<Area> g_areas;
+std::map<Object*, std::set<int> > g_doorAreas;
+
+int tile_class_cached(int tile, int elevation, TileInfo* info)
+{
+    classify_tile(tile, elevation, info);
+    g_tileClass[tile] = (unsigned char)info->cls;
+    return info->cls;
+}
+
+void areas_flood(int areaIndex, int seed, int elevation, std::vector<int>& pendingSeeds)
+{
+    Area& area = g_areas[areaIndex];
+    int head = 0;
+    int tail = 0;
+
+    g_bfsQueue[tail++] = seed;
+    g_tileArea[seed] = (short)areaIndex;
+
+    while (head < tail) {
+        int tile = g_bfsQueue[head++];
+        area.size++;
+        if (tile < area.id) {
+            area.id = tile;
+        }
+        if (!area.hasFloor && tile_has_floor(tile, elevation)) {
+            area.hasFloor = true;
+        }
+
+        TileInfo info;
+        classify_tile(tile, elevation, &info);
+        if (info.exitGrid != NULL) {
+            Object* grid = info.exitGrid;
+            bool merged = false;
+            for (size_t index = 0; index < area.exits.size(); index++) {
+                if (area.exits[index].map == grid->data.misc.map && area.exits[index].destElevation == grid->data.misc.elevation) {
+                    area.exits[index].count++;
+                    if (obj_dude != NULL && tile_dist(obj_dude->tile, tile) < tile_dist(obj_dude->tile, area.exits[index].tile)) {
+                        area.exits[index].tile = tile;
+                    }
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) {
+                AreaExit exitInfo;
+                exitInfo.map = grid->data.misc.map;
+                exitInfo.destElevation = grid->data.misc.elevation;
+                exitInfo.destTile = grid->data.misc.tile;
+                exitInfo.tile = tile;
+                exitInfo.count = 1;
+                area.exits.push_back(exitInfo);
+            }
+        }
+
+        for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+            int next = tile_num_in_direction(tile, rotation, 1);
+            if (next == tile || !hexGridTileIsValid(next)) {
+                continue;
+            }
+
+            if (g_tileArea[next] != -1) {
+                continue;
+            }
+
+            TileInfo nextInfo;
+            int cls = g_tileClass[next];
+            if (cls == TILE_CLASS_UNKNOWN || cls == TILE_CLASS_DOOR) {
+                cls = tile_class_cached(next, elevation, &nextInfo);
+            }
+
+            if (cls == TILE_CLASS_FREE) {
+                g_tileArea[next] = (short)areaIndex;
+                g_bfsQueue[tail++] = next;
+            } else if (cls == TILE_CLASS_DOOR) {
+                Object* door = nextInfo.door;
+                if (g_doorAreas[door].insert(areaIndex).second) {
+                    area.doors.push_back(door);
+                }
+
+                for (int rotation2 = 0; rotation2 < ROTATION_COUNT; rotation2++) {
+                    int beyond = tile_num_in_direction(next, rotation2, 1);
+                    if (beyond != next && hexGridTileIsValid(beyond) && g_tileArea[beyond] == -1) {
+                        pendingSeeds.push_back(beyond);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Splits everything reachable from `startTile` (walking through doors, open or
+// not) into areas.
+void areas_build(int startTile, int elevation)
+{
+    bounds_update(elevation);
+    memset(g_tileClass, TILE_CLASS_UNKNOWN, sizeof(g_tileClass));
+    for (int tile = 0; tile < HEX_GRID_SIZE; tile++) {
+        g_tileArea[tile] = -1;
+    }
+    g_areas.clear();
+    g_doorAreas.clear();
+
+    std::vector<int> pendingSeeds;
+    pendingSeeds.push_back(startTile);
+
+    TileInfo startInfo;
+    classify_tile(startTile, elevation, &startInfo);
+    if (startInfo.cls == TILE_CLASS_DOOR) {
+        // Standing in a doorway: both sides are seeds.
+        pendingSeeds.clear();
+        for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+            int next = tile_num_in_direction(startTile, rotation, 1);
+            if (next != startTile && hexGridTileIsValid(next)) {
+                pendingSeeds.push_back(next);
+            }
+        }
+    }
+
+    size_t seedIndex = 0;
+    while (seedIndex < pendingSeeds.size() && g_areas.size() < 60) {
+        int seed = pendingSeeds[seedIndex++];
+        if (g_tileArea[seed] != -1) {
+            continue;
+        }
+
+        TileInfo info;
+        int cls = seed == startTile ? (int)TILE_CLASS_FREE : tile_class_cached(seed, elevation, &info);
+        if (cls != TILE_CLASS_FREE) {
+            continue;
+        }
+
+        Area area;
+        area.id = seed;
+        area.size = 0;
+        area.entryTile = seed;
+        area.hasFloor = false;
+        g_areas.push_back(area);
+        areas_flood((int)g_areas.size() - 1, seed, elevation, pendingSeeds);
+    }
+
+    // A door seen from one side only may border an area found later.
+    for (std::map<Object*, std::set<int> >::iterator it = g_doorAreas.begin(); it != g_doorAreas.end(); ++it) {
+        for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+            int next = tile_num_in_direction(it->first->tile, rotation, 1);
+            if (next != it->first->tile && hexGridTileIsValid(next) && g_tileArea[next] != -1) {
+                if (it->second.insert(g_tileArea[next]).second) {
+                    g_areas[g_tileArea[next]].doors.push_back(it->first);
+                }
+            }
+        }
+    }
+}
+
+// Area index of an object: its own hex, or the nearest labelled hex around it.
+int area_index_of(int tile)
+{
+    if (!hexGridTileIsValid(tile)) {
+        return -1;
+    }
+
+    if (g_tileArea[tile] != -1) {
+        return g_tileArea[tile];
+    }
+
+    for (int distance = 1; distance <= 2; distance++) {
+        for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+            int next = tile_num_in_direction(tile, rotation, distance);
+            if (hexGridTileIsValid(next) && g_tileArea[next] != -1) {
+                return g_tileArea[next];
+            }
+        }
+    }
+
+    return -1;
+}
+
+std::string exit_destination(int map, int destElevation)
+{
+    if (map == -2) {
+        return "world map";
+    }
+
+    if (map == -1) {
+        return "town map / world map";
+    }
+
+    if (map == map_get_index_number()) {
+        return "this map, level " + std::to_string(destElevation + 1);
+    }
+
+    if (map >= 0 && map < MAP_COUNT) {
+        char* name = map_get_short_name(map);
+        return name != NULL ? std::string(name) : ("map " + std::to_string(map));
+    }
+
+    return "map " + std::to_string(map);
+}
+
+// ---------------------------------------------------------------------------
+// Observation
+// ---------------------------------------------------------------------------
+
+struct WorldEntry {
+    Object* obj;
+    int dist;
+    std::string kind;
+    char symbol;
+};
+
+bool entry_closer(const WorldEntry& a, const WorldEntry& b)
+{
+    return a.dist < b.dist;
+}
+
+int critter_hit_mode(Object* critter)
+{
+    Object* weapon = inven_right_hand(critter);
+    if (weapon != NULL && item_get_type(weapon) == ITEM_TYPE_WEAPON) {
+        return HIT_MODE_RIGHT_WEAPON_PRIMARY;
+    }
+
+    weapon = inven_left_hand(critter);
+    if (weapon != NULL && item_get_type(weapon) == ITEM_TYPE_WEAPON) {
+        return HIT_MODE_LEFT_WEAPON_PRIMARY;
+    }
+
+    return HIT_MODE_PUNCH;
+}
+
+void write_weapon(JsonWriter& w, Object* item)
+{
+    Proto* proto;
+    if (proto_ptr(item->pid, &proto) == -1) {
+        return;
+    }
+
+    const ProtoItemWeaponData& data = proto->item.data.weapon;
+    w.key("weapon");
+    w.beginObject();
+    w.kint("dmg_min", data.minDamage);
+    w.kint("dmg_max", data.maxDamage);
+    w.kint("range", data.maxRange1);
+    w.kint("ap", data.actionPointCost1);
+    w.kint("range2", data.maxRange2);
+    w.kint("ap2", data.actionPointCost2);
+    // Automatic weapons: how many rounds one burst fires.
+    for (int which = 0; which < 2; which++) {
+        int anim = item_w_anim_weap(item, which == 0 ? HIT_MODE_RIGHT_WEAPON_PRIMARY : HIT_MODE_RIGHT_WEAPON_SECONDARY);
+        if (anim == ANIM_FIRE_BURST || anim == ANIM_FIRE_CONTINUOUS) {
+            w.kint("burst_rounds", data.rounds);
+            w.kstr("burst_mode", which == 0 ? "primary" : "secondary");
+            break;
+        }
+    }
+    w.kint("min_st", data.minStrength);
+    w.kbool("two_handed", item_w_is_2handed(item) != 0);
+    int skill = item_w_skill(item, HIT_MODE_RIGHT_WEAPON_PRIMARY);
+    if (skill >= 0 && skill < SKILL_COUNT) {
+        w.kstr("skill", kSkillIds[skill]);
+        w.kint("skill_level", skill_level(obj_dude, skill));
+    }
+    if (data.ammoCapacity > 0) {
+        w.kint("ammo", item_w_curr_ammo(item));
+        w.kint("ammo_max", data.ammoCapacity);
+        w.kint("caliber", data.caliber);
+        int ammoPid = item_w_ammo_pid(item);
+        if (ammoPid != -1 && ammoPid != 0) {
+            w.kstr("ammo_name", proto_name(ammoPid));
+        }
+    }
+    w.endObject();
+}
+
+void write_item(JsonWriter& w, Object* item, int quantity)
+{
+    w.beginObject();
+    w.kint("pid", item->pid);
+    w.kstr("name", object_name(item));
+    w.kint("qty", quantity);
+    int type = item_get_type(item);
+    if (type >= 0 && type < ITEM_TYPE_COUNT) {
+        w.kstr("type", kItemTypes[type]);
+    }
+    if ((item->flags & OBJECT_IN_RIGHT_HAND) != 0) {
+        w.kstr("equipped", "right_hand");
+    } else if ((item->flags & OBJECT_IN_LEFT_HAND) != 0) {
+        w.kstr("equipped", "left_hand");
+    } else if ((item->flags & OBJECT_WORN) != 0) {
+        w.kstr("equipped", "armor");
+    }
+    w.kint("weight", item_weight(item));
+    w.kint("value", item_cost(item));
+    if (type == ITEM_TYPE_WEAPON) {
+        write_weapon(w, item);
+    } else if (type == ITEM_TYPE_AMMO) {
+        Proto* proto;
+        if (proto_ptr(item->pid, &proto) != -1) {
+            w.kint("caliber", proto->item.data.ammo.caliber);
+            w.kint("rounds", item_w_curr_ammo(item));
+        }
+    } else if (type == ITEM_TYPE_ARMOR) {
+        w.kint("ac", item_ar_ac(item));
+    }
+    w.endObject();
+}
+
+struct AimSpot {
+    const char* name;
+    int location;
+};
+
+// What "aim" accepts. The first six are also what observations report; arms
+// and legs cost the same whichever side is picked.
+const AimSpot kAimSpots[] = {
+    { "eyes", HIT_LOCATION_EYES },
+    { "head", HIT_LOCATION_HEAD },
+    { "torso", HIT_LOCATION_TORSO },
+    { "groin", HIT_LOCATION_GROIN },
+    { "arms", HIT_LOCATION_RIGHT_ARM },
+    { "legs", HIT_LOCATION_LEFT_LEG },
+    { "left_arm", HIT_LOCATION_LEFT_ARM },
+    { "right_arm", HIT_LOCATION_RIGHT_ARM },
+    { "left_leg", HIT_LOCATION_LEFT_LEG },
+    { "right_leg", HIT_LOCATION_RIGHT_LEG },
+    { "arm", HIT_LOCATION_RIGHT_ARM },
+    { "leg", HIT_LOCATION_LEFT_LEG },
+};
+
+const int kAimSpotsReported = 6;
+
+int find_aim_spot(const std::string& name)
+{
+    for (size_t index = 0; index < sizeof(kAimSpots) / sizeof(kAimSpots[0]); index++) {
+        if (name == kAimSpots[index].name) {
+            return kAimSpots[index].location;
+        }
+    }
+    return -1;
+}
+
+bool is_burst_mode(Object* critter, int hitMode)
+{
+    int anim = item_w_anim(critter, hitMode);
+    return anim == ANIM_FIRE_BURST || anim == ANIM_FIRE_CONTINUOUS;
+}
+
+const char* attack_kind(Object* critter, int hitMode)
+{
+    if (is_burst_mode(critter, hitMode)) {
+        return "burst";
+    }
+
+    Object* weapon = item_hit_with(critter, hitMode);
+    if (weapon == NULL) {
+        return "unarmed";
+    }
+
+    switch (item_w_subtype(weapon, hitMode)) {
+    case ATTACK_TYPE_UNARMED:
+        return "unarmed";
+    case ATTACK_TYPE_MELEE:
+        return "melee";
+    case ATTACK_TYPE_THROW:
+        return "throw";
+    default:
+        return "single";
+    }
+}
+
+// Everybody a burst at `target` can hit besides the target: the three lines
+// of fire the game sprays its rounds along.
+void burst_cone(Object* target, int hitMode, std::vector<Object*>& others)
+{
+    Object* dude = obj_dude;
+    int range = item_w_range(dude, hitMode);
+
+    int centerTile = target->tile;
+    if (obj_dist(dude, target) <= 3) {
+        centerTile = tile_num_beyond(dude->tile, target->tile, 3);
+    }
+    int rotation = tile_dir(centerTile, dude->tile);
+
+    int ends[3];
+    ends[0] = tile_num_beyond(dude->tile, target->tile, range);
+    ends[1] = tile_num_beyond(dude->tile, tile_num_in_direction(centerTile, (rotation + 1) % ROTATION_COUNT, 1), range);
+    ends[2] = tile_num_beyond(dude->tile, tile_num_in_direction(centerTile, (rotation + 5) % ROTATION_COUNT, 1), range);
+
+    for (int line = 0; line < 3; line++) {
+        int current = dude->tile;
+        Object* critter = dude;
+        for (int guard = 0; guard < 40 && critter != NULL && current != ends[line]; guard++) {
+            make_straight_path(dude, current, ends[line], NULL, &critter, 32);
+            if (critter == NULL || FID_TYPE(critter->fid) != OBJ_TYPE_CRITTER) {
+                break;
+            }
+            if (critter != target && !critter_is_dead(critter) && std::find(others.begin(), others.end(), critter) == others.end()) {
+                others.push_back(critter);
+            }
+            if (critter->tile == current) {
+                break;
+            }
+            current = critter->tile;
+        }
+    }
+}
+
+void write_attack_modes(JsonWriter& w)
+{
+    Object* dude = obj_dude;
+    int hitModes[2];
+    if (!agent_intface_hit_modes(&hitModes[0], &hitModes[1])) {
+        return;
+    }
+
+    bool secondarySelected = agent_intface_secondary_selected();
+
+    w.key("attack_modes");
+    w.beginArray();
+    for (int which = 0; which < 2; which++) {
+        int hitMode = hitModes[which];
+        if (hitMode == -1) {
+            continue;
+        }
+
+        Object* weapon = item_hit_with(dude, hitMode);
+        bool burst = is_burst_mode(dude, hitMode);
+
+        w.beginObject();
+        w.kstr("mode", which == 0 ? "primary" : "secondary");
+        w.kstr("kind", attack_kind(dude, hitMode));
+        w.kint("ap", item_w_mp_cost(dude, hitMode, false));
+        w.kint("range", item_w_range(dude, hitMode));
+        w.kbool("can_aim", item_w_called_shot(dude, hitMode) != 0);
+        w.kbool("selected", secondarySelected == (which == 1));
+        if (weapon != NULL && item_w_max_ammo(weapon) > 0) {
+            w.kint("ammo", item_w_curr_ammo(weapon));
+            if (burst) {
+                w.kint("rounds", item_w_rounds(weapon));
+            }
+        }
+        w.endObject();
+    }
+    w.endArray();
+}
+
+void write_player(JsonWriter& w, bool full)
+{
+    Object* dude = obj_dude;
+
+    w.key("player");
+    w.beginObject();
+    w.kstr("name", object_name(dude));
+    w.kint("hp", critter_get_hits(dude));
+    w.kint("max_hp", stat_level(dude, STAT_MAXIMUM_HIT_POINTS));
+    w.kint("level", stat_pc_get(PC_STAT_LEVEL));
+    w.kint("xp", stat_pc_get(PC_STAT_EXPERIENCE));
+    w.kint("next_level_xp", stat_pc_min_exp());
+    w.kint("unspent_skill_points", stat_pc_get(PC_STAT_UNSPENT_SKILL_POINTS));
+    w.kint("karma", stat_pc_get(PC_STAT_KARMA));
+    w.kint("reputation", stat_pc_get(PC_STAT_REPUTATION));
+    w.kint("ac", stat_level(dude, STAT_ARMOR_CLASS));
+    w.kint("ap_max", stat_level(dude, STAT_MAXIMUM_ACTION_POINTS));
+    w.kint("melee_damage", stat_level(dude, STAT_MELEE_DAMAGE));
+    w.kint("sequence", stat_level(dude, STAT_SEQUENCE));
+    w.kint("healing_rate", stat_level(dude, STAT_HEALING_RATE));
+    w.kint("poison", critter_get_poison(dude));
+    w.kint("radiation", critter_get_rads(dude));
+    w.kbool("sneaking", is_pc_flag(PC_FLAG_SNEAKING));
+    w.kbool("level_up_available", is_pc_flag(PC_FLAG_LEVEL_UP_AVAILABLE));
+
+    int results = dude->data.critter.combat.results;
+    w.key("injuries");
+    w.beginArray();
+    if ((results & DAM_CRIP_LEG_LEFT) != 0) w.vstr("crippled_left_leg");
+    if ((results & DAM_CRIP_LEG_RIGHT) != 0) w.vstr("crippled_right_leg");
+    if ((results & DAM_CRIP_ARM_LEFT) != 0) w.vstr("crippled_left_arm");
+    if ((results & DAM_CRIP_ARM_RIGHT) != 0) w.vstr("crippled_right_arm");
+    if ((results & DAM_BLIND) != 0) w.vstr("blind");
+    w.endArray();
+
+    w.key("special");
+    w.beginObject();
+    for (int stat = 0; stat < 7; stat++) {
+        w.kint(kSpecialIds[stat], stat_level(dude, STAT_STRENGTH + stat));
+    }
+    w.endObject();
+
+    w.key("skills");
+    w.beginObject();
+    for (int skill = 0; skill < SKILL_COUNT; skill++) {
+        w.kint(kSkillIds[skill], skill_level(dude, skill));
+    }
+    w.endObject();
+
+    if (full) {
+        w.kint("tile", dude->tile);
+        w.kint("elevation", dude->elevation);
+        w.kint("caps", item_caps_total(dude));
+        w.kint("carry_weight", item_total_weight(dude));
+        w.kint("carry_max", stat_level(dude, STAT_CARRY_WEIGHT));
+
+        bool rightActive = intface_is_item_right_hand() != 0;
+        w.kstr("active_hand", rightActive ? "right" : "left");
+
+        Object* right = inven_right_hand(dude);
+        Object* left = inven_left_hand(dude);
+        Object* armor = inven_worn(dude);
+        w.key("right_hand");
+        if (right != NULL) w.vstr(object_name(right)); else w.vnull();
+        w.key("left_hand");
+        if (left != NULL) w.vstr(object_name(left)); else w.vnull();
+        w.key("armor");
+        if (armor != NULL) w.vstr(object_name(armor)); else w.vnull();
+
+        int hitMode;
+        bool aiming;
+        if (intface_get_attack(&hitMode, &aiming) != -1) {
+            Object* weapon = item_hit_with(dude, hitMode);
+            w.key("attack");
+            w.beginObject();
+            w.kstr("with", weapon != NULL ? object_name(weapon) : "unarmed");
+            w.kint("hit_mode", hitMode);
+            w.kbool("aimed", aiming);
+            w.kint("ap_cost", item_w_mp_cost(dude, hitMode, aiming));
+            w.kint("range", item_w_range(dude, hitMode));
+            int minDamage = 0;
+            int maxDamage = 0;
+            if (weapon != NULL) {
+                item_w_damage_min_max(weapon, &minDamage, &maxDamage);
+            } else {
+                minDamage = 1;
+                maxDamage = stat_level(dude, STAT_UNARMED_DAMAGE) + 1 + stat_level(dude, STAT_MELEE_DAMAGE);
+            }
+            w.kint("dmg_min", minDamage);
+            w.kint("dmg_max", maxDamage);
+            w.endObject();
+        }
+
+        write_attack_modes(w);
+        w.kint("critical_chance", stat_level(dude, STAT_CRITICAL_CHANCE));
+
+        w.key("inventory");
+        w.beginArray();
+        Inventory* inventory = &(dude->data.inventory);
+        for (int index = 0; index < inventory->length; index++) {
+            write_item(w, inventory->items[index].item, inventory->items[index].quantity);
+        }
+        w.endArray();
+    }
+
+    w.endObject();
+}
+
+void write_time(JsonWriter& w)
+{
+    int month;
+    int day;
+    int year;
+    game_time_date(&month, &day, &year);
+
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, month, day);
+
+    w.key("time");
+    w.beginObject();
+    w.kstr("date", buf);
+    w.kint("hour", game_time_hour());
+    w.kint("ticks", game_time());
+    w.kint("days_played", game_time() / (10 * 60 * 60 * 24));
+    w.endObject();
+}
+
+void write_quests(JsonWriter& w)
+{
+    static AgentQuestInfo quests[64];
+    int count = agent_pipboy_quests(quests, 64);
+
+    w.key("quests");
+    w.beginArray();
+    for (int index = 0; index < count; index++) {
+        w.beginObject();
+        w.kstr("location", quests[index].location);
+        w.kstr("text", quests[index].text);
+        w.kbool("completed", quests[index].completed);
+        w.endObject();
+    }
+    w.endArray();
+
+    if (num_game_global_vars > GVAR_VAULT_WATER) {
+        w.kint("vault_water_days_left", game_global_vars[GVAR_VAULT_WATER]);
+    }
+}
+
+void write_gvar_changes(JsonWriter& w)
+{
+    if (game_global_vars == NULL || num_game_global_vars <= 0) {
+        return;
+    }
+
+    w.key("gvar_changes");
+    w.beginArray();
+    if ((int)g_gvars.size() == num_game_global_vars) {
+        int reported = 0;
+        for (int index = 0; index < num_game_global_vars && reported < 60; index++) {
+            if (g_gvars[index] != game_global_vars[index]) {
+                w.beginArray();
+                w.vint(index);
+                w.vint(g_gvars[index]);
+                w.vint(game_global_vars[index]);
+                w.endArray();
+                reported++;
+            }
+        }
+    }
+    w.endArray();
+
+    g_gvars.assign(game_global_vars, game_global_vars + num_game_global_vars);
+}
+
+void write_combat_numbers(JsonWriter& w, Object* critter)
+{
+    Object* dude = obj_dude;
+
+    int hitMode;
+    bool aiming;
+    if (intface_get_attack(&hitMode, &aiming) != -1) {
+        w.kint("to_hit", determine_to_hit(dude, critter, HIT_LOCATION_UNCALLED, hitMode));
+
+        int bad = combat_check_bad_shot(dude, critter, hitMode, aiming);
+        static const char* const kBadShot[8] = { "ok", "no_ammo", "out_of_range", "not_enough_ap", "already_dead", "aim_blocked", "arm_crippled", "both_arms_crippled" };
+        if (bad >= 0 && bad < 8) {
+            w.kstr("shot", kBadShot[bad]);
+        }
+
+        // First thing standing on the line of fire.
+        Object* blocker = NULL;
+        make_straight_path(dude, dude->tile, critter->tile, NULL, &blocker, 32);
+        if (blocker != NULL && blocker != critter) {
+            w.kstr("blocked_by", safe_name(blocker));
+            w.kbool("blocked_by_ally", FID_TYPE(blocker->fid) == OBJ_TYPE_CRITTER && isPartyMember(blocker));
+        }
+    }
+
+    // The same for every way the weapon in hand can be used.
+    int hitModes[2];
+    if (agent_intface_hit_modes(&hitModes[0], &hitModes[1])) {
+        static const char* const kBadShot[8] = { "ok", "no_ammo", "out_of_range", "not_enough_ap", "already_dead", "aim_blocked", "arm_crippled", "both_arms_crippled" };
+        bool combat = isInCombat();
+
+        w.key("modes");
+        w.beginObject();
+        for (int which = 0; which < 2; which++) {
+            int hitMode = hitModes[which];
+            if (hitMode == -1) {
+                continue;
+            }
+
+            w.key(which == 0 ? "primary" : "secondary");
+            w.beginObject();
+            w.kint("to_hit", determine_to_hit(dude, critter, HIT_LOCATION_UNCALLED, hitMode));
+            int bad = combat_check_bad_shot(dude, critter, hitMode, false);
+            if (bad >= 0 && bad < 8) {
+                w.kstr("shot", kBadShot[bad]);
+            }
+
+            if (item_w_called_shot(dude, hitMode)) {
+                w.key("aimed");
+                w.beginObject();
+                for (int spot = 0; spot < kAimSpotsReported; spot++) {
+                    w.kint(kAimSpots[spot].name, determine_to_hit(dude, critter, kAimSpots[spot].location, hitMode));
+                }
+                w.endObject();
+            }
+
+            if (is_burst_mode(dude, hitMode)) {
+                std::vector<Object*> others;
+                burst_cone(critter, hitMode, others);
+
+                int enemies = 0;
+                w.key("burst_also_hits");
+                w.beginArray();
+                for (size_t index = 0; index < others.size(); index++) {
+                    Object* other = others[index];
+                    bool enemy = combat && agent_combat_is_combatant(other) && other->data.critter.combat.team != dude->data.critter.combat.team;
+                    if (enemy) {
+                        enemies++;
+                    } else {
+                        // Companions and bystanders: hitting them is costly.
+                        w.vstr(safe_name(other));
+                    }
+                }
+                w.endArray();
+                w.kint("burst_enemies", enemies);
+            }
+            w.endObject();
+        }
+        w.endObject();
+    }
+
+    w.kint("light", obj_get_visible_light(critter) * 100 / 65536);
+    w.kint("ac", stat_level(critter, STAT_ARMOR_CLASS));
+    w.kint("ap_max", stat_level(critter, STAT_MAXIMUM_ACTION_POINTS));
+
+    // What it can do to the player.
+    int enemyMode = critter_hit_mode(critter);
+    Object* weapon = item_hit_with(critter, enemyMode);
+    int minDamage = 1;
+    int maxDamage = 1 + stat_level(critter, STAT_MELEE_DAMAGE);
+    if (weapon != NULL) {
+        item_w_damage_min_max(weapon, &minDamage, &maxDamage);
+        w.kstr("weapon", object_name(weapon));
+    }
+    w.key("threat");
+    w.beginObject();
+    w.kint("to_hit_you", determine_to_hit_no_range(critter, dude, HIT_LOCATION_UNCALLED, enemyMode));
+    w.kint("dmg_min", minDamage);
+    w.kint("dmg_max", maxDamage);
+    w.kint("range", item_w_range(critter, enemyMode));
+    w.kint("ap_cost", item_w_mp_cost(critter, enemyMode, false));
+    w.endObject();
+}
+
+void collect_world(int elevation, std::vector<WorldEntry>& critters, std::vector<WorldEntry>& things)
+{
+    Object* dude = obj_dude;
+    Object** list;
+    int count;
+
+    count = obj_create_list(-1, elevation, OBJ_TYPE_CRITTER, &list);
+    for (int index = 0; index < count; index++) {
+        Object* obj = list[index];
+        if (obj == dude) {
+            continue;
+        }
+        // Some critters have no art in this release (children): they exist in
+        // the map data but cannot be seen or clicked. Do not offer them.
+        if (!art_exists(obj->fid)) {
+            continue;
+        }
+        WorldEntry entry;
+        entry.obj = obj;
+        entry.dist = obj_dist(dude, obj);
+        entry.kind = "critter";
+        entry.symbol = critter_is_dead(obj) ? 'x' : 'c';
+        critters.push_back(entry);
+    }
+    if (count > 0) {
+        obj_delete_list(list);
+    }
+
+    count = obj_create_list(-1, elevation, OBJ_TYPE_ITEM, &list);
+    for (int index = 0; index < count; index++) {
+        Object* obj = list[index];
+        WorldEntry entry;
+        entry.obj = obj;
+        entry.dist = obj_dist(dude, obj);
+        if (item_get_type(obj) == ITEM_TYPE_CONTAINER) {
+            entry.kind = "container";
+            entry.symbol = 'C';
+        } else {
+            entry.kind = "item";
+            entry.symbol = 'i';
+        }
+        things.push_back(entry);
+    }
+    if (count > 0) {
+        obj_delete_list(list);
+    }
+
+    count = obj_create_list(-1, elevation, OBJ_TYPE_SCENERY, &list);
+    for (int index = 0; index < count; index++) {
+        Object* obj = list[index];
+        int type = scenery_type(obj);
+        WorldEntry entry;
+        entry.obj = obj;
+        entry.dist = obj_dist(dude, obj);
+        switch (type) {
+        case SCENERY_TYPE_DOOR:
+            entry.kind = "door";
+            entry.symbol = obj_is_open(obj) ? '/' : '+';
+            break;
+        case SCENERY_TYPE_STAIRS:
+            entry.kind = "stairs";
+            entry.symbol = '>';
+            break;
+        case SCENERY_TYPE_ELEVATOR:
+            entry.kind = "elevator";
+            entry.symbol = '>';
+            break;
+        case SCENERY_TYPE_LADDER_UP:
+            entry.kind = "ladder_up";
+            entry.symbol = '>';
+            break;
+        case SCENERY_TYPE_LADDER_DOWN:
+            entry.kind = "ladder_down";
+            entry.symbol = '>';
+            break;
+        default:
+            // Plain scenery is listed only when it reacts to being used.
+            if (obj->sid == -1 || !proto_action_can_use(obj->pid)) {
+                continue;
+            }
+            entry.kind = "scenery";
+            entry.symbol = '*';
+            break;
+        }
+        things.push_back(entry);
+    }
+    if (count > 0) {
+        obj_delete_list(list);
+    }
+
+    std::sort(critters.begin(), critters.end(), entry_closer);
+    std::sort(things.begin(), things.end(), entry_closer);
+}
+
+std::string area_label(int areaIndex)
+{
+    if (areaIndex < 0 || areaIndex >= (int)g_areas.size()) {
+        return "";
+    }
+
+    return "R" + std::to_string(g_areas[areaIndex].id);
+}
+
+void write_world(JsonWriter& w, const Request& request)
+{
+    Object* dude = obj_dude;
+    int elevation = dude->elevation;
+
+    handles_check_map();
+    areas_build(dude->tile, elevation);
+
+    std::vector<WorldEntry> critters;
+    std::vector<WorldEntry> things;
+    collect_world(elevation, critters, things);
+
+    int maxCritters = request.num("max_critters", 40);
+    int maxThings = request.num("max_objects", 60);
+    bool combat = isInCombat();
+
+    // ASCII map: one character pair per hex, odd rows shifted by half a hex,
+    // north is up, the player is in the middle.
+    int cols = request.num("cols", 17);
+    int rows = request.num("rows", 13);
+    if (cols > 40) cols = 40;
+    if (rows > 30) rows = 30;
+    bool wantMap = request.flag("map", true);
+
+    static short cellCol[HEX_GRID_SIZE];
+    static short cellRow[HEX_GRID_SIZE];
+    std::vector<std::string> lines;
+    if (wantMap) {
+        memset(cellCol, 0xFF, sizeof(cellCol));
+        memset(cellRow, 0xFF, sizeof(cellRow));
+
+        for (int row = -rows; row <= rows; row++) {
+            int base = dude->tile;
+            int steps = row < 0 ? -row : row;
+            bool valid = true;
+            for (int step = 1; step <= steps && valid; step++) {
+                int rotation;
+                if (row > 0) {
+                    rotation = (step & 1) != 0 ? ROTATION_SE : ROTATION_SW;
+                } else {
+                    rotation = (step & 1) != 0 ? ROTATION_NE : ROTATION_NW;
+                }
+                int next = tile_num_in_direction(base, rotation, 1);
+                if (next == base) {
+                    valid = false;
+                }
+                base = next;
+            }
+
+            std::string line;
+            if ((steps & 1) != 0) {
+                line.push_back(' ');
+            }
+
+            for (int col = -cols; col <= cols; col++) {
+                char symbol = ' ';
+                if (valid) {
+                    int tile = base;
+                    bool inside = true;
+                    if (col != 0) {
+                        int rotation = col > 0 ? ROTATION_E : ROTATION_W;
+                        int distance = col > 0 ? col : -col;
+                        tile = tile_num_in_direction(base, rotation, distance);
+                        // At the edge of the grid the walk stops early.
+                        if (tile_dist(base, tile) != distance) {
+                            inside = false;
+                        }
+                    }
+
+                    if (inside && hexGridTileIsValid(tile)) {
+                        cellCol[tile] = (short)((col + cols) * 2 + ((steps & 1) != 0 ? 1 : 0));
+                        cellRow[tile] = (short)(row + rows);
+
+                        TileInfo info;
+                        classify_tile(tile, elevation, &info);
+                        if (info.outside) {
+                            symbol = ' ';
+                        } else if (info.cls == TILE_CLASS_BLOCKED) {
+                            symbol = '#';
+                        } else if (info.cls == TILE_CLASS_DOOR) {
+                            symbol = obj_is_open(info.door) ? '/' : '+';
+                        } else if (info.exitGrid != NULL) {
+                            symbol = 'E';
+                        } else {
+                            symbol = tile_has_floor(tile, elevation) ? '.' : ' ';
+                        }
+                    }
+                }
+
+                line.push_back(symbol);
+                line.push_back(' ');
+            }
+
+            lines.push_back(line);
+        }
+
+        // Objects on top.
+        for (size_t index = 0; index < things.size(); index++) {
+            int tile = things[index].obj->tile;
+            if (hexGridTileIsValid(tile) && cellRow[tile] >= 0 && things[index].kind != "door") {
+                lines[cellRow[tile]][cellCol[tile]] = things[index].symbol;
+            }
+        }
+        for (size_t index = 0; index < critters.size(); index++) {
+            int tile = critters[index].obj->tile;
+            if (hexGridTileIsValid(tile) && cellRow[tile] >= 0) {
+                char symbol = critters[index].symbol;
+                if (symbol == 'c' && combat && agent_combat_is_combatant(critters[index].obj) && critters[index].obj->data.critter.combat.team != dude->data.critter.combat.team) {
+                    symbol = 'H';
+                }
+                lines[cellRow[tile]][cellCol[tile]] = symbol;
+            }
+        }
+        lines[cellRow[dude->tile]][cellCol[dude->tile]] = '@';
+    }
+
+    // Free run in each hex direction: a cheap sense of where there is room.
+    static const char* const kRotationNames[ROTATION_COUNT] = { "NE", "E", "SE", "SW", "W", "NW" };
+    w.key("open");
+    w.beginObject();
+    for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+        int tile = dude->tile;
+        int free = 0;
+        while (free < 30) {
+            int next = tile_num_in_direction(tile, rotation, 1);
+            if (next == tile || obj_blocking_at(dude, next, elevation) != NULL) {
+                break;
+            }
+            tile = next;
+            free++;
+        }
+        w.kint(kRotationNames[rotation], free);
+    }
+    w.endObject();
+
+    int dudeArea = area_index_of(dude->tile);
+    w.kstr("area", area_label(dudeArea));
+
+    w.key("critters");
+    w.beginArray();
+    int written = 0;
+    for (size_t index = 0; index < critters.size() && written < maxCritters; index++) {
+        Object* obj = critters[index].obj;
+        bool dead = critter_is_dead(obj);
+
+        w.beginObject();
+        w.kint("id", handle_of(obj));
+        w.kstr("name", safe_name(obj));
+        w.kint("tile", obj->tile);
+        w.kint("dist", critters[index].dist);
+        w.kstr("dir", compass(dude->tile, obj->tile, elevation));
+        w.kstr("area", area_label(area_index_of(obj->tile)));
+        if (hexGridTileIsValid(obj->tile) && wantMap && cellRow[obj->tile] >= 0) {
+            w.key("map_xy");
+            w.beginArray();
+            w.vint(cellCol[obj->tile]);
+            w.vint(cellRow[obj->tile]);
+            w.endArray();
+        }
+
+        if (dead) {
+            w.kbool("dead", true);
+            w.kint("items", obj->data.inventory.length);
+        } else {
+            w.kint("hp", critter_get_hits(obj));
+            w.kint("max_hp", stat_level(obj, STAT_MAXIMUM_HIT_POINTS));
+            w.kint("team", obj->data.critter.combat.team);
+            w.kbool("can_talk", obj_action_can_talk_to(obj) && critter_body_type(obj) == BODY_TYPE_BIPED);
+            if (isPartyMember(obj)) {
+                w.kbool("party_member", true);
+                Object* armor = inven_worn(obj);
+                if (armor != NULL) {
+                    w.kstr("armor", object_name(armor));
+                }
+                w.key("carries");
+                w.beginArray();
+                Inventory* carried = &(obj->data.inventory);
+                for (int item = 0; item < carried->length; item++) {
+                    write_item(w, carried->items[item].item, carried->items[item].quantity);
+                }
+                w.endArray();
+            }
+            w.kstr("facing", kRotationNames[obj->rotation % ROTATION_COUNT]);
+            // The hex behind its back: pockets are picked best from there.
+            int behind = tile_num_in_direction(obj->tile, (obj->rotation + 3) % ROTATION_COUNT, 1);
+            if (behind != obj->tile && (behind == dude->tile || obj_blocking_at(dude, behind, elevation) == NULL)) {
+                w.kint("behind_tile", behind);
+            }
+            if ((obj->data.critter.combat.results & DAM_KNOCKED_OUT) != 0) {
+                w.kbool("knocked_out", true);
+            }
+            if (combat) {
+                bool combatant = agent_combat_is_combatant(obj);
+                w.kbool("in_combat", combatant);
+                w.kbool("hostile", combatant && obj->data.critter.combat.team != dude->data.critter.combat.team);
+            }
+            write_combat_numbers(w, obj);
+        }
+        w.endObject();
+        written++;
+    }
+    w.endArray();
+
+    w.key("objects");
+    w.beginArray();
+    written = 0;
+    for (size_t index = 0; index < things.size() && written < maxThings; index++) {
+        Object* obj = things[index].obj;
+
+        w.beginObject();
+        w.kint("id", handle_of(obj));
+        w.kstr("kind", things[index].kind);
+        w.kstr("name", safe_name(obj));
+        w.kint("tile", obj->tile);
+        w.kint("dist", things[index].dist);
+        w.kstr("dir", compass(dude->tile, obj->tile, elevation));
+        w.kstr("area", area_label(area_index_of(obj->tile)));
+        if (hexGridTileIsValid(obj->tile) && wantMap && cellRow[obj->tile] >= 0) {
+            w.key("map_xy");
+            w.beginArray();
+            w.vint(cellCol[obj->tile]);
+            w.vint(cellRow[obj->tile]);
+            w.endArray();
+        }
+
+        if (things[index].kind == "door") {
+            w.kbool("open", obj_is_open(obj) != 0);
+            w.kbool("locked", obj_is_locked(obj));
+            std::set<int>& sides = g_doorAreas[obj];
+            w.key("connects");
+            w.beginArray();
+            for (std::set<int>::iterator it = sides.begin(); it != sides.end(); ++it) {
+                w.vstr(area_label(*it));
+            }
+            w.endArray();
+        } else if (things[index].kind == "container") {
+            w.kbool("locked", obj_is_locked(obj));
+            w.kint("items", obj->data.inventory.length);
+        } else if (things[index].kind == "stairs") {
+            int builtTile = obj->data.scenery.stairs.destinationBuiltTile;
+            int destMap = obj->data.scenery.stairs.destinationMap;
+            w.kstr("leads_to", destMap > 0 && destMap != map_get_index_number() ? exit_destination(destMap, builtTileGetElevation(builtTile)) : ("this map, level " + std::to_string(builtTileGetElevation(builtTile) + 1)));
+        } else if (things[index].kind == "ladder_up" || things[index].kind == "ladder_down") {
+            int builtTile = obj->data.scenery.ladder.destinationBuiltTile;
+            w.kstr("leads_to", "this map, level " + std::to_string(builtTileGetElevation(builtTile) + 1));
+        }
+        w.endObject();
+        written++;
+    }
+    w.endArray();
+
+    w.key("areas");
+    w.beginArray();
+    for (size_t index = 0; index < g_areas.size(); index++) {
+        Area& area = g_areas[index];
+        // Slivers between a door and a wall are not worth a line.
+        if (area.size < 3 && area.exits.empty() && (int)index != dudeArea) {
+            continue;
+        }
+
+        w.beginObject();
+        w.kstr("id", area_label((int)index));
+        w.kint("size", area.size);
+        w.kbool("here", (int)index == dudeArea);
+        w.kint("tile", area.entryTile);
+        if ((int)index != dudeArea) {
+            w.kint("dist", tile_dist(dude->tile, area.entryTile));
+            w.kstr("dir", compass(dude->tile, area.entryTile, elevation));
+        }
+
+        w.key("doors");
+        w.beginArray();
+        for (size_t door = 0; door < area.doors.size(); door++) {
+            w.vint(handle_of(area.doors[door]));
+        }
+        w.endArray();
+
+        w.key("exits");
+        w.beginArray();
+        for (size_t exitIndex = 0; exitIndex < area.exits.size(); exitIndex++) {
+            AreaExit& exitInfo = area.exits[exitIndex];
+            w.beginObject();
+            w.kstr("to", exit_destination(exitInfo.map, exitInfo.destElevation));
+            w.kint("to_map", exitInfo.map);
+            w.kint("tile", exitInfo.tile);
+            w.kint("dist", tile_dist(dude->tile, exitInfo.tile));
+            w.kstr("dir", compass(dude->tile, exitInfo.tile, elevation));
+            w.kint("hexes", exitInfo.count);
+            w.endObject();
+        }
+        w.endArray();
+        w.endObject();
+    }
+    w.endArray();
+
+    if (wantMap) {
+        w.key("ascii_map");
+        w.beginArray();
+        for (size_t index = 0; index < lines.size(); index++) {
+            w.vstr(lines[index]);
+        }
+        w.endArray();
+    }
+}
+
+void write_dialog(JsonWriter& w)
+{
+    AgentDialogInfo info;
+    agent_gdialog_get(&info);
+    if (!info.active) {
+        return;
+    }
+
+    static const char* const kReactions[3] = { "good", "neutral", "bad" };
+    bool empathy = perk_level(PERK_EMPATHY) != 0;
+
+    w.key("dialog");
+    w.beginObject();
+    if (dialog_target != NULL) {
+        w.kstr("npc", safe_name(dialog_target));
+        if (FID_TYPE(dialog_target->fid) == OBJ_TYPE_CRITTER) {
+            w.kint("npc_reaction", reaction_get(dialog_target));
+        }
+    }
+    const char* script = agent_program_name(info.program);
+    if (script != NULL) {
+        w.kstr("script", script);
+    }
+    w.kstr("reply", info.reply);
+    w.kint("reply_msg", info.replyMessageId);
+    w.kint("node", info.choicesMade);
+    if (info.lastChoiceReaction >= 49 && info.lastChoiceReaction <= 51) {
+        w.kstr("last_choice_reaction", kReactions[info.lastChoiceReaction - 49]);
+    }
+
+    w.key("options");
+    w.beginArray();
+    for (int index = 0; index < info.optionCount; index++) {
+        w.beginObject();
+        w.kint("n", index + 1);
+        w.kstr("text", info.options[index]);
+        w.kint("msg", info.optionMessageId[index]);
+        if (info.optionIq[index] != 0) {
+            w.kint("requires_iq", info.optionIq[index]);
+        }
+        const char* proc = agent_program_procedure_name(info.program, info.optionProc[index]);
+        if (proc != NULL && info.optionProc[index] != 0) {
+            w.kstr("leads_to", proc);
+        }
+        if (empathy && info.optionReactions[index] >= 49 && info.optionReactions[index] <= 51) {
+            w.kstr("reaction", kReactions[info.optionReactions[index] - 49]);
+        }
+        w.endObject();
+    }
+    w.endArray();
+
+    w.key("unavailable");
+    w.beginArray();
+    for (int index = 0; index < info.rejectedCount; index++) {
+        w.beginObject();
+        w.kstr("text", info.rejected[index].text);
+        w.kint("requires_iq", info.rejected[index].iq);
+        w.endObject();
+    }
+    w.endArray();
+
+    w.endObject();
+}
+
+std::string lower_copy(const std::string& text)
+{
+    std::string out = text;
+    for (size_t index = 0; index < out.size(); index++) {
+        out[index] = (char)tolower((unsigned char)out[index]);
+    }
+    return out;
+}
+
+void write_barter(JsonWriter& w)
+{
+    Object* merchant = agent_barter_merchant();
+    if (merchant == NULL) {
+        return;
+    }
+
+    int mod = agent_barter_price_mod();
+
+    w.key("barter");
+    w.beginObject();
+    w.kstr("merchant", safe_name(merchant));
+    w.kint("price_mod", mod);
+    w.kint("your_caps", item_caps_total(obj_dude));
+    w.key("goods");
+    w.beginArray();
+    Inventory* inventory = &(merchant->data.inventory);
+    for (int index = 0; index < inventory->length; index++) {
+        Object* item = inventory->items[index].item;
+        w.beginObject();
+        w.kint("pid", item->pid);
+        w.kstr("name", object_name(item));
+        w.kint("qty", inventory->items[index].quantity);
+        int type = item_get_type(item);
+        if (type >= 0 && type < ITEM_TYPE_COUNT) {
+            w.kstr("type", kItemTypes[type]);
+        }
+        int value = item_cost(item);
+        // Caps are worth their face value; everything else is marked up.
+        w.kint("price", item->pid == PROTO_ID_MONEY ? value : (100 * value + mod - 1) / mod);
+        if (type == ITEM_TYPE_WEAPON) {
+            write_weapon(w, item);
+        } else if (type == ITEM_TYPE_ARMOR) {
+            w.kint("ac", item_ar_ac(item));
+        }
+        w.endObject();
+    }
+    w.endArray();
+    w.endObject();
+}
+
+// The pickpocket window: what the other one carries and how risky each item is.
+void write_steal(JsonWriter& w)
+{
+    Object* target = agent_steal_target();
+    if (target == NULL) {
+        return;
+    }
+
+    Object* dude = obj_dude;
+
+    w.key("steal");
+    w.beginObject();
+    w.kstr("target", safe_name(target));
+    w.kint("target_id", handle_of(target));
+    w.kbool("party_member", isPartyMember(target));
+    w.kbool("from_front", is_hit_from_front(dude, target));
+    w.kint("your_skill", skill_level(dude, SKILL_STEAL));
+    w.kint("moves_so_far", gStealCount);
+
+    for (int side = 0; side < 2; side++) {
+        Object* owner = side == 0 ? target : dude;
+        w.key(side == 0 ? "their_items" : "your_items");
+        w.beginArray();
+        Inventory* inventory = &(owner->data.inventory);
+        for (int index = 0; index < inventory->length; index++) {
+            Object* item = inventory->items[index].item;
+            if (side == 1 && (item->flags & OBJECT_EQUIPPED) != 0) {
+                continue;
+            }
+            w.beginObject();
+            w.kint("pid", item->pid);
+            w.kstr("name", object_name(item));
+            w.kint("qty", inventory->items[index].quantity);
+            int type = item_get_type(item);
+            if (type >= 0 && type < ITEM_TYPE_COUNT) {
+                w.kstr("type", kItemTypes[type]);
+            }
+            w.kint("size", item_size(item));
+            w.kint("value", item_cost(item));
+            w.kint("caught_chance", agent_steal_catch_chance(dude, target, item));
+            w.endObject();
+        }
+        w.endArray();
+    }
+    w.endObject();
+}
+
+void write_survey(JsonWriter& w)
+{
+    int mapIndex = map_get_index_number();
+    w.kstr("file", map_data.name);
+    w.kint("index", mapIndex);
+    if (mapIndex >= 0 && mapIndex < MAP_COUNT) {
+        w.kstr("name", map_get_short_name(mapIndex));
+        int town = xlate_mapidx_to_town(mapIndex);
+        if (town >= 0 && town < TOWN_COUNT) {
+            w.kstr("town", kTownNames[town]);
+        }
+    }
+
+    w.key("levels");
+    w.beginArray();
+    for (int elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
+        Object** list;
+        int count;
+
+        std::map<std::string, int> exits;
+        std::map<std::string, int> people;
+        std::map<std::string, int> creatures;
+        std::vector<std::string> passages;
+        int doors = 0;
+        int lockedDoors = 0;
+        int containers = 0;
+        int items = 0;
+
+        count = obj_create_list(-1, elevation, OBJ_TYPE_MISC, &list);
+        for (int index = 0; index < count; index++) {
+            if (is_exit_grid(list[index])) {
+                exits[exit_destination(list[index]->data.misc.map, list[index]->data.misc.elevation)]++;
+            }
+        }
+        if (count > 0) obj_delete_list(list);
+
+        count = obj_create_list(-1, elevation, OBJ_TYPE_SCENERY, &list);
+        for (int index = 0; index < count; index++) {
+            Object* obj = list[index];
+            switch (scenery_type(obj)) {
+            case SCENERY_TYPE_DOOR:
+                doors++;
+                if (obj_is_locked(obj)) lockedDoors++;
+                break;
+            case SCENERY_TYPE_STAIRS: {
+                int destMap = obj->data.scenery.stairs.destinationMap;
+                int destElevation = builtTileGetElevation(obj->data.scenery.stairs.destinationBuiltTile);
+                passages.push_back("stairs to " + (destMap > 0 && destMap != mapIndex ? exit_destination(destMap, destElevation) : ("level " + std::to_string(destElevation + 1))));
+                break;
+            }
+            case SCENERY_TYPE_LADDER_UP:
+            case SCENERY_TYPE_LADDER_DOWN:
+                passages.push_back("ladder to level " + std::to_string(builtTileGetElevation(obj->data.scenery.ladder.destinationBuiltTile) + 1));
+                break;
+            case SCENERY_TYPE_ELEVATOR:
+                passages.push_back("elevator");
+                break;
+            }
+        }
+        if (count > 0) obj_delete_list(list);
+
+        count = obj_create_list(-1, elevation, OBJ_TYPE_CRITTER, &list);
+        for (int index = 0; index < count; index++) {
+            Object* obj = list[index];
+            if (obj == obj_dude || critter_is_dead(obj) || !art_exists(obj->fid)) {
+                continue;
+            }
+            if (critter_body_type(obj) == BODY_TYPE_BIPED && proto_action_can_talk_to(obj->pid)) {
+                people[safe_name(obj)]++;
+            } else {
+                creatures[safe_name(obj)]++;
+            }
+        }
+        if (count > 0) obj_delete_list(list);
+
+        count = obj_create_list(-1, elevation, OBJ_TYPE_ITEM, &list);
+        for (int index = 0; index < count; index++) {
+            if (item_get_type(list[index]) == ITEM_TYPE_CONTAINER) {
+                containers++;
+            } else {
+                items++;
+            }
+        }
+        if (count > 0) obj_delete_list(list);
+
+        if (exits.empty() && people.empty() && creatures.empty() && passages.empty() && doors == 0 && containers == 0 && items == 0) {
+            continue;
+        }
+
+        w.beginObject();
+        w.kint("level", elevation + 1);
+        w.key("exits");
+        w.beginArray();
+        for (std::map<std::string, int>::iterator it = exits.begin(); it != exits.end(); ++it) {
+            w.vstr(it->first);
+        }
+        w.endArray();
+        std::sort(passages.begin(), passages.end());
+        passages.erase(std::unique(passages.begin(), passages.end()), passages.end());
+        w.key("passages");
+        w.beginArray();
+        for (size_t index = 0; index < passages.size(); index++) {
+            w.vstr(passages[index]);
+        }
+        w.endArray();
+        w.key("people");
+        w.beginObject();
+        for (std::map<std::string, int>::iterator it = people.begin(); it != people.end(); ++it) {
+            w.kint(it->first.c_str(), it->second);
+        }
+        w.endObject();
+        w.key("creatures");
+        w.beginObject();
+        for (std::map<std::string, int>::iterator it = creatures.begin(); it != creatures.end(); ++it) {
+            w.kint(it->first.c_str(), it->second);
+        }
+        w.endObject();
+        w.kint("doors", doors);
+        w.kint("locked_doors", lockedDoors);
+        w.kint("containers", containers);
+        w.kint("loose_items", items);
+        w.endObject();
+    }
+    w.endArray();
+}
+
+void write_worldmap(JsonWriter& w)
+{
+    if (!g_worldmapValid) {
+        return;
+    }
+
+    w.key("worldmap");
+    w.beginObject();
+    w.kint("x", g_worldmap.x);
+    w.kint("y", g_worldmap.y);
+    w.kint("grid_col", g_worldmap.x / 50);
+    w.kint("grid_row", g_worldmap.y / 50);
+    w.kbool("moving", g_worldmap.moving);
+    w.kbool("can_enter", g_worldmap.can_enter);
+    if (g_worldmap.moving) {
+        w.kint("target_x", g_worldmap.target_x);
+        w.kint("target_y", g_worldmap.target_y);
+    }
+    if (g_worldmap.town_here >= 0 && g_worldmap.town_here < TOWN_COUNT) {
+        w.kstr("town_here", kTownNames[g_worldmap.town_here]);
+    }
+    static const char* const kTerrain[4] = { "desert", "mountains", "city", "ocean" };
+    if (g_worldmap.terrain >= 0 && g_worldmap.terrain < 4) {
+        w.kstr("terrain", kTerrain[g_worldmap.terrain]);
+    }
+
+    w.key("towns");
+    w.beginArray();
+    for (int town = 0; town < TOWN_COUNT; town++) {
+        w.beginObject();
+        w.kint("index", town);
+        w.kstr("name", kTownNames[town]);
+        w.kint("x", kTownGrid[town][0] * 50 + 25);
+        w.kint("y", kTownGrid[town][1] * 50 + 25);
+        w.kbool("known", (g_worldmap.known_towns & (1 << town)) != 0);
+        w.endObject();
+    }
+    w.endArray();
+    w.endObject();
+}
+
+void write_townmap(JsonWriter& w)
+{
+    if (!g_townmapValid) {
+        return;
+    }
+
+    w.key("townmap");
+    w.beginObject();
+    if (g_townmap.town >= 0 && g_townmap.town < TOWN_COUNT) {
+        w.kstr("town", kTownNames[g_townmap.town]);
+    }
+    w.key("entrances");
+    w.beginArray();
+    for (int index = 0; index < g_townmap.count; index++) {
+        w.beginObject();
+        w.kint("n", index + 1);
+        w.kstr("name", g_townmap.names[index]);
+        w.kstr("map", g_townmap.maps[index]);
+        w.endObject();
+    }
+    w.endArray();
+    w.endObject();
+}
+
+void write_buttons(JsonWriter& w)
+{
+    static AgentButtonInfo buttons[128];
+    bool hasModal = false;
+    int count = agent_gnw_collect_buttons(buttons, 128, &hasModal);
+
+    w.kbool("modal_window", hasModal);
+    w.key("buttons");
+    w.beginArray();
+    for (int index = 0; index < count && index < 80; index++) {
+        w.beginObject();
+        w.kint("x", buttons[index].x + buttons[index].width / 2);
+        w.kint("y", buttons[index].y + buttons[index].height / 2);
+        w.kint("w", buttons[index].width);
+        w.kint("h", buttons[index].height);
+        if (buttons[index].key >= 32 && buttons[index].key < 127) {
+            char text[2] = { (char)buttons[index].key, '\0' };
+            w.kstr("key", text);
+        } else {
+            w.kint("key", buttons[index].key);
+        }
+        w.endObject();
+    }
+    w.endArray();
+}
+
+void write_log(JsonWriter& w, const Request& request)
+{
+    unsigned int sinceMessage = (unsigned int)request.num("since_msg", 0);
+    unsigned int sinceEvent = (unsigned int)request.num("since_event", 0);
+
+    w.key("messages");
+    w.beginArray();
+    for (size_t index = 0; index < g_messages.size(); index++) {
+        if (g_messages[index].seq > sinceMessage) {
+            w.vstr(g_messages[index].text);
+        }
+    }
+    w.endArray();
+    w.kint("msg_seq", g_messageSeq);
+
+    w.key("events");
+    w.beginArray();
+    for (size_t index = 0; index < g_events.size(); index++) {
+        if (g_events[index].seq > sinceEvent) {
+            w.raw(g_events[index].text);
+        }
+    }
+    w.endArray();
+    w.kint("event_seq", g_eventSeq);
+}
+
+void build_observation(JsonWriter& w, const Request& request)
+{
+    int mode = current_mode();
+
+    w.kstr("mode", kModeNames[mode]);
+    w.key("mode_stack");
+    w.beginArray();
+    for (size_t index = 0; index < g_modes.size(); index++) {
+        w.vstr(kModeNames[g_modes[index]]);
+    }
+    w.endArray();
+
+    bool game = in_game();
+    w.kbool("in_game", game);
+
+    if (game) {
+        write_time(w);
+        write_player(w, true);
+        write_quests(w);
+        write_gvar_changes(w);
+
+        int mapIndex = map_get_index_number();
+        w.key("map");
+        w.beginObject();
+        w.kstr("file", map_data.name);
+        w.kint("index", mapIndex);
+        if (mapIndex >= 0 && mapIndex < MAP_COUNT) {
+            w.kstr("name", map_get_short_name(mapIndex));
+            int town = xlate_mapidx_to_town(mapIndex);
+            if (town >= 0 && town < TOWN_COUNT) {
+                w.kstr("town", kTownNames[town]);
+            }
+        }
+        w.kint("level", obj_dude->elevation + 1);
+        w.kbool("can_rest_here", critter_can_obj_dude_rest());
+        w.endObject();
+
+        bool combat = isInCombat();
+        w.key("combat");
+        w.beginObject();
+        w.kbool("active", combat);
+        if (combat) {
+            w.kbool("your_turn", mode == AGENT_MODE_COMBAT);
+            w.kint("turn", g_combatTurn);
+            w.kint("ap", obj_dude->data.critter.combat.ap);
+            w.kint("free_move", combat_free_move);
+        }
+        w.endObject();
+
+        if (mode == AGENT_MODE_MAP || mode == AGENT_MODE_COMBAT) {
+            write_world(w, request);
+        }
+
+        write_dialog(w);
+    } else if ((mode == AGENT_MODE_CHARACTER_SELECT || mode == AGENT_MODE_CHARACTER_EDITOR) && obj_dude != NULL) {
+        write_player(w, false);
+    }
+
+    if (mode == AGENT_MODE_BARTER && game) {
+        write_barter(w);
+    }
+
+    if (mode == AGENT_MODE_LOOT && game) {
+        write_steal(w);
+    }
+
+    if (mode == AGENT_MODE_WORLDMAP) {
+        write_worldmap(w);
+    } else if (mode == AGENT_MODE_TOWNMAP) {
+        write_townmap(w);
+    }
+
+    if (g_boxActive) {
+        w.key("message_box");
+        w.beginObject();
+        w.kstr("title", g_boxTitle);
+        w.key("body");
+        w.beginArray();
+        for (size_t index = 0; index < g_boxBody.size(); index++) {
+            w.vstr(g_boxBody[index]);
+        }
+        w.endArray();
+        w.endObject();
+    }
+
+    if (mode != AGENT_MODE_MAP && mode != AGENT_MODE_COMBAT && mode != AGENT_MODE_DIALOG) {
+        write_buttons(w);
+    } else {
+        bool hasModal = false;
+        agent_gnw_collect_buttons(NULL, 0, &hasModal);
+        w.kbool("modal_window", hasModal);
+    }
+
+    write_log(w, request);
+}
+
+// ---------------------------------------------------------------------------
+// Screenshot
+// ---------------------------------------------------------------------------
+
+int capture_callback(int width, int height, unsigned char* buffer, unsigned char* palette)
+{
+    FILE* stream = fopen(g_shotPath.c_str(), "wb");
+    if (stream == NULL) {
+        g_shotOk = false;
+        return -1;
+    }
+
+    unsigned char header[14] = { 'F', 'S', 'H', 'O', 'T', '1' };
+    header[6] = (unsigned char)(width & 0xFF);
+    header[7] = (unsigned char)((width >> 8) & 0xFF);
+    header[8] = (unsigned char)((width >> 16) & 0xFF);
+    header[9] = (unsigned char)((width >> 24) & 0xFF);
+    header[10] = (unsigned char)(height & 0xFF);
+    header[11] = (unsigned char)((height >> 8) & 0xFF);
+    header[12] = (unsigned char)((height >> 16) & 0xFF);
+    header[13] = (unsigned char)((height >> 24) & 0xFF);
+
+    fwrite(header, 1, sizeof(header), stream);
+    fwrite(palette, 1, 768, stream);
+    fwrite(buffer, 1, (size_t)width * (size_t)height, stream);
+    fclose(stream);
+
+    g_shotOk = true;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Input scripts
+// ---------------------------------------------------------------------------
+
+void mouse_script_clear()
+{
+    g_mouseSteps.clear();
+    g_mouseIndex = 0;
+    g_mouseButtons = 0;
+}
+
+void mouse_script_add(int x, int y, int buttons, int polls)
+{
+    // Never park the cursor on the very edge: that scrolls the map.
+    int maxX = scr_size.lrx - 1;
+    int maxY = scr_size.lry - 1;
+    if (x < 1) x = 1;
+    if (y < 1) y = 1;
+    if (x > maxX) x = maxX;
+    if (y > maxY) y = maxY;
+
+    MouseStep step;
+    step.x = x;
+    step.y = y;
+    step.buttons = buttons;
+    step.polls = polls;
+    g_mouseSteps.push_back(step);
+}
+
+void mouse_script_click(int x, int y, int button)
+{
+    mouse_script_add(x, y, 0, 3);
+    mouse_script_add(x, y, button, 3);
+    mouse_script_add(x, y, 0, 3);
+}
+
+// Cosmetic: show the cursor over the thing the player is acting on.
+void point_at(Object* obj)
+{
+    if (obj == NULL || obj == obj_dude || !hexGridTileIsValid(obj->tile)) {
+        return;
+    }
+
+    int x;
+    int y;
+    tile_center(obj->tile, obj->elevation, &x, &y);
+    if (x > 4 && y > 4 && x < scr_size.lrx - 4 && y < scr_size.lry - 104) {
+        mouse_script_add(x, y, 0, 2);
+    }
+}
+
+void key_script_clear()
+{
+    g_keySteps.clear();
+    g_keyIndex = 0;
+}
+
+void key_script_add(int code, unsigned int delay)
+{
+    KeyStep step;
+    step.code = code;
+    step.delay = delay;
+    g_keySteps.push_back(step);
+}
+
+int key_code_from_name(const std::string& name)
+{
+    static const struct {
+        const char* name;
+        int code;
+    } kKeys[] = {
+        { "escape", KEY_ESCAPE },
+        { "esc", KEY_ESCAPE },
+        { "enter", KEY_RETURN },
+        { "return", KEY_RETURN },
+        { "space", KEY_SPACE },
+        { "tab", KEY_TAB },
+        { "backspace", KEY_BACKSPACE },
+        { "up", KEY_ARROW_UP },
+        { "down", KEY_ARROW_DOWN },
+        { "left", KEY_ARROW_LEFT },
+        { "right", KEY_ARROW_RIGHT },
+        { "home", KEY_HOME },
+        { "end", KEY_END },
+        { "pageup", KEY_PAGE_UP },
+        { "pagedown", KEY_PAGE_DOWN },
+        { "delete", KEY_DELETE },
+        { "f1", KEY_F1 },
+        { "f2", KEY_F2 },
+        { "f3", KEY_F3 },
+        { "f4", KEY_F4 },
+        { "f5", KEY_F5 },
+        { "f6", KEY_F6 },
+        { "f7", KEY_F7 },
+        { "f10", KEY_F10 },
+    };
+
+    if (name.empty()) {
+        return -1;
+    }
+
+    if (name.size() == 1) {
+        return (unsigned char)name[0];
+    }
+
+    std::string lower = name;
+    for (size_t index = 0; index < lower.size(); index++) {
+        lower[index] = (char)tolower((unsigned char)lower[index]);
+    }
+
+    for (size_t index = 0; index < sizeof(kKeys) / sizeof(kKeys[0]); index++) {
+        if (lower == kKeys[index].name) {
+            return kKeys[index].code;
+        }
+    }
+
+    bool numeric = true;
+    for (size_t index = 0; index < name.size(); index++) {
+        if (!isdigit((unsigned char)name[index])) {
+            numeric = false;
+            break;
+        }
+    }
+
+    return numeric ? atoi(name.c_str()) : -1;
+}
+
+// ---------------------------------------------------------------------------
+// Responses
+// ---------------------------------------------------------------------------
+
+void send_error(int id, const std::string& error)
+{
+    JsonWriter w;
+    w.beginObject();
+    w.kint("id", id);
+    w.kbool("ok", false);
+    w.kstr("error", error);
+    w.endObject();
+    net_send(w.s);
+}
+
+void begin_action(const Request& request, unsigned int minMs, unsigned int maxMs, unsigned int settleMs)
+{
+    g_action.id = request.num("id", 0);
+    g_action.cmd = request.str("cmd");
+    g_action.start = 0;
+    g_action.started = false;
+    g_action.minMs = minMs;
+    g_action.maxMs = maxMs;
+    g_action.settleMs = settleMs;
+    g_action.idleSince = 0;
+    g_action.idle = false;
+    g_action.failed = false;
+    g_action.executed = true;
+    g_action.error.clear();
+    g_action.extra.clear();
+    g_action.messageSeq = g_messageSeq;
+    g_action.target = NULL;
+    g_running = true;
+}
+
+void queue_world_action(const Request& request, unsigned int maxMs)
+{
+    begin_action(request, 200, maxMs, 250);
+    g_action.executed = false;
+    g_pending = request;
+    g_hasPending = true;
+}
+
+void fail_action(const std::string& error)
+{
+    g_action.failed = true;
+    g_action.error = error;
+}
+
+bool world_ready(std::string& error)
+{
+    int mode = current_mode();
+    if (mode != AGENT_MODE_MAP && mode != AGENT_MODE_COMBAT) {
+        error = std::string("not available on this screen (") + kModeNames[mode] + ")";
+        return false;
+    }
+
+    bool hasModal = false;
+    agent_gnw_collect_buttons(NULL, 0, &hasModal);
+    if (hasModal) {
+        error = "a window is open on top of the map";
+        return false;
+    }
+
+    if (obj_dude == NULL || critter_is_dead(obj_dude)) {
+        error = "the character is dead";
+        return false;
+    }
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// World actions (executed from the map loop / the combat turn loop)
+// ---------------------------------------------------------------------------
+
+int find_skill(const std::string& name)
+{
+    for (int skill = 0; skill < SKILL_COUNT; skill++) {
+        if (name == kSkillIds[skill]) {
+            return skill;
+        }
+    }
+    return -1;
+}
+
+int available_ap()
+{
+    if (!isInCombat()) {
+        return -1;
+    }
+    return combat_free_move + obj_dude->data.critter.combat.ap;
+}
+
+int g_routeParent[HEX_GRID_SIZE];
+
+// Breadth-first route over free hexes from the character to `goal` (or to a
+// hex next to it when the goal itself is taken). The engine's path finder
+// only looks a short way ahead; this one sees the whole level.
+// A companion standing in a doorway must not cut the map in two.
+bool blocks_route(int tile, int elevation, bool throughParty)
+{
+    Object* blocker = obj_blocking_at(obj_dude, tile, elevation);
+    if (blocker == NULL) {
+        return false;
+    }
+    if (throughParty && FID_TYPE(blocker->fid) == OBJ_TYPE_CRITTER && isPartyMember(blocker) && !critter_is_dead(blocker)) {
+        return false;
+    }
+    return true;
+}
+
+bool plan_route(int goal, std::vector<int>& route, bool throughParty = false)
+{
+    Object* dude = obj_dude;
+    int elevation = dude->elevation;
+    int start = dude->tile;
+
+    route.clear();
+    if (!hexGridTileIsValid(goal)) {
+        return false;
+    }
+
+    bounds_update(elevation);
+
+    bool goalFree = obj_blocking_at(dude, goal, elevation) == NULL;
+
+    for (int tile = 0; tile < HEX_GRID_SIZE; tile++) {
+        g_routeParent[tile] = -2;
+    }
+
+    int head = 0;
+    int tail = 0;
+    g_bfsQueue[tail++] = start;
+    g_routeParent[start] = -1;
+
+    int reached = -1;
+    while (head < tail && reached == -1) {
+        int tile = g_bfsQueue[head++];
+        for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+            int next = tile_num_in_direction(tile, rotation, 1);
+            if (next == tile || !hexGridTileIsValid(next) || g_routeParent[next] != -2) {
+                continue;
+            }
+
+            if (next == goal && !goalFree) {
+                // Standing next to it is as close as one gets.
+                reached = tile;
+                break;
+            }
+
+            if (!bounds_contain(next, elevation) || blocks_route(next, elevation, throughParty)) {
+                g_routeParent[next] = -3;
+                continue;
+            }
+
+            g_routeParent[next] = tile;
+            if (next == goal) {
+                reached = next;
+                break;
+            }
+            g_bfsQueue[tail++] = next;
+        }
+    }
+
+    if (reached == -1) {
+        return false;
+    }
+
+    for (int tile = reached; tile != -1; tile = g_routeParent[tile]) {
+        route.push_back(tile);
+    }
+    std::reverse(route.begin(), route.end());
+    return true;
+}
+
+// Walks along a planned route as far as the engine can path in one go.
+// Reports whether that leg ends at the destination.
+bool start_route(int goal, bool run, std::string& error)
+{
+    Object* dude = obj_dude;
+    std::vector<int> route;
+
+    if (!plan_route(goal, route)) {
+        // Is it only a companion in the way? Ask it to step aside.
+        if (!isInCombat() && plan_route(goal, route, true)) {
+            for (size_t index = 1; index < route.size(); index++) {
+                Object* blocker = obj_blocking_at(dude, route[index], dude->elevation);
+                if (blocker == NULL) {
+                    continue;
+                }
+
+                int best = -1;
+                for (int distance = 1; distance <= 2 && best == -1; distance++) {
+                    for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+                        int tile = tile_num_in_direction(blocker->tile, rotation, distance);
+                        if (tile == blocker->tile || tile == dude->tile || !bounds_contain(tile, dude->elevation)) {
+                            continue;
+                        }
+                        if (std::find(route.begin(), route.end(), tile) != route.end()) {
+                            continue;
+                        }
+                        if (obj_blocking_at(blocker, tile, dude->elevation) != NULL) {
+                            continue;
+                        }
+                        if (make_path(blocker, blocker->tile, tile, NULL, 1) <= 0) {
+                            continue;
+                        }
+                        best = tile;
+                        break;
+                    }
+                }
+
+                if (best == -1) {
+                    error = "your companion " + safe_name(blocker) + " blocks the way and has no room to step aside (walk away so that it follows, or tell it to wait elsewhere)";
+                    return false;
+                }
+
+                register_clear(blocker);
+                register_begin(ANIMATION_REQUEST_RESERVED);
+                register_object_move_to_tile(blocker, best, blocker->elevation, -1, 0);
+                if (register_end() != 0) {
+                    error = "your companion " + safe_name(blocker) + " blocks the way";
+                    return false;
+                }
+
+                g_action.target = blocker;
+                JsonWriter extra;
+                extra.beginObject();
+                extra.kbool("arrived", false);
+                extra.kint("remaining", (long long)route.size() - 1);
+                extra.kstr("pushed", safe_name(blocker));
+                extra.endObject();
+                g_action.extra = extra.s;
+                add_message(safe_name(blocker) + " steps out of your way.");
+                return true;
+            }
+        }
+
+        error = "no path to that place (blocked, behind a closed door, or cut off)";
+        return false;
+    }
+
+    if (route.size() <= 1) {
+        error = "already there";
+        return false;
+    }
+
+    int last = (int)route.size() - 1;
+    int chosen = -1;
+    for (int index = last; index >= 1; index -= (index > 12 ? 4 : 1)) {
+        if (make_path(dude, dude->tile, route[index], NULL, 1) > 0) {
+            chosen = index;
+            break;
+        }
+    }
+
+    if (chosen == -1) {
+        error = "cannot start moving along the route";
+        return false;
+    }
+
+    register_clear(dude);
+    register_begin(ANIMATION_REQUEST_RESERVED);
+    if (run) {
+        register_object_run_to_tile(dude, route[chosen], dude->elevation, -1, 0);
+    } else {
+        register_object_move_to_tile(dude, route[chosen], dude->elevation, -1, 0);
+    }
+
+    if (register_end() != 0) {
+        error = "the character cannot move right now";
+        return false;
+    }
+
+    g_action.extra = std::string("{\"arrived\":") + (chosen == last ? "true" : "false") + ",\"remaining\":" + std::to_string(last - chosen) + "}";
+    return true;
+}
+
+bool start_move(int tile, bool run, std::string& error)
+{
+    Object* dude = obj_dude;
+
+    if (!hexGridTileIsValid(tile)) {
+        error = "invalid tile";
+        return false;
+    }
+
+    if (tile == dude->tile) {
+        error = "already there";
+        return false;
+    }
+
+    int ap = available_ap();
+    if (ap == 0) {
+        error = "no action points left";
+        return false;
+    }
+
+    if (make_path(dude, dude->tile, tile, NULL, 1) == 0) {
+        // The hex itself may be taken: settle for a free neighbour.
+        int best = -1;
+        int bestLength = 0;
+        for (int distance = 1; distance <= 2 && best == -1; distance++) {
+            for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+                int next = tile_num_in_direction(tile, rotation, distance);
+                if (!hexGridTileIsValid(next) || next == dude->tile) {
+                    continue;
+                }
+                int length = make_path(dude, dude->tile, next, NULL, 1);
+                if (length > 0 && (best == -1 || length < bestLength)) {
+                    best = next;
+                    bestLength = length;
+                }
+            }
+        }
+
+        if (best == -1) {
+            error = "no path to that tile (blocked, behind a closed door, or too far)";
+            return false;
+        }
+
+        tile = best;
+    }
+
+    register_clear(dude);
+    register_begin(ANIMATION_REQUEST_RESERVED);
+    if (run && !isInCombat()) {
+        register_object_run_to_tile(dude, tile, dude->elevation, ap, 0);
+    } else {
+        register_object_move_to_tile(dude, tile, dude->elevation, ap, 0);
+    }
+
+    if (register_end() != 0) {
+        error = "the character cannot move right now";
+        return false;
+    }
+
+    return true;
+}
+
+int direction_target(const std::string& dir, int distance)
+{
+    Object* dude = obj_dude;
+    int tile = dude->tile;
+
+    std::string upper = dir;
+    for (size_t index = 0; index < upper.size(); index++) {
+        upper[index] = (char)toupper((unsigned char)upper[index]);
+    }
+
+    for (int step = 0; step < distance; step++) {
+        int rotation;
+        if (upper == "NE") {
+            rotation = ROTATION_NE;
+        } else if (upper == "E") {
+            rotation = ROTATION_E;
+        } else if (upper == "SE") {
+            rotation = ROTATION_SE;
+        } else if (upper == "SW") {
+            rotation = ROTATION_SW;
+        } else if (upper == "W") {
+            rotation = ROTATION_W;
+        } else if (upper == "NW") {
+            rotation = ROTATION_NW;
+        } else if (upper == "N") {
+            rotation = (step & 1) != 0 ? ROTATION_NW : ROTATION_NE;
+        } else if (upper == "S") {
+            rotation = (step & 1) != 0 ? ROTATION_SW : ROTATION_SE;
+        } else {
+            return -1;
+        }
+
+        int next = tile_num_in_direction(tile, rotation, 1);
+        if (next == tile) {
+            break;
+        }
+        tile = next;
+    }
+
+    return tile;
+}
+
+Object* inventory_item(int pid)
+{
+    return inven_pid_is_carried_ptr(obj_dude, pid);
+}
+
+void spend_inventory_ap()
+{
+    // Using the inventory in combat costs action points in the real game.
+    if (isInCombat()) {
+        int cost = 2;
+        int& ap = obj_dude->data.critter.combat.ap;
+        ap = ap > cost ? ap - cost : 0;
+        intface_update_move_points(ap, combat_free_move);
+    }
+}
+
+int examine_sink_active = 0;
+std::string g_examineText;
+
+void examine_sink(char* string)
+{
+    if (string != NULL) {
+        if (!g_examineText.empty()) {
+            g_examineText += " ";
+        }
+        g_examineText += string;
+    }
+}
+
+void execute_world(const Request& request)
+{
+    std::string cmd = request.str("cmd");
+    std::string error;
+    Object* dude = obj_dude;
+
+    if (!world_ready(error)) {
+        fail_action(error);
+        return;
+    }
+
+    Object* target = NULL;
+    if (request.has("obj")) {
+        target = object_from_handle(request.num("obj"));
+        if (target == NULL) {
+            fail_action("no such object any more (ids come from the latest observation)");
+            return;
+        }
+        if (target->elevation != dude->elevation) {
+            fail_action("that object is on another level of the map");
+            return;
+        }
+        if (target != dude) {
+            g_action.target = target;
+        }
+    }
+
+    if (cmd == "kb_load_map") {
+        // Knowledge building only: look at a map without living through it.
+        scr_disable();
+        if (map_load_idx(request.num("index", -1)) == -1) {
+            fail_action("cannot load that map");
+            return;
+        }
+        tile_set_center(obj_dude->tile, TILE_SET_CENTER_REFRESH_WINDOW);
+        return;
+    }
+
+    if (cmd == "move_to" && !isInCombat()) {
+        // Outside combat distance does not matter: plan the whole way.
+        int goal = target != NULL ? target->tile : request.num("tile", -1);
+        if (target != NULL && obj_dist(dude, target) <= 1) {
+            fail_action("already next to it");
+            return;
+        }
+        if (target != NULL) {
+            point_at(target);
+        }
+        if (!start_route(goal, request.flag("run", true), error)) {
+            fail_action(error);
+        }
+        return;
+    }
+
+    if (cmd == "move_to") {
+        bool run = request.flag("run", true);
+        if (target != NULL) {
+            if (obj_dist(dude, target) <= 1) {
+                fail_action("already next to it");
+                return;
+            }
+            int ap = available_ap();
+            if (ap == 0) {
+                fail_action("no action points left");
+                return;
+            }
+            point_at(target);
+            register_clear(dude);
+            register_begin(ANIMATION_REQUEST_RESERVED);
+            if (run && !isInCombat()) {
+                register_object_run_to_object(dude, target, ap, 0);
+            } else {
+                register_object_move_to_object(dude, target, ap, 0);
+            }
+            if (register_end() != 0) {
+                fail_action("cannot start moving");
+            }
+            return;
+        }
+
+        int tile = request.num("tile", -1);
+        if (!start_move(tile, run, error)) {
+            fail_action(error);
+        }
+        return;
+    }
+
+    if (cmd == "move_dir") {
+        int distance = request.num("dist", 5);
+        if (distance < 1) distance = 1;
+        if (distance > 40) distance = 40;
+
+        // Go as far as there is a path.
+        for (int length = distance; length >= 1; length--) {
+            int tile = direction_target(request.str("dir"), length);
+            if (tile == -1) {
+                fail_action("unknown direction, use N, NE, E, SE, S, SW, W or NW");
+                return;
+            }
+            if (tile == dude->tile) {
+                continue;
+            }
+            if (make_path(dude, dude->tile, tile, NULL, 1) > 0) {
+                if (!start_move(tile, request.flag("run", true), error)) {
+                    fail_action(error);
+                }
+                return;
+            }
+        }
+
+        fail_action("cannot move in that direction (blocked)");
+        return;
+    }
+
+    if (cmd == "end_turn" || cmd == "end_combat" || cmd == "start_combat" || cmd == "switch_hand" || cmd == "toggle_attack_mode" || cmd == "sneak") {
+        if (cmd == "end_turn" || cmd == "end_combat") {
+            if (!isInCombat()) {
+                fail_action("not in combat");
+                return;
+            }
+            GNW_add_input_buffer(cmd == "end_turn" ? KEY_SPACE : KEY_RETURN);
+        } else if (cmd == "start_combat") {
+            if (isInCombat()) {
+                fail_action("already in combat");
+                return;
+            }
+            GNW_add_input_buffer('a');
+        } else if (cmd == "switch_hand") {
+            intface_toggle_items(false);
+        } else if (cmd == "toggle_attack_mode") {
+            intface_toggle_item_state();
+        } else {
+            action_skill_use(SKILL_SNEAK);
+        }
+        return;
+    }
+
+    if (cmd == "holster" || cmd == "draw") {
+        Object* right = inven_right_hand(dude);
+        Object* left = inven_left_hand(dude);
+        bool rightActive = intface_is_item_right_hand() != 0;
+        Object* active = rightActive ? right : left;
+        Object* other = rightActive ? left : right;
+        bool activeIsWeapon = active != NULL && item_get_type(active) == ITEM_TYPE_WEAPON;
+        bool otherIsWeapon = other != NULL && item_get_type(other) == ITEM_TYPE_WEAPON;
+
+        if (cmd == "holster") {
+            if (!activeIsWeapon) {
+                fail_action("no weapon in the active hand");
+                return;
+            }
+            if (!otherIsWeapon) {
+                intface_toggle_items(false);
+            } else {
+                inven_unwield(dude, rightActive ? 1 : 0);
+                intface_update_items(false);
+            }
+        } else {
+            if (activeIsWeapon) {
+                fail_action("a weapon is already in the active hand");
+                return;
+            }
+            if (otherIsWeapon) {
+                intface_toggle_items(false);
+            } else {
+                // Best weapon by maximum damage among the ones carried.
+                Object* best = NULL;
+                int bestDamage = -1;
+                Inventory* inventory = &(dude->data.inventory);
+                for (int index = 0; index < inventory->length; index++) {
+                    Object* item = inventory->items[index].item;
+                    if (item_get_type(item) != ITEM_TYPE_WEAPON) {
+                        continue;
+                    }
+                    int minDamage;
+                    int maxDamage;
+                    item_w_damage_min_max(item, &minDamage, &maxDamage);
+                    if (maxDamage > bestDamage) {
+                        best = item;
+                        bestDamage = maxDamage;
+                    }
+                }
+                if (best == NULL) {
+                    fail_action("no weapon in the inventory");
+                    return;
+                }
+                inven_wield(dude, best, rightActive ? 1 : 0);
+                intface_update_items(false);
+                spend_inventory_ap();
+            }
+        }
+        return;
+    }
+
+    if (cmd == "equip" || cmd == "use_item" || cmd == "unequip" || cmd == "reload") {
+        if (cmd == "unequip") {
+            std::string slot = request.str("slot", "active");
+            int hand = intface_is_item_right_hand() != 0 ? 1 : 0;
+            if (slot == "left") hand = 0;
+            if (slot == "right") hand = 1;
+            if ((hand == 1 ? inven_right_hand(dude) : inven_left_hand(dude)) == NULL) {
+                fail_action("that hand is empty");
+                return;
+            }
+            inven_unwield(dude, hand);
+            intface_update_items(false);
+            spend_inventory_ap();
+            return;
+        }
+
+        if (cmd == "reload") {
+            int hitMode;
+            bool aiming;
+            if (intface_get_attack(&hitMode, &aiming) == -1) {
+                fail_action("no weapon");
+                return;
+            }
+            Object* weapon = item_hit_with(dude, hitMode);
+            if (weapon == NULL || item_w_max_ammo(weapon) <= 0) {
+                fail_action("the active weapon does not use ammo");
+                return;
+            }
+            if (isInCombat() && dude->data.critter.combat.ap < 2) {
+                fail_action("not enough action points to reload (2)");
+                return;
+            }
+            if (item_w_try_reload(dude, weapon) == -1) {
+                fail_action("no matching ammo, or the weapon is already full");
+                return;
+            }
+            spend_inventory_ap();
+            intface_update_items(false);
+            return;
+        }
+
+        Object* item = inventory_item(request.num("item", -1));
+        if (item == NULL) {
+            fail_action("no such item in the inventory (use the pid from the inventory list)");
+            return;
+        }
+
+        if (cmd == "equip") {
+            int type = item_get_type(item);
+            if (type != ITEM_TYPE_ARMOR && type != ITEM_TYPE_WEAPON && type != ITEM_TYPE_MISC && type != ITEM_TYPE_DRUG && type != ITEM_TYPE_AMMO) {
+                fail_action("that item cannot be equipped");
+                return;
+            }
+            std::string slot = request.str("slot", "active");
+            int hand = intface_is_item_right_hand() != 0 ? 1 : 0;
+            if (slot == "left") hand = 0;
+            if (slot == "right") hand = 1;
+            if (inven_wield(dude, item, hand) == -1) {
+                fail_action("cannot equip that item");
+                return;
+            }
+            intface_update_items(false);
+            intface_update_ac(false);
+            spend_inventory_ap();
+            return;
+        }
+
+        // use_item
+        int type = item_get_type(item);
+        if (type == ITEM_TYPE_DRUG) {
+            if (item_d_take_drug(dude, item) != 0) {
+                item_remove_mult(dude, item, 1);
+                obj_connect(item, dude->tile, dude->elevation, NULL);
+                obj_destroy(item);
+            }
+            intface_update_hit_points(true);
+            spend_inventory_ap();
+        } else if (type == ITEM_TYPE_WEAPON || type == ITEM_TYPE_MISC) {
+            item_remove_mult(dude, item, 1);
+            int rc = proto_action_can_use(item->pid) ? protinst_use_item(dude, item) : protinst_use_item_on(dude, dude, item);
+            if (rc == 1) {
+                obj_connect(item, dude->tile, dude->elevation, NULL);
+                obj_destroy(item);
+            } else {
+                item_add_force(dude, item, 1);
+                if (rc == -1) {
+                    fail_action("that item cannot be used like this");
+                    return;
+                }
+            }
+            intface_update_items(false);
+            spend_inventory_ap();
+        } else {
+            fail_action("that item cannot be used on its own");
+        }
+        return;
+    }
+
+    // Everything below needs a target.
+    if (target == NULL || target == dude) {
+        if (!(cmd == "use_skill" && target == dude)) {
+            fail_action("this command needs \"obj\": an id from the latest observation");
+            return;
+        }
+    }
+
+    point_at(target);
+
+    int rc = 0;
+    int type = FID_TYPE(target->fid);
+
+    if (cmd == "talk") {
+        if (type != OBJ_TYPE_CRITTER || !obj_action_can_talk_to(target)) {
+            fail_action("that cannot be talked to");
+            return;
+        }
+        if (isInCombat()) {
+            fail_action("cannot talk during combat");
+            return;
+        }
+        rc = action_talk_to(dude, target);
+    } else if (cmd == "use") {
+        if (type == OBJ_TYPE_SCENERY) {
+            rc = action_use_an_object(dude, target);
+        } else if (type == OBJ_TYPE_ITEM) {
+            rc = action_get_an_object(dude, target);
+        } else {
+            fail_action("that cannot be used; try talk, loot or use_skill");
+            return;
+        }
+    } else if (cmd == "loot" || cmd == "pickup") {
+        if (type == OBJ_TYPE_ITEM) {
+            rc = action_get_an_object(dude, target);
+        } else if (type == OBJ_TYPE_CRITTER) {
+            if (!critter_is_dead(target)) {
+                fail_action("it is alive; only bodies and containers can be searched");
+                return;
+            }
+            rc = action_loot_container(dude, target);
+        } else {
+            fail_action("nothing to take from that");
+            return;
+        }
+    } else if (cmd == "use_skill") {
+        int skill = find_skill(request.str("skill"));
+        if (skill == -1) {
+            fail_action("unknown skill");
+            return;
+        }
+        rc = action_use_skill_on(dude, target, skill);
+    } else if (cmd == "use_item_on") {
+        Object* item = inventory_item(request.num("item", -1));
+        if (item == NULL) {
+            fail_action("no such item in the inventory (use the pid from the inventory list)");
+            return;
+        }
+        rc = action_use_an_item_on_object(dude, target, item);
+    } else if (cmd == "attack") {
+        if (type != OBJ_TYPE_CRITTER) {
+            fail_action("only critters can be attacked");
+            return;
+        }
+        if (critter_is_dead(target)) {
+            fail_action("it is already dead");
+            return;
+        }
+
+        // Attack mode and body part travel with the command, so that nothing
+        // is left selected from an earlier attack.
+        std::string modeName = request.str("mode");
+        std::string aimName = request.str("aim");
+        bool secondary = false;
+        if (modeName == "primary" || modeName == "single") {
+            secondary = false;
+        } else if (modeName == "secondary" || modeName == "burst") {
+            secondary = true;
+        } else if (!modeName.empty()) {
+            fail_action("unknown attack mode (use primary or secondary)");
+            return;
+        }
+
+        int spot = HIT_LOCATION_UNCALLED;
+        if (!aimName.empty() && aimName != "none") {
+            spot = find_aim_spot(aimName);
+            if (spot == -1) {
+                fail_action("unknown body part (use eyes, head, torso, groin, arms or legs)");
+                return;
+            }
+            // The torso is what a plain attack goes for anyway.
+            if (spot == HIT_LOCATION_TORSO) {
+                spot = HIT_LOCATION_UNCALLED;
+            }
+        }
+
+        // Whatever happens below, the choice does not outlive this command.
+        struct AttackChoice {
+            ~AttackChoice() { agent_bridge_attack_reset(); }
+        } attackChoice;
+
+        int hitModes[2];
+        if (agent_intface_hit_modes(&hitModes[0], &hitModes[1])) {
+            if (agent_intface_set_attack(secondary, spot != HIT_LOCATION_UNCALLED) == -1) {
+                if (secondary && hitModes[1] == -1) {
+                    fail_action("the weapon in hand has no secondary attack mode");
+                } else {
+                    fail_action("this attack cannot be aimed (bursts, explosives and flames cannot; neither can a character with Fast Shot)");
+                }
+                return;
+            }
+        }
+        g_calledShot = spot;
+
+        int hitMode;
+        bool aiming;
+        if (intface_get_attack(&hitMode, &aiming) == -1) {
+            fail_action("cannot attack right now");
+            return;
+        }
+
+        static const char* const kReasons[8] = { "", "out of ammo", "target out of range", "not enough action points", "target already dead", "aim is blocked", "crippled arm", "both arms crippled" };
+        int bad = combat_check_bad_shot(dude, target, hitMode, aiming);
+        // Outside combat the shot itself starts the fight; range still matters.
+        if (bad != COMBAT_BAD_SHOT_OK && !(bad == COMBAT_BAD_SHOT_NOT_ENOUGH_AP && !isInCombat())) {
+            fail_action(bad > 0 && bad < 8 ? kReasons[bad] : "cannot attack");
+            return;
+        }
+
+        // May not return until the whole fight is over (when it starts one).
+        combat_attack_this(target);
+        return;
+    } else {
+        fail_action("unknown command");
+        return;
+    }
+
+    if (rc == -1) {
+        fail_action("the game refused that action");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command dispatch (runs while the game is frozen)
+// ---------------------------------------------------------------------------
+
+std::string base64(const unsigned char* data, size_t length)
+{
+    static const char kTable[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((length + 2) / 3 * 4);
+
+    for (size_t index = 0; index < length; index += 3) {
+        unsigned int value = data[index] << 16;
+        if (index + 1 < length) value |= data[index + 1] << 8;
+        if (index + 2 < length) value |= data[index + 2];
+
+        out.push_back(kTable[(value >> 18) & 0x3F]);
+        out.push_back(kTable[(value >> 12) & 0x3F]);
+        out.push_back(index + 1 < length ? kTable[(value >> 6) & 0x3F] : '=');
+        out.push_back(index + 2 < length ? kTable[value & 0x3F] : '=');
+    }
+
+    return out;
+}
+
+void handle_request(const Request& request)
+{
+    int id = request.num("id", 0);
+    std::string cmd = request.str("cmd");
+    int mode = current_mode();
+    std::string error;
+
+    // ----- queries
+
+    if (cmd == "ping") {
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kint("protocol", 1);
+        w.kstr("mode", kModeNames[mode]);
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "observe") {
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        build_observation(w, request);
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "screenshot") {
+        g_shotPath = request.str("path");
+        g_shotOk = false;
+        if (g_shotPath.empty()) {
+            send_error(id, "path is required");
+            return;
+        }
+        agent_capture_screen(capture_callback);
+        if (!g_shotOk) {
+            send_error(id, "cannot write the screenshot");
+            return;
+        }
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kstr("path", g_shotPath);
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "examine") {
+        Object* target = in_game() ? object_from_handle(request.num("obj", -1)) : NULL;
+        if (target == NULL) {
+            send_error(id, "no such object");
+            return;
+        }
+        g_examineText.clear();
+        obj_look_at_func(obj_dude, target, examine_sink);
+        obj_examine_func(obj_dude, target, examine_sink);
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kstr("text", g_examineText);
+        if (FID_TYPE(target->fid) == OBJ_TYPE_ITEM || (FID_TYPE(target->fid) == OBJ_TYPE_CRITTER && critter_is_dead(target))) {
+            // What a search would show.
+            w.kint("items", target->data.inventory.length);
+        }
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "note") {
+        std::string text = request.str("text");
+        if (in_game() && !text.empty()) {
+            if (text.size() > 250) {
+                text.resize(250);
+            }
+            char buffer[260];
+            snprintf(buffer, sizeof(buffer), "%s", text.c_str());
+            g_suppressMessages = true;
+            display_print(buffer);
+            g_suppressMessages = false;
+        }
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "skill_up") {
+        int skill = find_skill(request.str("skill"));
+        int points = request.num("points", 1);
+        if (!in_game() || skill == -1) {
+            send_error(id, "unknown skill");
+            return;
+        }
+        int spent = 0;
+        while (spent < points && skill_inc_point(obj_dude, skill) == 0) {
+            spent++;
+        }
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kint("spent", spent);
+        w.kint("level", skill_level(obj_dude, skill));
+        w.kint("unspent", stat_pc_get(PC_STAT_UNSPENT_SKILL_POINTS));
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "map_survey") {
+        if (!in_game()) {
+            send_error(id, "no map is loaded");
+            return;
+        }
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        write_survey(w);
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "perk_plan") {
+        g_perkPlan.clear();
+        std::string list = request.str("names");
+        size_t start = 0;
+        while (start <= list.size()) {
+            size_t comma = list.find(',', start);
+            std::string name = lower_copy(list.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+            while (!name.empty() && name[0] == ' ') name.erase(0, 1);
+            while (!name.empty() && name[name.size() - 1] == ' ') name.erase(name.size() - 1);
+            if (!name.empty()) {
+                g_perkPlan.push_back(name);
+            }
+            if (comma == std::string::npos) {
+                break;
+            }
+            start = comma + 1;
+        }
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kint("count", (long long)g_perkPlan.size());
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "debug_xp") {
+        // Testing aid, off unless the game was started with FALLOUT_AGENT_DEBUG.
+        if (getenv("FALLOUT_AGENT_DEBUG") == NULL || !in_game()) {
+            send_error(id, "not available");
+            return;
+        }
+        stat_pc_add_experience(request.num("amount", 0));
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kint("level", stat_pc_get(PC_STAT_LEVEL));
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "debug_place") {
+        // Testing aid: puts a critter on a hex (to stage a blocked doorway).
+        Object* critter = in_game() ? object_from_handle(request.num("obj", -1)) : NULL;
+        if (getenv("FALLOUT_AGENT_DEBUG") == NULL || critter == NULL) {
+            send_error(id, "not available");
+            return;
+        }
+        Rect rect;
+        register_clear(critter);
+        obj_move_to_tile(critter, request.num("tile", critter->tile), critter->elevation, &rect);
+        if (request.has("rotation")) {
+            obj_set_rotation(critter, request.num("rotation", 0), &rect);
+        }
+        tile_refresh_display();
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "debug_item" || cmd == "debug_party") {
+        // Testing aids, off unless the game was started with FALLOUT_AGENT_DEBUG.
+        if (getenv("FALLOUT_AGENT_DEBUG") == NULL || !in_game()) {
+            send_error(id, "not available");
+            return;
+        }
+
+        if (cmd == "debug_item") {
+            Object* item = NULL;
+            if (obj_pid_new(&item, request.num("pid", -1)) == -1 || item == NULL) {
+                send_error(id, "no such item");
+                return;
+            }
+            Object* owner = request.has("obj") ? object_from_handle(request.num("obj")) : obj_dude;
+            if (owner == NULL) {
+                owner = obj_dude;
+            }
+            obj_disconnect(item, NULL);
+            if (item_add_force(owner, item, request.num("qty", 1)) != 0) {
+                obj_erase_object(item, NULL);
+                send_error(id, "cannot add that item");
+                return;
+            }
+            intface_update_items(false);
+        } else {
+            Object* critter = object_from_handle(request.num("obj", -1));
+            if (critter == NULL || FID_TYPE(critter->fid) != OBJ_TYPE_CRITTER) {
+                send_error(id, "no such critter");
+                return;
+            }
+            if (request.flag("remove", false)) {
+                partyMemberRemove(critter);
+            } else {
+                partyMemberAdd(critter);
+            }
+        }
+
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "debug_tile") {
+        if (getenv("FALLOUT_AGENT_DEBUG") == NULL || !in_game()) {
+            send_error(id, "not available");
+            return;
+        }
+        int tile = request.num("tile", -1);
+        int elevation = obj_dude->elevation;
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.key("tiles");
+        w.beginArray();
+        for (int rotation = -1; rotation < ROTATION_COUNT; rotation++) {
+            int at = rotation == -1 ? tile : tile_num_in_direction(tile, rotation, 1);
+            TileInfo info;
+            classify_tile(at, elevation, &info);
+            Object* blocker = obj_blocking_at(obj_dude, at, elevation);
+            w.beginObject();
+            w.kint("tile", at);
+            w.kint("class", info.cls);
+            w.kbool("inside", bounds_contain(at, elevation));
+            w.kstr("blocked_by", blocker != NULL ? safe_name(blocker) : std::string());
+            if (blocker != NULL) {
+                w.kint("blocker_flags", blocker->flags);
+                w.kint("blocker_tile", blocker->tile);
+            }
+            w.endObject();
+        }
+        w.endArray();
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "barter_offer") {
+        if (mode != AGENT_MODE_BARTER || agent_barter_merchant() == NULL) {
+            send_error(id, "the barter screen is not open");
+            return;
+        }
+
+        agent_barter_reset();
+
+        // "pid:quantity,pid:quantity"
+        bool failed = false;
+        std::string problem;
+        for (int side = 0; side < 2 && !failed; side++) {
+            std::string list = request.str(side == 0 ? "give" : "take");
+            size_t start = 0;
+            while (start < list.size()) {
+                size_t comma = list.find(',', start);
+                std::string part = list.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                size_t colon = part.find(':');
+                int pid = atoi(part.substr(0, colon).c_str());
+                int quantity = colon == std::string::npos ? 1 : atoi(part.substr(colon + 1).c_str());
+                int rc = agent_barter_put(side == 0, pid, quantity);
+                if (rc == -2) {
+                    failed = true;
+                    problem = "an item you offered is in your hands or worn; unequip it first (pid " + std::to_string(pid) + ")";
+                } else if (rc < quantity) {
+                    failed = true;
+                    problem = std::string(side == 0 ? "you do not have" : "the merchant does not have") + " that many of pid " + std::to_string(pid);
+                }
+                if (comma == std::string::npos) {
+                    break;
+                }
+                start = comma + 1;
+            }
+        }
+
+        int asked = 0;
+        int offered = 0;
+        agent_barter_values(&asked, &offered);
+
+        if (!failed && offered <= 0) {
+            failed = true;
+            problem = "you must give something (caps are pid " + std::to_string(PROTO_ID_MONEY) + ")";
+        }
+        if (!failed && asked <= 0) {
+            failed = true;
+            problem = "you must take something (to sell for caps, take caps: pid " + std::to_string(PROTO_ID_MONEY) + ")";
+        }
+        if (!failed && asked > offered) {
+            failed = true;
+            problem = "offer too low: what you take costs " + std::to_string(asked) + ", what you give is worth " + std::to_string(offered);
+        }
+
+        if (failed) {
+            agent_barter_reset();
+            agent_barter_refresh();
+            send_error(id, problem);
+            return;
+        }
+
+        agent_barter_refresh();
+        key_script_clear();
+        key_script_add('m', 0);
+        begin_action(request, 500, 8000, 300);
+        g_action.extra = "{\"asked\":" + std::to_string(asked) + ",\"offered\":" + std::to_string(offered) + "}";
+        return;
+    }
+
+    if (cmd == "steal_take" || cmd == "steal_plant") {
+        if (mode != AGENT_MODE_LOOT || agent_steal_target() == NULL) {
+            send_error(id, "no pickpocket window is open (use the steal skill on a person first)");
+            return;
+        }
+
+        unsigned int messagesBefore = g_messageSeq;
+        int moved = agent_steal_move(cmd == "steal_plant", request.num("pid", -1), request.num("qty", 1));
+        if (moved == -1) {
+            send_error(id, cmd == "steal_plant" ? "you do not carry that item, or it is in your hands (use a pid from YOUR ITEMS)" : "they do not carry that item (use a pid from THEIR ITEMS)");
+            return;
+        }
+
+        bool caught = moved == -2;
+        // Let the game react: getting caught closes the window and wakes the
+        // victim's script, which may start a fight.
+        begin_action(request, caught ? 700 : 150, 8000, caught ? 400 : 100);
+        // What the game said about the move itself belongs to this action.
+        g_action.messageSeq = messagesBefore;
+        g_action.extra = std::string("{\"moved\":") + std::to_string(moved > 0 ? moved : 0) + ",\"caught\":" + (caught ? "true" : "false") + "}";
+        return;
+    }
+
+    if (cmd == "list_files") {
+        char** files;
+        int count = db_get_file_list(request.str("pattern").c_str(), &files, NULL, 0);
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.key("files");
+        w.beginArray();
+        for (int index = 0; index < count; index++) {
+            w.vstr(files[index]);
+        }
+        w.endArray();
+        w.endObject();
+        if (count > 0) {
+            db_free_file_list(&files, NULL);
+        }
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "read_file") {
+        DB_FILE* stream = db_fopen(request.str("path").c_str(), "rb");
+        if (stream == NULL) {
+            send_error(id, "cannot open that file");
+            return;
+        }
+        long size = db_filelength(stream);
+        std::vector<unsigned char> data;
+        if (size > 0 && size < 32 * 1024 * 1024) {
+            data.resize((size_t)size);
+            size_t got = db_fread(&data[0], 1, (size_t)size, stream);
+            data.resize(got);
+        }
+        db_fclose(stream);
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kint("size", (long long)data.size());
+        w.kstr("base64", base64(data.empty() ? NULL : &data[0], data.size()));
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    // ----- actions that do not depend on the screen
+
+    if (cmd == "wait") {
+        unsigned int ms = (unsigned int)request.num("ms", 500);
+        if (ms > 60000) ms = 60000;
+        begin_action(request, ms, ms + 30, 0);
+        return;
+    }
+
+    if (cmd == "key" || cmd == "keys" || cmd == "type") {
+        key_script_clear();
+        if (cmd == "type") {
+            std::string text = request.str("text");
+            for (size_t index = 0; index < text.size(); index++) {
+                key_script_add((unsigned char)text[index], 60);
+            }
+        } else {
+            std::string list = request.str(cmd == "key" ? "key" : "keys");
+            size_t start = 0;
+            bool single = cmd == "key";
+            while (start <= list.size()) {
+                size_t comma = single ? std::string::npos : list.find(',', start);
+                std::string name = list.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                while (!name.empty() && name[0] == ' ') name.erase(0, 1);
+                int code = key_code_from_name(name);
+                if (code == -1) {
+                    key_script_clear();
+                    send_error(id, "unknown key: " + name);
+                    return;
+                }
+                key_script_add(code, (unsigned int)request.num("delay", 350));
+                if (comma == std::string::npos) {
+                    break;
+                }
+                start = comma + 1;
+            }
+        }
+        if (g_keySteps.empty()) {
+            send_error(id, "nothing to press");
+            return;
+        }
+        g_keySteps[0].delay = 0;
+        begin_action(request, 350, 8000 + 400 * (unsigned int)g_keySteps.size(), 200);
+        return;
+    }
+
+    if (cmd == "click" || cmd == "mouse_move" || cmd == "drag") {
+        mouse_script_clear();
+        int x = request.num("x", -1);
+        int y = request.num("y", -1);
+        if (x < 0 || y < 0) {
+            send_error(id, "x and y are required");
+            return;
+        }
+        if (cmd == "mouse_move") {
+            mouse_script_add(x, y, 0, 3);
+        } else if (cmd == "click") {
+            mouse_script_click(x, y, request.str("button") == "right" ? 2 : 1);
+        } else {
+            int x2 = request.num("x2", x);
+            int y2 = request.num("y2", y);
+            mouse_script_add(x, y, 0, 3);
+            mouse_script_add(x, y, 1, 4);
+            for (int step = 1; step <= 6; step++) {
+                mouse_script_add(x + (x2 - x) * step / 6, y + (y2 - y) * step / 6, 1, 2);
+            }
+            mouse_script_add(x2, y2, 1, 4);
+            mouse_script_add(x2, y2, 0, 3);
+        }
+        begin_action(request, 350, 8000, 250);
+        return;
+    }
+
+    // ----- dialog
+
+    if (cmd == "say") {
+        AgentDialogInfo info;
+        agent_gdialog_get(&info);
+        if (!info.active || mode != AGENT_MODE_DIALOG) {
+            send_error(id, "no conversation is open");
+            return;
+        }
+        int option = request.num("option", 0);
+        if (option < 1 || option > info.optionCount || option > 9) {
+            send_error(id, "no such option");
+            return;
+        }
+        key_script_clear();
+        key_script_add('0' + option, 0);
+        begin_action(request, 400, 8000, 250);
+        return;
+    }
+
+    // ----- world map
+
+    if (cmd == "travel" || cmd == "enter" || cmd == "stop") {
+        if (mode != AGENT_MODE_WORLDMAP || !g_worldmapValid) {
+            send_error(id, "not on the world map");
+            return;
+        }
+
+        if (cmd == "enter") {
+            if (!g_worldmap.can_enter) {
+                send_error(id, "cannot enter while travelling");
+                return;
+            }
+            g_worldmapRequest = AGENT_WM_REQUEST_ENTER;
+            begin_action(request, 500, 10000, 300);
+            return;
+        }
+
+        if (cmd == "stop") {
+            g_worldmapRequest = AGENT_WM_REQUEST_STOP;
+            begin_action(request, 300, 4000, 200);
+            return;
+        }
+
+        int x = request.num("x", -1);
+        int y = request.num("y", -1);
+        if (request.has("town")) {
+            int town = request.num("town", -1);
+            if (town < 0 || town >= TOWN_COUNT) {
+                send_error(id, "no such town");
+                return;
+            }
+            x = kTownGrid[town][0] * 50 + 25;
+            y = kTownGrid[town][1] * 50 + 25;
+        }
+        if (x < 0 || y < 0 || x >= 1400 || y >= 1500) {
+            send_error(id, "target is outside the world map (x 0-1399, y 0-1499)");
+            return;
+        }
+        g_worldmapRequest = AGENT_WM_REQUEST_GOTO;
+        g_worldmapRequestX = x;
+        g_worldmapRequestY = y;
+        // Long trips are cut into legs so that the player can reconsider.
+        begin_action(request, 500, (unsigned int)request.num("max_ms", 20000), 300);
+        return;
+    }
+
+    if (cmd == "choose_entrance") {
+        if (mode != AGENT_MODE_TOWNMAP || !g_townmapValid) {
+            send_error(id, "not on the town map");
+            return;
+        }
+        int option = request.num("n", 0);
+        if (option < 1 || option > g_townmap.count) {
+            send_error(id, "no such entrance");
+            return;
+        }
+        key_script_clear();
+        key_script_add(514 + option - 1, 0);
+        begin_action(request, 500, 10000, 300);
+        return;
+    }
+
+    // ----- save and load
+
+    if (cmd == "save" || cmd == "load") {
+        int slot = request.num("slot", 9);
+        if (slot < 0 || slot > 9) {
+            send_error(id, "slot must be 0-9");
+            return;
+        }
+
+        if (cmd == "load" && !agent_save_slot_exists(slot)) {
+            send_error(id, "there is no saved game in that slot");
+            return;
+        }
+
+        key_script_clear();
+        if (mode == AGENT_MODE_MAP || mode == AGENT_MODE_COMBAT) {
+            if (cmd == "save" && isInCombat()) {
+                send_error(id, "cannot save during combat");
+                return;
+            }
+            agent_quick_slot_prepare(slot);
+            key_script_add(cmd == "save" ? KEY_F6 : KEY_F7, 0);
+        } else if (mode == AGENT_MODE_MAIN_MENU && cmd == "load") {
+            // Load screen: pick the slot with Home + arrows, confirm with Enter.
+            key_script_add('l', 0);
+            key_script_add(KEY_HOME, 900);
+            for (int index = 0; index < slot; index++) {
+                key_script_add(KEY_ARROW_DOWN, 150);
+            }
+            key_script_add(KEY_RETURN, 400);
+        } else {
+            send_error(id, std::string("cannot ") + cmd + " on this screen");
+            return;
+        }
+        begin_action(request, 600, 20000, 400);
+        return;
+    }
+
+    // ----- world actions (run from the map loop)
+
+    static const char* const kWorldCommands[] = {
+        "move_to", "move_dir", "talk", "use", "loot", "pickup", "use_skill", "use_item_on", "attack",
+        "end_turn", "end_combat", "start_combat", "switch_hand", "toggle_attack_mode", "sneak",
+        "holster", "draw", "equip", "unequip", "use_item", "reload", "kb_load_map",
+    };
+
+    for (size_t index = 0; index < sizeof(kWorldCommands) / sizeof(kWorldCommands[0]); index++) {
+        if (cmd == kWorldCommands[index]) {
+            if (!world_ready(error)) {
+                send_error(id, error);
+                return;
+            }
+            mouse_script_clear();
+            queue_world_action(request, (unsigned int)request.num("max_ms", cmd == "attack" ? 30000 : 15000));
+            return;
+        }
+    }
+
+    send_error(id, "unknown command: " + cmd);
+}
+
+// ---------------------------------------------------------------------------
+// Pause loop
+// ---------------------------------------------------------------------------
+
+bool action_busy()
+{
+    int mode = current_mode();
+
+    if (!g_action.executed) {
+        return true;
+    }
+
+    if (mode == AGENT_MODE_MAP || mode == AGENT_MODE_COMBAT) {
+        if (obj_dude != NULL && anim_busy(obj_dude) != 0) {
+            return true;
+        }
+        if (g_action.target != NULL && anim_busy(g_action.target) != 0) {
+            return true;
+        }
+        if (agent_combat_busy()) {
+            return true;
+        }
+    } else if (mode == AGENT_MODE_WORLDMAP) {
+        if (g_worldmapValid && g_worldmap.moving) {
+            return true;
+        }
+        if (g_worldmapRequest != AGENT_WM_REQUEST_NONE) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool action_done(bool* timedOut)
+{
+    unsigned int now = agent_bridge_ticks();
+    unsigned int elapsed = now - g_action.start;
+    *timedOut = false;
+
+    if (g_action.failed) {
+        return true;
+    }
+
+    if (elapsed >= g_action.maxMs) {
+        *timedOut = true;
+        return true;
+    }
+
+    if (g_mouseIndex < g_mouseSteps.size() || g_keyIndex < g_keySteps.size()) {
+        return false;
+    }
+
+    if (elapsed < g_action.minMs) {
+        return false;
+    }
+
+    if (action_busy()) {
+        g_action.idle = false;
+        return false;
+    }
+
+    if (!g_action.idle) {
+        g_action.idle = true;
+        g_action.idleSince = now;
+    }
+
+    return now - g_action.idleSince >= g_action.settleMs;
+}
+
+void finish_action(bool timedOut)
+{
+    JsonWriter w;
+    w.beginObject();
+    w.kint("id", g_action.id);
+    w.kbool("ok", !g_action.failed);
+    w.kstr("cmd", g_action.cmd);
+    if (g_action.failed) {
+        w.kstr("error", g_action.error);
+    }
+    w.kint("elapsed_ms", agent_bridge_ticks() - g_action.start);
+    w.kbool("timeout", timedOut);
+    if (timedOut && !g_action.executed) {
+        w.kstr("note", "the game never reached a point where this could be done");
+    }
+    w.kstr("mode", kModeNames[current_mode()]);
+    if (!g_action.extra.empty()) {
+        w.key("info");
+        w.raw(g_action.extra);
+    }
+    w.key("messages");
+    w.beginArray();
+    for (size_t index = 0; index < g_messages.size(); index++) {
+        if (g_messages[index].seq > g_action.messageSeq) {
+            w.vstr(g_messages[index].text);
+        }
+    }
+    w.endArray();
+    w.endObject();
+    net_send(w.s);
+
+    mouse_script_clear();
+    key_script_clear();
+    g_hasPending = false;
+    g_worldmapRequest = AGENT_WM_REQUEST_NONE;
+    g_running = false;
+}
+
+// Keeps the character in view: re-centres the map when it leaves the middle
+// part of the screen (`margin` is the share of the screen kept free on each side).
+void follow_character(int marginPercent)
+{
+    int mode = current_mode();
+    if ((mode != AGENT_MODE_MAP && mode != AGENT_MODE_COMBAT) || obj_dude == NULL || obj_dude->elevation != map_elevation) {
+        return;
+    }
+
+    int x;
+    int y;
+    tile_center(obj_dude->tile, obj_dude->elevation, &x, &y);
+    int width = scr_size.lrx - scr_size.ulx + 1;
+    int height = scr_size.lry - scr_size.uly + 1 - 100;
+    int marginX = width * marginPercent / 100;
+    int marginY = height * marginPercent / 100;
+    if (x < marginX || x > width - marginX || y < marginY || y > height - marginY) {
+        tile_set_center(obj_dude->tile, TILE_SET_CENTER_REFRESH_WINDOW);
+    }
+}
+
+void pause_loop()
+{
+    unsigned int began = SDL_GetTicks();
+    unsigned int lastPresent = 0;
+
+    follow_character(30);
+
+    while (!g_running) {
+        std::vector<std::string> lines;
+        net_poll(10, lines);
+
+        for (size_t index = 0; index < lines.size() && !g_running; index++) {
+            Request request;
+            if (!parse_request(lines[index], request)) {
+                send_error(0, "malformed request");
+                continue;
+            }
+            handle_request(request);
+        }
+
+        GNW95_process_message();
+
+        unsigned int now = SDL_GetTicks();
+        if (now - lastPresent >= 50) {
+            renderPresent();
+            lastPresent = now;
+        }
+    }
+
+    g_pausedTotal += SDL_GetTicks() - began;
+    g_action.start = agent_bridge_ticks();
+    g_action.started = true;
+    g_keyTime = g_action.start;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Public interface
+// ---------------------------------------------------------------------------
+
+void agent_bridge_init()
+{
+    if (agent_bridge_active || g_listenFd != -1) {
+        return;
+    }
+
+    const char* port = getenv("FALLOUT_AGENT_PORT");
+    if (port == NULL || port[0] == '\0') {
+        return;
+    }
+
+    if (!net_open(atoi(port))) {
+        fprintf(stderr, "agent bridge: cannot listen on 127.0.0.1:%s\n", port);
+        return;
+    }
+
+    g_action = ActionState();
+    agent_bridge_active = true;
+    fprintf(stderr, "agent bridge: listening on 127.0.0.1:%s\n", port);
+}
+
+unsigned int agent_bridge_ticks()
+{
+    return SDL_GetTicks() - g_pausedTotal;
+}
+
+void agent_bridge_push_mode(int mode)
+{
+    if (!agent_bridge_active) {
+        return;
+    }
+
+    g_modes.push_back(mode);
+
+    if (mode == AGENT_MODE_COMBAT) {
+        g_combatTurn++;
+    } else if (mode == AGENT_MODE_WORLDMAP || mode == AGENT_MODE_TOWNMAP) {
+        // The cursor on a screen edge scrolls the world map.
+        mouse_set_position(560, 300);
+        g_worldmapValid = false;
+        g_townmapValid = false;
+    }
+}
+
+void agent_bridge_pop_mode()
+{
+    if (!agent_bridge_active || g_modes.empty()) {
+        return;
+    }
+
+    int mode = g_modes.back();
+    g_modes.pop_back();
+
+    if (mode == AGENT_MODE_WORLDMAP) {
+        g_worldmapValid = false;
+    } else if (mode == AGENT_MODE_TOWNMAP) {
+        g_townmapValid = false;
+    }
+}
+
+void agent_bridge_tick()
+{
+    if (!agent_bridge_active || g_inTick) {
+        return;
+    }
+
+    g_inTick = true;
+
+    if (g_running) {
+        unsigned int now = agent_bridge_ticks();
+        if (g_keyIndex < g_keySteps.size() && now - g_keyTime >= g_keySteps[g_keyIndex].delay) {
+            GNW_add_input_buffer(g_keySteps[g_keyIndex].code);
+            g_keyIndex++;
+            g_keyTime = now;
+        }
+
+        // The viewer should never lose sight of the character on a long walk.
+        follow_character(22);
+
+        bool timedOut = false;
+        if (!action_done(&timedOut)) {
+            g_inTick = false;
+            return;
+        }
+
+        finish_action(timedOut);
+    }
+
+    pause_loop();
+
+    g_inTick = false;
+}
+
+void agent_bridge_run_pending()
+{
+    if (!agent_bridge_active || !g_running || !g_hasPending) {
+        return;
+    }
+
+    // Clear first: the command may start a fight, whose loop comes back here.
+    g_hasPending = false;
+    g_action.executed = true;
+
+    Request request = g_pending;
+    execute_world(request);
+}
+
+void agent_bridge_mouse_state(int* dx, int* dy, int* buttons)
+{
+    *dx = 0;
+    *dy = 0;
+    *buttons = g_mouseButtons;
+
+    if (!g_running || g_mouseIndex >= g_mouseSteps.size()) {
+        g_mouseButtons = 0;
+        *buttons = 0;
+        return;
+    }
+
+    MouseStep& step = g_mouseSteps[g_mouseIndex];
+
+    int x;
+    int y;
+    mouse_get_position(&x, &y);
+    *dx = step.x - x;
+    *dy = step.y - y;
+    *buttons = step.buttons;
+    g_mouseButtons = step.buttons;
+
+    if (--step.polls <= 0) {
+        g_mouseIndex++;
+    }
+}
+
+void agent_bridge_on_display_print(const char* text)
+{
+    if (!agent_bridge_active || g_suppressMessages || text == NULL || text[0] == '\0') {
+        return;
+    }
+
+    add_message(text);
+}
+
+void agent_bridge_on_float_text(Object* owner, const char* text)
+{
+    if (!agent_bridge_active || owner == NULL || text == NULL || text[0] == '\0') {
+        return;
+    }
+
+    add_message(safe_name(owner) + " says: " + text);
+}
+
+void agent_bridge_on_attack(Object* attacker, Object* defender, int defenderDamage, int defenderFlags, int attackerDamage, int attackerFlags)
+{
+    if (!agent_bridge_active) {
+        return;
+    }
+
+    JsonWriter w;
+    w.beginObject();
+    w.kstr("type", "attack");
+    if (attacker != NULL) {
+        w.kstr("attacker", safe_name(attacker));
+        w.kbool("attacker_is_you", attacker == obj_dude);
+        if (attacker != obj_dude && FID_TYPE(attacker->fid) == OBJ_TYPE_CRITTER) {
+            w.kint("attacker_max_hp", stat_level(attacker, STAT_MAXIMUM_HIT_POINTS));
+        }
+    }
+    if (defender != NULL) {
+        w.kstr("defender", safe_name(defender));
+        w.kbool("defender_is_you", defender == obj_dude);
+        if (defender != obj_dude && FID_TYPE(defender->fid) == OBJ_TYPE_CRITTER) {
+            w.kint("defender_max_hp", stat_level(defender, STAT_MAXIMUM_HIT_POINTS));
+        }
+    }
+    w.kbool("hit", (attackerFlags & DAM_HIT) != 0);
+    w.kint("damage", defenderDamage);
+    w.kbool("critical", (defenderFlags & DAM_CRITICAL) != 0 || (attackerFlags & DAM_CRITICAL) != 0);
+    w.kbool("killed", (defenderFlags & DAM_DEAD) != 0);
+    w.kbool("knocked_out", (defenderFlags & DAM_KNOCKED_OUT) != 0);
+    if (attackerDamage > 0) {
+        w.kint("self_damage", attackerDamage);
+    }
+    w.endObject();
+    add_event(w.s);
+}
+
+void agent_bridge_on_event(const char* type, const char* detail)
+{
+    if (!agent_bridge_active) {
+        return;
+    }
+
+    JsonWriter w;
+    w.beginObject();
+    w.kstr("type", type);
+    if (detail != NULL && detail[0] != '\0') {
+        w.kstr("detail", detail);
+    }
+    w.endObject();
+    add_event(w.s);
+}
+
+void agent_bridge_set_box(const char* title, const char** body, int bodyLength)
+{
+    if (!agent_bridge_active) {
+        return;
+    }
+
+    g_boxActive = true;
+    g_boxTitle = title != NULL ? title : "";
+    g_boxBody.clear();
+    for (int index = 0; index < bodyLength; index++) {
+        if (body != NULL && body[index] != NULL) {
+            g_boxBody.push_back(body[index]);
+        }
+    }
+
+    std::string line = "[box] " + g_boxTitle;
+    for (size_t index = 0; index < g_boxBody.size(); index++) {
+        line += " " + g_boxBody[index];
+    }
+    add_message(line);
+}
+
+void agent_bridge_clear_box()
+{
+    g_boxActive = false;
+}
+
+int agent_bridge_called_shot()
+{
+    return g_calledShot;
+}
+
+void agent_bridge_attack_reset()
+{
+    // Back to the plain primary attack, so that the numbers reported next
+    // are always those of the same mode.
+    agent_intface_set_attack(false, false);
+    g_calledShot = HIT_LOCATION_UNCALLED;
+}
+
+void agent_bridge_auto_loot(Object* looter, Object* target)
+{
+    Inventory* inventory = &(target->data.inventory);
+
+    if (inventory->length == 0) {
+        add_message("You search " + safe_name(target) + " and find nothing.");
+        return;
+    }
+
+    // A corpse still "holds" what it had in hands.
+    for (int index = 0; index < inventory->length; index++) {
+        inventory->items[index].item->flags &= ~OBJECT_EQUIPPED;
+    }
+
+    std::string taken;
+    std::string left;
+    int index = 0;
+    while (index < inventory->length) {
+        Object* item = inventory->items[index].item;
+        int quantity = inventory->items[index].quantity;
+        std::string label = std::to_string(quantity) + "x " + safe_name(item);
+
+        if (item_move(target, looter, item, quantity) == 0) {
+            if (!taken.empty()) taken += ", ";
+            taken += label;
+            // The entry is gone; the same index now holds the next one.
+        } else {
+            if (!left.empty()) left += ", ";
+            left += label;
+            index++;
+        }
+    }
+
+    if (!taken.empty()) {
+        add_message("You search " + safe_name(target) + " and take: " + taken + ".");
+    }
+    if (!left.empty()) {
+        add_message("Too heavy to carry, left behind: " + left + ".");
+    }
+
+    intface_update_items(false);
+}
+
+void agent_bridge_choose_perk()
+{
+    int available[PERK_COUNT];
+    int count = perk_make_list(available);
+
+    int chosen = -1;
+    for (size_t wanted = 0; wanted < g_perkPlan.size() && chosen == -1; wanted++) {
+        for (int index = 0; index < count; index++) {
+            if (lower_copy(perk_name(available[index])) == g_perkPlan[wanted]) {
+                chosen = available[index];
+                break;
+            }
+        }
+    }
+
+    // Nothing from the plan is on offer: take the first ordinary perk rather
+    // than leave the choice hanging. Tag! and Mutate! need a dialog of their own.
+    for (int index = 0; index < count && chosen == -1; index++) {
+        if (available[index] != PERK_TAG && available[index] != PERK_MUTATE) {
+            chosen = available[index];
+        }
+    }
+
+    if (chosen == -1 || perk_add(chosen) != 0) {
+        return;
+    }
+
+    add_message(std::string("You gain the perk: ") + perk_name(chosen) + ".");
+
+    JsonWriter w;
+    w.beginObject();
+    w.kstr("type", "perk");
+    w.kstr("detail", perk_name(chosen));
+    w.endObject();
+    add_event(w.s);
+}
+
+void agent_bridge_worldmap_publish(const AgentWorldmapState* state)
+{
+    g_worldmap = *state;
+    g_worldmapValid = true;
+}
+
+bool agent_bridge_worldmap_take_request(int* type, int* x, int* y)
+{
+    if (g_worldmapRequest == AGENT_WM_REQUEST_NONE) {
+        return false;
+    }
+
+    *type = g_worldmapRequest;
+    *x = g_worldmapRequestX;
+    *y = g_worldmapRequestY;
+    g_worldmapRequest = AGENT_WM_REQUEST_NONE;
+    return true;
+}
+
+void agent_bridge_townmap_publish(const AgentTownmapState* state)
+{
+    g_townmap = *state;
+    g_townmapValid = true;
+}
+
+#endif // _WIN32
+
+} // namespace fallout

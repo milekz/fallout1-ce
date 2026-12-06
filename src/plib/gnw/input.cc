@@ -4,6 +4,7 @@
 #include <stdio.h>
 
 #include "audio_engine.h"
+#include "game/agent_bridge.h"
 #include "platform_compat.h"
 #include "plib/color/color.h"
 #include "plib/gnw/button.h"
@@ -183,6 +184,9 @@ void GNW_input_exit()
 int get_input()
 {
     int v3;
+
+    // CE (agent): pause point and remote control for LLM players.
+    agent_bridge_tick();
 
     GNW95_process_message();
 
@@ -490,6 +494,15 @@ void dump_screen()
     mem_free(screendump_buf);
 }
 
+// CE (agent): renders the current frame into a buffer and hands it to `func`.
+void agent_capture_screen(ScreenDumpFunc* func)
+{
+    ScreenDumpFunc* old = screendump_func;
+    screendump_func = func;
+    dump_screen();
+    screendump_func = old;
+}
+
 // 0x4B3838
 static void buf_blit(unsigned char* src, unsigned int srcPitch, unsigned int a3, unsigned int srcX, unsigned int srcY, unsigned int width, unsigned int height, unsigned int destX, unsigned int destY)
 {
@@ -631,7 +644,8 @@ void register_screendump(int new_screendump_key, ScreenDumpFunc* new_screendump_
 // 0x4B3BB8
 unsigned int get_time()
 {
-    return SDL_GetTicks();
+    // CE (agent): game clock that stands still while an LLM is thinking.
+    return agent_bridge_ticks();
 }
 
 // 0x4B3BC4
@@ -656,7 +670,7 @@ void pause_for_tocks(unsigned int delay)
 // 0x4B3C00
 void block_for_tocks(unsigned int ms)
 {
-    unsigned int start = SDL_GetTicks();
+    unsigned int start = agent_bridge_ticks();
     unsigned int diff;
     do {
         // NOTE: Uninline
@@ -667,7 +681,7 @@ void block_for_tocks(unsigned int ms)
 // 0x4B3C28
 unsigned int elapsed_time(unsigned int start)
 {
-    unsigned int end = SDL_GetTicks();
+    unsigned int end = agent_bridge_ticks();
 
     // NOTE: Uninline.
     return elapsed_tocks(end, start);
@@ -1106,7 +1120,8 @@ void GNW95_process_message()
             break;
         case SDL_KEYDOWN:
         case SDL_KEYUP:
-            if (!kb_is_disabled()) {
+            // CE (agent): the human keyboard does not drive the game in agent mode.
+            if (!kb_is_disabled() && !agent_bridge_enabled()) {
                 keyboardData.key = e.key.keysym.scancode;
                 keyboardData.down = (e.key.state & SDL_PRESSED) != 0;
                 GNW95_process_key(&keyboardData);
@@ -1127,8 +1142,11 @@ void GNW95_process_message()
                 audioEngineResume();
                 break;
             case SDL_WINDOWEVENT_FOCUS_LOST:
-                GNW95_isActive = false;
-                audioEnginePause();
+                // CE (agent): keep playing while the user works in another window.
+                if (!agent_bridge_enabled()) {
+                    GNW95_isActive = false;
+                    audioEnginePause();
+                }
                 break;
             }
             break;

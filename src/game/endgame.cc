@@ -1,4 +1,5 @@
 #include "game/endgame.h"
+#include "game/agent_bridge.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -184,6 +185,7 @@ static int gEndgameEndingOverlay;
 // 0x438670
 void endgame_slideshow()
 {
+    AgentModeScope agentModeScope(AGENT_MODE_ENDGAME);
     int fid;
     int v1;
 
@@ -293,6 +295,7 @@ void endgame_slideshow()
 // 0x438A4C
 void endgame_movie()
 {
+    AgentModeScope agentModeScope(AGENT_MODE_ENDGAME);
     gsound_background_stop();
     map_disable_bk_processes();
     palette_fade_to(black_palette);

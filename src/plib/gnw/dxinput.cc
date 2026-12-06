@@ -1,4 +1,5 @@
 #include "plib/gnw/dxinput.h"
+#include "game/agent_bridge.h"
 
 namespace fallout {
 
@@ -63,6 +64,19 @@ bool dxinput_get_mouse_state(MouseData* mouseState)
     // update mouse position manually.
     SDL_PumpEvents();
 
+    // CE (agent): the mouse is driven by the agent bridge, not by the user.
+    if (agent_bridge_enabled()) {
+        int agentButtons = 0;
+        agent_bridge_mouse_state(&(mouseState->x), &(mouseState->y), &agentButtons);
+        mouseState->buttons[0] = (agentButtons & 0x01) != 0;
+        mouseState->buttons[1] = (agentButtons & 0x02) != 0;
+        mouseState->wheelX = 0;
+        mouseState->wheelY = 0;
+        gMouseWheelDeltaX = 0;
+        gMouseWheelDeltaY = 0;
+        return true;
+    }
+
     Uint32 buttons = SDL_GetRelativeMouseState(&(mouseState->x), &(mouseState->y));
     mouseState->buttons[0] = (buttons & SDL_BUTTON(SDL_BUTTON_LEFT)) != 0;
     mouseState->buttons[1] = (buttons & SDL_BUTTON(SDL_BUTTON_RIGHT)) != 0;
@@ -103,6 +117,11 @@ bool dxinput_read_keyboard_buffer(KeyboardData* keyboardData)
 // 0x4E070C
 bool dxinput_mouse_init()
 {
+    // CE (agent): leave the user's mouse alone in agent mode.
+    if (agent_bridge_enabled()) {
+        return true;
+    }
+
     return SDL_SetRelativeMouseMode(SDL_TRUE) == 0;
 }
 

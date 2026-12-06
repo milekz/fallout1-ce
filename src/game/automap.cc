@@ -1,4 +1,5 @@
 #include "game/automap.h"
+#include "game/agent_bridge.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -197,6 +198,7 @@ int automap_save(DB_FILE* stream)
 // 0x41A80C
 void automap(bool isInGame, bool isUsingScanner)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_AUTOMAP);
     // 0x41A738
     static const int frmIds[AUTOMAP_FRM_COUNT] = {
         171, // automap.frm - automap window

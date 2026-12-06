@@ -1,4 +1,5 @@
 #include "game/mainmenu.h"
+#include "game/agent_bridge.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -318,6 +319,7 @@ unsigned int main_menu_get_timeout()
 // 0x47341C
 int main_menu_loop()
 {
+    AgentModeScope agentModeScope(AGENT_MODE_MAIN_MENU);
     in_main_menu = true;
 
     bool oldCursorIsHidden = mouse_hidden();
@@ -377,7 +379,7 @@ int main_menu_loop()
         } else if (game_user_wants_to_quit == 2) {
             game_user_wants_to_quit = 0;
         } else {
-            if (elapsed_time(tick) >= main_menu_timeout) {
+            if (!agent_bridge_enabled() && elapsed_time(tick) >= main_menu_timeout) {
                 rc = MAIN_MENU_TIMEOUT;
             }
         }

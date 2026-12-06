@@ -1,0 +1,79 @@
+{
+  "language": "Polish",
+  "strategist": {
+    "model": "glm-5-4",
+    "api": "openai",
+    "base_url": "https://inference.verda.com/v1",
+    "max_tokens": 8192,
+    "forced_tools": false,
+    "usd_per_mtok_in": 0.0,
+    "usd_per_mtok_out": 0.0,
+    "budget_usd": null,
+    "budget_tokens": null
+  },
+  "pilot": {
+    "model": "kimi-k3-1-pro",
+    "api": "openai",
+    "base_url": "https://inference.verda.com/v1",
+    "max_tokens": 4096,
+    "reasoning_effort": "low",
+    "usd_per_mtok_in": 0.0,
+    "usd_per_mtok_out": 0.0,
+    "budget_usd": null,
+    "budget_tokens": null
+  },
+  "strategist_every": 4,
+  "history_length": 10,
+  "combat": {
+    "played_by": "code",
+    "min_to_hit": 35,
+    "heal_below": 0.4,
+    "min_win_chance": 0.5,
+    "fight_join_radius": 12,
+    "use_flares": true,
+    "dark_below": 45,
+    "aimed_shots": true,
+    "aim_min_to_hit": 50,
+    "crit_value": 1.5,
+    "burst": "auto",
+    "comment": "aimed_shots: kod sam celuje w czesci ciala, gdy to daje wiecej obrazen; aim_min_to_hit: minimalna szansa trafienia dla strzalu mierzonego; crit_value: o ile wiecej wart jest cios krytyczny; burst: auto albo never (seria nigdy nie idzie, gdy w stozku stoi towarzysz lub postronny)."
+  },
+  "loop_guard": {
+    "warn_after": 5
+  },
+  "skill_plan": {
+    "comment": "Punkty umiejetnosci po awansie rozdziela kod: najpierw wpis dla danego poziomu, reszta wedlug proporcji z 'default'.",
+    "levels": {
+      "2": {
+        "small_guns": 10,
+        "first_aid": 5
+      },
+      "3": {
+        "small_guns": 10,
+        "lockpick": 5
+      }
+    },
+    "default": {
+      "small_guns": 0.5,
+      "first_aid": 0.2,
+      "lockpick": 0.15,
+      "speech": 0.15
+    }
+  },
+  "travel_leg_ms": 20000,
+  "save_slot": 9,
+  "perk_plan": [
+    "Awareness",
+    "Toughness",
+    "Bonus Move",
+    "Quick Pockets",
+    "More Criticals",
+    "Bonus HtH Damage",
+    "Bonus Ranged Damage",
+    "Action Boy",
+    "Lifegiver",
+    "Better Criticals",
+    "Bonus Rate of Fire",
+    "Dodger"
+  ]
+}

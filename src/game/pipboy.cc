@@ -1,4 +1,5 @@
 #include "game/pipboy.h"
+#include "game/agent_bridge.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -531,6 +532,7 @@ static unsigned char stat_flag;
 // 0x486A80
 int pipboy(int intent)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_PIPBOY);
     intent = StartPipboy(intent);
     if (intent == -1) {
         return -1;
@@ -2487,6 +2489,53 @@ static void pip_note()
 
         pip_days_left(game_global_vars[GVAR_VAULT_WATER]);
     }
+}
+
+// CE (agent): quests as the Pip-Boy status screen lists them.
+int agent_pipboy_quests(AgentQuestInfo* out, int capacity)
+{
+    static MessageList questMessages;
+    static bool questMessagesLoaded = false;
+
+    if (!questMessagesLoaded) {
+        if (!message_init(&questMessages)) {
+            return 0;
+        }
+
+        char path[COMPAT_MAX_PATH];
+        snprintf(path, sizeof(path), "%s%s", msg_path, "pipboy.msg");
+        if (!message_load(&questMessages, path)) {
+            return 0;
+        }
+
+        questMessagesLoaded = true;
+    }
+
+    int count = 0;
+    for (int location = 0; location < QUEST_LOCATION_COUNT; location++) {
+        for (int quest = 0; quest < QUEST_PER_LOCATION_COUNT; quest++) {
+            int gvar = sthreads[location][quest];
+            if (gvar == 0) {
+                break;
+            }
+
+            int value = game_global_vars[gvar];
+            if (gvar == GVAR_FIND_WATER_CHIP) {
+                value = value > 1 ? 2 : 1;
+            }
+
+            if (value > 0 && count < capacity) {
+                MessageListItem mesg;
+                snprintf(out[count].location, sizeof(out[count].location), "%s", getmsg(&questMessages, &mesg, 700 + 10 * location));
+                snprintf(out[count].text, sizeof(out[count].text), "%s", getmsg(&questMessages, &mesg, 701 + 10 * location + quest));
+                out[count].completed = value != 1;
+                out[count].gvar = gvar;
+                count++;
+            }
+        }
+    }
+
+    return count;
 }
 
 } // namespace fallout

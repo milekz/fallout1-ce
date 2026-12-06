@@ -1,0 +1,385 @@
+"""Combat is played by code, not by the model.
+
+The model only asks for a fight and names the opponent. `estimate` answers
+whether the fight is worth taking (chance to win against chance to die) and
+`play_turn` plays one turn of the character."""
+
+import random
+
+STIMPAK_PIDS = (40, 144)  # stimpak, super stimpak
+FLARE_PID = 79
+LIT_FLARE_PID = 205
+OPPOSITE = {"N": "S", "NE": "SW", "E": "W", "SE": "NW", "S": "N", "SW": "NE", "W": "E", "NW": "SE"}
+# An aimed shot is harder to land but that much likelier to be a critical hit.
+CRIT_BONUS = {"eyes": 60, "head": 40, "groin": 30, "arms": 30, "legs": 20, "torso": 0}
+
+# What the combat code remembers within one fight.
+_fight = {"flares": set(), "sidesteps": 0}
+
+
+def new_fight():
+    _fight["flares"] = set()
+    _fight["sidesteps"] = 0
+
+
+def _attacks_per_turn(ap, cost):
+    return max(1, ap // cost) if cost > 0 else 1
+
+
+def weapon_options(player):
+    """Every way the character can attack, with a rough damage rating."""
+    melee_bonus = player.get("melee_damage", 0)
+    ap = player.get("ap_max", 6)
+    options = []
+
+    unarmed = player["skills"].get("unarmed", 0)
+    options.append({"pid": None, "name": "bare hands", "ranged": False, "range": 1, "ap": 3,
+                    "dmg": (1 + 1 + melee_bonus) / 2.0, "skill": unarmed, "usable": True})
+
+    for item in player.get("inventory", []):
+        weapon = item.get("weapon")
+        if item.get("type") != "weapon" or not weapon or item["pid"] in (FLARE_PID, LIT_FLARE_PID):
+            continue
+        ranged = weapon.get("range", 1) > 2
+        dmg_max = weapon.get("dmg_max", 0) + (0 if ranged else melee_bonus)
+        usable = True
+        if "ammo_max" in weapon and weapon.get("ammo", 0) <= 0:
+            caliber = weapon.get("caliber")
+            usable = any(other.get("type") == "ammo" and other.get("caliber") == caliber for other in player["inventory"])
+        if weapon.get("min_st", 0) > player["special"]["ST"] + 2:
+            usable = False
+        options.append({"pid": item["pid"], "name": item["name"], "ranged": ranged, "range": weapon.get("range", 1),
+                        "ap": max(1, weapon.get("ap", 3)), "dmg": (weapon.get("dmg_min", 0) + dmg_max) / 2.0,
+                        "skill": weapon.get("skill_level", 0), "usable": usable, "equipped": item.get("equipped"),
+                        "burst": weapon.get("burst_rounds", 0) if weapon.get("ammo", 0) > 0 else 0,
+                        "burst_ap": max(1, weapon.get("ap2" if weapon.get("burst_mode") == "secondary" else "ap", 6))})
+    for option in options:
+        chance = min(95, max(5, option["skill"])) / 100.0
+        option["rating"] = option["dmg"] * chance * _attacks_per_turn(ap, option["ap"])
+        # A burst puts about a third of its rounds on the target.
+        if option.get("burst") and option["burst_ap"] <= ap:
+            burst = option["dmg"] * chance * max(1, option["burst"] // 3) * _attacks_per_turn(ap, option["burst_ap"])
+            option["rating"] = max(option["rating"], burst)
+    return options
+
+
+def best_weapon(player, enemies_far, ranged_bias=1.6):
+    options = [option for option in weapon_options(player) if option["usable"]]
+    for option in options:
+        option["score"] = option["rating"] * (ranged_bias if option["ranged"] and enemies_far else 1.0)
+    return max(options, key=lambda option: option["score"])
+
+
+def attack_plans(player, target, ap, cfg):
+    """Every way to attack `target` with the weapon in hand right now, as
+    dicts with the expected damage this turn (in units of one hit's damage)."""
+    crit = player.get("critical_chance", 0)
+    crit_value = float(cfg.get("crit_value", 1.5))
+    aim_floor = int(cfg.get("aim_min_to_hit", 50))
+    attack = player.get("attack") or {}
+    one_hit = (attack.get("dmg_min", 1) + attack.get("dmg_max", 1)) / 2.0
+    modes = dict((mode["mode"], mode) for mode in player.get("attack_modes") or [])
+    plans = []
+
+    for name, numbers in sorted((target.get("modes") or {}).items()):
+        mode = modes.get(name)
+        if mode is None or numbers.get("shot") != "ok":
+            continue
+        # Never throw away the weapon in hand: throwing is for the things
+        # whose only use it is (grenades, flares), i.e. their primary mode.
+        if mode["kind"] == "throw" and name == "secondary":
+            continue
+        cost = max(1, mode.get("ap", 3))
+        if cost > ap:
+            continue
+        to_hit = numbers.get("to_hit", 0)
+        chance = min(95, max(0, to_hit)) / 100.0
+
+        if mode["kind"] == "burst":
+            if cfg.get("burst", "auto") == "never" or numbers.get("burst_also_hits"):
+                continue  # switched off, or a companion or a bystander would be hit
+            rounds = min(mode.get("rounds", 1), mode.get("ammo", 0))
+            if rounds <= 0:
+                continue
+            also = numbers.get("burst_enemies", 0)
+            # A third of the burst goes at the target itself. Not worth the
+            # ammo on something a single shot is likely to finish.
+            if not also and target.get("hp", 0) <= one_hit * 1.5 and "primary" in modes and name != "primary":
+                continue
+            value = (ap // cost) * max(1, rounds // 3) * chance * (1 + 0.5 * also)
+            plans.append({"value": value, "mode": name, "aim": None, "to_hit": to_hit, "cost": cost, "kind": "burst"})
+            continue
+
+        plans.append({"value": (ap // cost) * chance * (1 + crit / 100.0 * crit_value), "mode": name, "aim": None,
+                      "to_hit": to_hit, "cost": cost, "kind": mode["kind"]})
+        if mode.get("can_aim") and cfg.get("aimed_shots", True) and ap >= cost + 1:
+            for spot, spot_hit in sorted((numbers.get("aimed") or {}).items()):
+                if spot == "torso" or spot_hit < aim_floor:
+                    continue
+                crit_chance = min(100, crit + CRIT_BONUS.get(spot, 0)) / 100.0
+                value = (ap // (cost + 1)) * min(95, spot_hit) / 100.0 * (1 + crit_chance * crit_value)
+                plans.append({"value": value, "mode": name, "aim": spot, "to_hit": spot_hit, "cost": cost + 1, "kind": mode["kind"]})
+    return plans
+
+
+def choose_attack(player, target, ap, cfg, melee_adjacent=False):
+    """The best of `attack_plans`, or None when no shot is good enough."""
+    plans = attack_plans(player, target, ap, cfg)
+    good = [plan for plan in plans if plan["to_hit"] >= int(cfg.get("min_to_hit", 35))]
+    if not good and melee_adjacent:
+        good = [plan for plan in plans if plan["aim"] is None]
+    if not good:
+        return None
+    return max(good, key=lambda plan: (round(plan["value"], 3), -plan["cost"], plan["aim"] is None))
+
+
+def companions(obs, radius=15):
+    """Living companions close enough to join a fight."""
+    return [critter for critter in obs.get("critters", [])
+            if critter.get("party_member") and not critter.get("dead") and not critter.get("knocked_out") and critter["dist"] <= radius]
+
+
+def companion_arms(critter):
+    """What a companion will fight with: what it holds, or the best weapon it
+    carries (it draws one when a fight starts)."""
+    threat = critter.get("threat") or {}
+    best = {"name": critter.get("weapon", "bare hands"), "dmg": (threat.get("dmg_min", 1), max(threat.get("dmg_min", 1), threat.get("dmg_max", 2))),
+            "ap": max(1, threat.get("ap_cost", 3)), "ranged": threat.get("range", 1) > 2}
+    calibers = set(item.get("caliber") for item in critter.get("carries", []) if item.get("type") == "ammo")
+    for item in critter.get("carries", []):
+        weapon = item.get("weapon")
+        if item.get("type") != "weapon" or not weapon:
+            continue
+        if "ammo_max" in weapon and weapon.get("ammo", 0) <= 0 and weapon.get("caliber") not in calibers:
+            continue
+        if weapon.get("dmg_min", 0) + weapon.get("dmg_max", 0) > best["dmg"][0] + best["dmg"][1]:
+            best = {"name": item["name"], "dmg": (weapon.get("dmg_min", 0), max(weapon.get("dmg_min", 0), weapon.get("dmg_max", 1))),
+                    "ap": max(1, weapon.get("ap", 4)), "ranged": weapon.get("range", 1) > 2}
+    return best
+
+
+def estimate(obs, opponents, rounds=40, trials=400, seed=None):
+    """Monte Carlo guess of how a fight against `opponents` would end.
+
+    Returns (chance_to_win, chance_to_die, weapon). It is a rough model:
+    every enemy closes in within a round, the character keeps using its best
+    weapon and drinks stimpaks when badly hurt, companions fight along and
+    draw their share of the enemy's attacks."""
+    rng = random.Random(seed)
+    player = obs["player"]
+    friends = companions(obs)
+    far = any(critter["dist"] > 2 for critter in opponents)
+    weapon = best_weapon(player, far)
+    ap = player.get("ap_max", 6)
+    stimpaks = sum(item["qty"] for item in player.get("inventory", []) if item["pid"] in STIMPAK_PIDS)
+
+    wins = deaths = 0
+    for _ in range(trials):
+        hp = player["hp"]
+        heals = stimpaks
+        foes = []
+        for critter in opponents:
+            threat = critter.get("threat") or {}
+            # Hit chance measured now can be wrecked by distance or darkness;
+            # in the fight itself the range closes, so do not go below skill/2.
+            to_hit = max(critter.get("to_hit", 0), weapon["skill"] // 2 if not weapon["ranged"] else min(weapon["skill"], 60))
+            foes.append({"hp": critter["hp"], "to_hit": min(95, max(5, to_hit)) / 100.0,
+                         "hits_you": min(95, max(5, threat.get("to_hit_you", 50))) / 100.0,
+                         "dmg": (threat.get("dmg_min", 1), max(threat.get("dmg_min", 1), threat.get("dmg_max", 2))),
+                         "attacks": _attacks_per_turn(critter.get("ap_max", 5), max(1, threat.get("ap_cost", 3))),
+                         "arrives": 0 if (threat.get("range", 1) > 2 or critter["dist"] <= 2) else max(1, critter["dist"] // max(1, critter.get("ap_max", 5)))})
+        allies = []
+        for critter in friends:
+            arms = companion_arms(critter)
+            allies.append({"hp": critter["hp"], "dmg": arms["dmg"], "attacks": _attacks_per_turn(critter.get("ap_max", 5), arms["ap"]), "ranged": arms["ranged"]})
+        outcome = None
+        for round_index in range(rounds):
+            points = ap
+            if hp < player["max_hp"] * 0.35 and heals > 0:
+                hp = min(player["max_hp"], hp + rng.randint(10, 20))
+                heals -= 1
+                points -= 2
+            while points >= weapon["ap"] and foes:
+                points -= weapon["ap"]
+                target = min(foes, key=lambda foe: foe["hp"])
+                if not weapon["ranged"] and target["arrives"] > round_index:
+                    break
+                if rng.random() < target["to_hit"]:
+                    target["hp"] -= max(1, int(round(rng.uniform(0.5, 1.5) * weapon["dmg"])))
+                    if target["hp"] <= 0:
+                        foes.remove(target)
+            # Companions: their skill is not known, call it an even chance.
+            for ally in allies:
+                for _attack in range(ally["attacks"]):
+                    reachable = [foe for foe in foes if ally["ranged"] or foe["arrives"] <= round_index]
+                    if not reachable:
+                        break
+                    target = min(reachable, key=lambda foe: foe["hp"])
+                    if rng.random() < 0.5:
+                        target["hp"] -= rng.randint(ally["dmg"][0], ally["dmg"][1])
+                        if target["hp"] <= 0:
+                            foes.remove(target)
+            if not foes:
+                outcome = "win"
+                break
+            for foe in foes:
+                if foe["arrives"] > round_index:
+                    continue
+                # Each enemy picks somebody on our side and stays on them this round.
+                victim = rng.randrange(len(allies) + 1)
+                for _attack in range(foe["attacks"]):
+                    if rng.random() >= foe["hits_you"]:
+                        continue
+                    damage = rng.randint(foe["dmg"][0], foe["dmg"][1])
+                    if victim >= len(allies):
+                        hp -= damage
+                    else:
+                        allies[victim]["hp"] -= damage
+                allies = [ally for ally in allies if ally["hp"] > 0]
+            if hp <= 0:
+                outcome = "death"
+                break
+        if outcome == "win":
+            wins += 1
+        elif outcome == "death":
+            deaths += 1
+    return wins / float(trials), deaths / float(trials), weapon
+
+
+def play_turn(bridge, cfg, log):
+    """Plays the character's turn. Returns a list of what was done."""
+    done = []
+    min_to_hit = int(cfg.get("min_to_hit", 35))
+    heal_below = float(cfg.get("heal_below", 0.4))
+    moved_without_gain = 0
+
+    for _step in range(16):
+        obs = bridge.observe(map=False)
+        combat = obs.get("combat") or {}
+        if obs["mode"] != "combat" or not combat.get("active"):
+            break
+
+        player = obs["player"]
+        ap = combat.get("ap", 0)
+        steps_left = ap + combat.get("free_move", 0)
+        hostiles = [critter for critter in obs.get("critters", []) if critter.get("hostile") and not critter.get("dead")]
+
+        def act(cmd, **args):
+            answer = bridge.call(cmd, **args)
+            text = cmd + (" " + " ".join("%s=%s" % pair for pair in sorted(args.items())) if args else "")
+            done.append(text + (" -> " + "; ".join(answer.get("messages", [])) if answer.get("messages") else "") + ("" if answer.get("ok") else " (FAILED: %s)" % answer.get("error")))
+            log("    walka: " + done[-1])
+            return answer
+
+        if not hostiles:
+            # Nobody left to fight: try to end combat, otherwise pass.
+            act("end_combat")
+            check = bridge.observe(map=False)
+            if check["mode"] == "combat" and check["combat"].get("active"):
+                act("end_turn")
+            break
+
+        # 1. Stay alive.
+        stimpak = next((item for item in player["inventory"] if item["pid"] in STIMPAK_PIDS), None)
+        if stimpak and player["hp"] <= player["max_hp"] * heal_below and ap >= 2:
+            act("use_item", item=stimpak["pid"])
+            continue
+
+        # Badly hurt, nothing to heal with and the odds are against us: run.
+        if not stimpak and player["hp"] <= player["max_hp"] * 0.3 and steps_left > 0:
+            win, death, _weapon = estimate(obs, hostiles, trials=150)
+            if death > win:
+                nearest = min(hostiles, key=lambda critter: critter["dist"])
+                log("    walka: ucieczka (wygrana %d%%, smierc %d%%)" % (round(win * 100), round(death * 100)))
+                act("move_dir", dir=OPPOSITE.get(nearest["dir"], "N"), dist=max(2, steps_left))
+                act("end_turn")
+                break
+
+        # 2. Pick a target: the one most likely to go down, closest first.
+        def worth(critter):
+            return (critter.get("shot") != "ok", -critter.get("to_hit", 0), critter["hp"], critter["dist"])
+
+        target = sorted(hostiles, key=worth)[0]
+        shot = target.get("shot", "ok")
+        attack = player.get("attack") or {}
+        holding = attack.get("with", "unarmed")
+        cost = max(1, attack.get("ap_cost", 3))
+        melee = attack.get("range", 1) <= 2
+
+        # 3. Shooting into the dark: light a flare and throw it at the target.
+        flare = next((item for item in player["inventory"] if item["pid"] == FLARE_PID), None)
+        lit = next((item for item in player["inventory"] if item["pid"] == LIT_FLARE_PID), None)
+        if (cfg.get("use_flares", True) and not melee and shot in ("ok", "not_enough_ap") and target.get("to_hit", 0) < min_to_hit
+                and target.get("light", 100) < int(cfg.get("dark_below", 45)) and target["id"] not in _fight["flares"] and (flare or lit)):
+            if lit is None:
+                if ap >= 2 and act("use_item", item=FLARE_PID).get("ok"):
+                    continue
+            elif holding != lit["name"]:
+                if ap >= 2 and act("equip", item=LIT_FLARE_PID).get("ok"):
+                    continue
+            elif ap >= cost:
+                _fight["flares"].add(target["id"])
+                if act("attack", obj=target["id"]).get("ok"):
+                    continue
+            if ap < 2:
+                # Not enough action points this turn; the flare waits for the next.
+                act("end_turn")
+                break
+
+        # 4. Right weapon in hand.
+        far = any(critter["dist"] > 2 for critter in hostiles)
+        weapon = best_weapon(player, far, float(cfg.get("ranged_bias", 1.6)))
+        wanted = weapon["name"] if weapon["pid"] is not None else "unarmed"
+        if wanted != holding and ap >= 2 + weapon["ap"]:
+            answer = act("unequip") if weapon["pid"] is None else act("equip", item=weapon["pid"])
+            if answer.get("ok"):
+                continue
+
+        if shot == "no_ammo":
+            if act("reload").get("ok"):
+                continue
+            if act("unequip").get("ok"):
+                continue
+            act("end_turn")
+            break
+
+        # 5. A companion stands in the line of fire: step aside.
+        if target.get("blocked_by_ally") and steps_left > 0 and _fight["sidesteps"] < 3:
+            side = ["NE", "SE", "NW", "SW", "E", "W"][_fight["sidesteps"] % 6]
+            _fight["sidesteps"] += 1
+            if act("move_dir", dir=side, dist=1).get("ok"):
+                continue
+
+        # 6. Attack when the shot is good enough: plain, aimed at a body
+        # part, or a burst, whichever promises the most damage this turn.
+        plan = None
+        if target.get("modes"):
+            plan = choose_attack(player, target, ap, cfg, melee_adjacent=melee and target["dist"] <= 1)
+        elif shot == "ok" and ap >= cost and (target.get("to_hit", 0) >= min_to_hit or (melee and target["dist"] <= 1)):
+            plan = {"mode": None, "aim": None}
+        if plan is not None:
+            how = {}
+            if plan.get("mode"):
+                how["mode"] = plan["mode"]
+            if plan.get("aim"):
+                how["aim"] = plan["aim"]
+            if not act("attack", obj=target["id"], **how).get("ok"):
+                act("end_turn")
+                break
+            continue
+
+        # 7. No good shot: get closer if that can help, otherwise hold fire.
+        closing = ("ok", "out_of_range", "aim_blocked", "not_enough_ap") if melee else ("ok", "out_of_range", "aim_blocked")
+        if steps_left > 0 and target["dist"] > 1 and shot in closing and moved_without_gain < 2:
+            before = target["dist"]
+            if act("move_to", obj=target["id"]).get("ok"):
+                after = next((critter["dist"] for critter in bridge.observe(map=False).get("critters", []) if critter["id"] == target["id"]), before)
+                moved_without_gain = moved_without_gain + 1 if after >= before else 0
+                continue
+
+        act("end_turn")
+        break
+    else:
+        bridge.call("end_turn")
+
+    return done

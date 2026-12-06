@@ -1,4 +1,5 @@
 #include "game/editor.h"
+#include "game/agent_bridge.h"
 
 #include <assert.h>
 #include <ctype.h>
@@ -628,6 +629,7 @@ static unsigned char first_skill_list;
 // 0x42C40C
 int editor_design(bool isCreationMode)
 {
+    AgentModeScope agentModeScope(AGENT_MODE_CHARACTER_EDITOR);
     char* messageListItemText;
     char line1[128];
     char line2[128];
@@ -5231,6 +5233,12 @@ static int UpdateLevel()
                 }
             }
         }
+    }
+
+    // CE (agent): the perk is picked by the development plan, without the dialog.
+    if (free_perk != 0 && agent_bridge_enabled()) {
+        agent_bridge_choose_perk();
+        free_perk = 0;
     }
 
     if (free_perk != 0) {

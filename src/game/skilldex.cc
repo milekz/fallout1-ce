@@ -1,4 +1,5 @@
 #include "game/skilldex.h"
+#include "game/agent_bridge.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -116,6 +117,7 @@ static int fontsave;
 // 0x499560
 int skilldex_select()
 {
+    AgentModeScope agentModeScope(AGENT_MODE_SKILLDEX);
     if (skilldex_start() == -1) {
         debug_printf("\n ** Error loading skilldex dialog data! **\n");
         return -1;
