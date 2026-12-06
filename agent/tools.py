@@ -344,6 +344,10 @@ def execute(name, args, ctx):
             give, take = encode(args.get("give")), encode(args.get("take"))
         except (TypeError, ValueError):
             return Outcome(False, "FAILED: give and take must be lists of {pid, qty}")
+        # A trader gives no change. A deal that throws value away is not made.
+        refusal = trade_loss(obs, args.get("give"), args.get("take"), cfg)
+        if refusal:
+            return Outcome(False, refusal)
         answer = bridge.call("barter_offer", give=give, take=take, show_ms=show_ms(cfg, "trade_ms") or None)
         if not answer.get("ok"):
             return Outcome(False, "TRADE REFUSED: " + answer.get("error", "?"))
@@ -539,6 +543,36 @@ def _next_door(obs, target_area):
                         seen.add(other)
                         frontier.append((other, first or door))
     return None
+
+
+def trade_loss(obs, give, take, cfg):
+    """Why a proposed exchange is a bad one, or None. What is given beyond
+    the price of what is taken is simply lost."""
+    settings = cfg.get("trade") or {}
+    if not settings.get("guard", True):
+        return None
+    barter = obs.get("barter") or {}
+    values = dict((item["pid"], item.get("value", 0)) for item in (obs.get("player") or {}).get("inventory", []))
+    prices = dict((item["pid"], item.get("price", 0)) for item in barter.get("goods", []))
+
+    def total(items, table):
+        amount = 0
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict) and "pid" in item:
+                amount += table.get(int(item["pid"]), 0) * max(1, int(item.get("qty", 1)))
+        return amount
+
+    try:
+        offered, asked = total(give, values), total(take, prices)
+    except (TypeError, ValueError):
+        return None
+    lost = offered - asked
+    if lost <= max(int(settings.get("max_loss", 25)), asked * float(settings.get("max_loss_share", 0.15))):
+        return None
+    their_caps = sum(item.get("qty", 0) for item in barter.get("goods", []) if item["pid"] == 41)
+    return ("TRADE NOT MADE (code): you would give goods worth %d for goods priced %d, throwing %d away - a trader gives no change. "
+            "Take more in return (this trader has %d caps; goods worth having count too: stimpaks, ammunition, armor), or give less and "
+            "keep the rest for a trader with more money." % (offered, asked, lost, their_caps))
 
 
 def reachable_areas(obs, through_locked=False):

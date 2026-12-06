@@ -134,6 +134,12 @@
     "radius": 14,
     "comment": "Code refuses to pick a lock where people live when one of them is within radius hexes of the character or in the same room as the lock. Anything somebody says hands off about is never touched again."
   },
+  "trade": {
+    "guard": true,
+    "max_loss": 25,
+    "max_loss_share": 0.15,
+    "comment": "A trader gives no change: what is handed over beyond the price of what is taken is lost. Code refuses an exchange that loses more than max_loss caps of value and more than max_loss_share of the price."
+  },
   "road": {
     "enabled": true,
     "min_stimpaks": 2,
