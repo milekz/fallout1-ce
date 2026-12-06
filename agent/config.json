@@ -53,7 +53,8 @@
     "shown": 12,
     "max": 60,
     "per_creature": 3,
-    "comment": "after_fight: notable = the strategist draws conclusions only after a fight that cost something (hit points lost, a stimpak, 5+ turns, a new enemy, death); always; never. per_creature: how many fight lessons to keep about one kind of creature."
+    "comment": "after_fight: notable = the strategist draws conclusions only after a fight that cost something (hit points lost, a stimpak, 5+ turns, a new enemy, death); always; never. per_creature: how many fight lessons to keep about one kind of creature.",
+    "min_gap_steps": 8
   },
   "character": null,
   "character_comment": "null = the models take a ready-made character or design their own (create_character). A character fixed in advance: {\"name\": \"Vic\", \"special\": {\"ST\": 5, \"PE\": 7, \"EN\": 5, \"CH\": 4, \"IN\": 8, \"AG\": 8, \"LK\": 3}, \"tag_skills\": [\"small_guns\", \"speech\", \"lockpick\"], \"traits\": [\"Gifted\"], \"gender\": \"male\", \"age\": 25} - the seven stats must add up to 40.",
@@ -124,6 +125,13 @@
     "patience_seconds": 300,
     "comment": "When after_steps decisions in a row bring no progress (no experience, quest change, new place, new item or new line of a conversation), the model in the 'escalation' role is asked once for a different approach; then the new advice gets as long again. ./switch-model.sh eskalacja <model> changes who that is. patience_seconds: when that model cannot be reached (errors, a connection cut), the tries end after this long and the game goes on with the usual strategist; a slow answer that does arrive is not cut short."
   },
+  "stop_on_death": true,
+  "stop_on_death_comment": "true: when the character dies the run stops, so that the death can be looked into; a report is written to death-step-N.txt in the run folder. Resuming the run loads the latest save. false: the models load a save themselves and play on.",
+  "crime_guard": {
+    "enabled": true,
+    "radius": 14,
+    "comment": "Code refuses to pick a lock where people live when one of them is within radius hexes of the character or in the same room as the lock. Anything somebody says hands off about is never touched again."
+  },
   "road": {
     "enabled": true,
     "min_stimpaks": 2,
@@ -169,7 +177,8 @@
     "save_ammo": true,
     "save_ammo_win": 0.95,
     "save_ammo_death": 0.02,
-    "comment": "aimed_shots: code aims at body parts when that deals more damage; aim_min_to_hit: the lowest chance to hit for an aimed shot; crit_value: how much more a critical hit is worth; burst: auto or never (a burst is never fired when a companion or a bystander stands in the spray). flee: at the start of each of its turns code weighs the odds, also in a fight it did not ask for, and when dying is likelier than winning and at least flee_death_chance it runs for the nearest way off the map; it turns back only when winning reaches flee_return_win. weapon_switch_gain: the weapon in hand is changed mid-fight only when another is this many times better (or the one in hand cannot be used), at most weapon_switches times a fight. easy_win, easy_death: a fight counts as easy (free experience, listed for the models) when the check gives at least this chance of winning and at most this chance of dying. save_ammo: against enemies that can be beaten hand to hand with at least save_ammo_win and at most save_ammo_death, no gun is used."
+    "comment": "aimed_shots: code aims at body parts when that deals more damage; aim_min_to_hit: the lowest chance to hit for an aimed shot; crit_value: how much more a critical hit is worth; burst: auto or never (a burst is never fired when a companion or a bystander stands in the spray). flee: at the start of each of its turns code weighs the odds, also in a fight it did not ask for, and when dying is likelier than winning and at least flee_death_chance it runs for the nearest way off the map; it turns back only when winning reaches flee_return_win. weapon_switch_gain: the weapon in hand is changed mid-fight only when another is this many times better (or the one in hand cannot be used), at most weapon_switches times a fight. easy_win, easy_death: a fight counts as easy (free experience, listed for the models) when the check gives at least this chance of winning and at most this chance of dying. save_ammo: against enemies that can be beaten hand to hand with at least save_ammo_win and at most save_ammo_death, no gun is used.",
+    "flee_from_towns": true
   },
   "loop_guard": {
     "warn_after": 5

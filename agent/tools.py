@@ -479,6 +479,8 @@ def walk(ctx, target, target_area):
             if (answer.get("info") or {}).get("arrived", True):
                 break
             continue  # a long way is walked in legs
+        if "standing in the way" in answer.get("error", ""):
+            break  # a person in the way: nothing to open, the caller is told to wait
         if "no path" not in answer.get("error", "") or target_area is None or len(opened) >= 4:
             break
         current = bridge.observe(map=False)
@@ -503,6 +505,16 @@ def walk(ctx, target, target_area):
     text = _answer_text(answer)
     if answer.get("ok") and not (answer.get("info") or {}).get("arrived", True):
         text = "still on the way (%s hexes left); call go_to again" % (answer.get("info") or {}).get("remaining", "?")
+    elif not answer.get("ok") and "no path" in answer.get("error", "") and "standing in the way" not in answer.get("error", "") and target_area is not None:
+        # Say why, so that the same way is not tried over and over.
+        current = bridge.observe()
+        if current.get("in_game") and current.get("area") and current["area"] != target_area:
+            open_ways = reachable_areas(current) or set()
+            any_ways = reachable_areas(current, through_locked=True) or set()
+            if target_area not in any_ways:
+                text = "FAILED: that place is SEALED OFF: no door leads to its part of the map. It cannot be reached; give it up for good."
+            elif target_area not in open_ways:
+                text = "FAILED: that place is behind a LOCKED door. Unless the door is yours to open (a key, or nobody near to mind the lockpick), give it up."
     if opened:
         text += " (opened on the way: %s)" % ", ".join(opened)
     return Outcome(bool(answer.get("ok")), text)
@@ -527,6 +539,33 @@ def _next_door(obs, target_area):
                         seen.add(other)
                         frontier.append((other, first or door))
     return None
+
+
+def reachable_areas(obs, through_locked=False):
+    """Areas of the map that can be walked to from where the character
+    stands, going through doors (not through locked ones unless asked)."""
+    here = obs.get("area")
+    if not here:
+        return None
+    doors = [obj for obj in obs.get("objects", []) if obj["kind"] == "door" and len(obj.get("connects", [])) >= 2
+             and (through_locked or not obj.get("locked"))]
+    seen = {here}
+    frontier = [here]
+    while frontier:
+        area = frontier.pop()
+        for door in doors:
+            if area in door["connects"]:
+                for other in door["connects"]:
+                    if other not in seen:
+                        seen.add(other)
+                        frontier.append(other)
+    return seen
+
+
+def settlement(obs):
+    """True where people live: somebody one can talk to who is not an enemy."""
+    return any(critter.get("can_talk") and not critter.get("hostile") and not critter.get("dead") and not critter.get("party_member")
+               for critter in obs.get("critters", []))
 
 
 def _critter(obs, target_id):
@@ -892,4 +931,5 @@ def request_fight(target_id, reason, ctx):
     answer = bridge.call("attack", obj=target_id, **how)
     if not answer.get("ok"):
         return Outcome(False, "Fight was approved (" + odds + ") but the attack could not start: " + answer.get("error", "?"))
+    combat.fight_was_asked_for()
     return Outcome(True, "FIGHT APPROVED (" + odds + "). " + _answer_text(answer))

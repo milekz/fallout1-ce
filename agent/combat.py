@@ -18,7 +18,17 @@ CRIT_BONUS = {"eyes": 60, "head": 40, "groin": 30, "arms": 30, "legs": 20, "tors
 _fight = {"flares": set(), "sidesteps": 0, "swaps": 0, "flee": False, "good_turns": 0, "odds_turn": None, "odds_said": False, "melee_only": False}
 
 
+_asked_for = {"next": False}
+
+
+def fight_was_asked_for():
+    """The fight about to start was asked for and passed the safety check."""
+    _asked_for["next"] = True
+
+
 def new_fight():
+    _fight["asked_for"] = _asked_for["next"]
+    _asked_for["next"] = False
     _fight["flares"] = set()
     _fight["sidesteps"] = 0
     _fight["swaps"] = 0        # times the weapon was changed for a better one
@@ -93,6 +103,9 @@ def easy_fights(obs, cfg, limit=6):
         return []
     alive = [critter for critter in obs.get("critters", []) if not critter.get("dead") and not critter.get("party_member")]
     neighbours = set(critter.get("team") for critter in alive if critter.get("can_talk") and not critter.get("hostile"))
+    # Where people live an animal is somebody's (cattle, a dog) even when the
+    # game puts it on a side of its own: only what already attacks counts.
+    lived_in = bool(neighbours)
     radius = int(cfg.get("fight_join_radius", 12))
     need_win = float(cfg.get("easy_win", 0.9))
     max_death = float(cfg.get("easy_death", 0.03))
@@ -101,7 +114,7 @@ def easy_fights(obs, cfg, limit=6):
     for critter in sorted(alive, key=lambda critter: critter["dist"]):
         if critter["id"] in counted:
             continue
-        if not critter.get("hostile") and (critter.get("can_talk") or critter.get("team") in neighbours):
+        if not critter.get("hostile") and (lived_in or critter.get("can_talk") or critter.get("team") in neighbours):
             continue  # somebody's neighbour, guard or animal: not for the taking
         group = [other for other in alive if other.get("team") == critter.get("team")
                  and (other["id"] == critter["id"] or abs(other["dist"] - critter["dist"]) <= radius and other["dist"] <= critter["dist"] + radius)]
@@ -416,6 +429,17 @@ def play_turn(bridge, cfg, log):
                        if not critter.get("hostile") and not critter.get("dead") and not critter.get("party_member")
                        and critter.get("team") in sides and critter["dist"] <= near]
             win, death, _weapon = estimate(obs, hostiles + joining, trials=200)
+            # A fight with the people of a town that nobody asked for (they
+            # caught the character at something) is not weighed at all: the
+            # guards arrive, and they kill. Out, at once.
+            townsfolk = any(critter.get("can_talk") for critter in hostiles) and any(
+                critter.get("can_talk") and not critter.get("hostile") and not critter.get("dead") and not critter.get("party_member")
+                for critter in obs.get("critters", []))
+            if townsfolk and not _fight.get("asked_for") and cfg.get("flee_from_towns", True) and not _fight["flee"]:
+                _fight["flee"] = True
+                _fight["good_turns"] = -10 ** 6  # never turn back in this one
+                log("    walka: mieszkancy miasta atakuja - nie walcze, ucieczka do wyjscia z mapy")
+                done.append("the people of the town attacked: not fighting them, running for the way off the map")
             if not _fight["odds_said"]:
                 _fight["odds_said"] = True
                 log("    walka: ocena szans: wygrana %d%%, smierc %d%% (wrogow: %d%s)" % (

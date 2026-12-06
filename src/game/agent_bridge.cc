@@ -3032,19 +3032,21 @@ int g_routeParent[HEX_GRID_SIZE];
 // hex next to it when the goal itself is taken). The engine's path finder
 // only looks a short way ahead; this one sees the whole level.
 // A companion standing in a doorway must not cut the map in two.
-bool blocks_route(int tile, int elevation, bool throughParty)
+// `through`: 0 nothing, 1 companions, 2 anybody alive (to find out whether a
+// way is shut for good or only has somebody standing in it).
+bool blocks_route(int tile, int elevation, int through)
 {
     Object* blocker = obj_blocking_at(obj_dude, tile, elevation);
     if (blocker == NULL) {
         return false;
     }
-    if (throughParty && FID_TYPE(blocker->fid) == OBJ_TYPE_CRITTER && isPartyMember(blocker) && !critter_is_dead(blocker)) {
+    if (through >= 1 && FID_TYPE(blocker->fid) == OBJ_TYPE_CRITTER && !critter_is_dead(blocker) && (through >= 2 || isPartyMember(blocker))) {
         return false;
     }
     return true;
 }
 
-bool plan_route(int goal, std::vector<int>& route, bool throughParty = false)
+bool plan_route(int goal, std::vector<int>& route, int throughParty = 0)
 {
     Object* dude = obj_dude;
     int elevation = dude->elevation;
@@ -3117,7 +3119,7 @@ bool start_route(int goal, bool run, std::string& error)
 
     if (!plan_route(goal, route)) {
         // Is it only a companion in the way? Ask it to step aside.
-        if (!isInCombat() && plan_route(goal, route, true)) {
+        if (!isInCombat() && plan_route(goal, route, 1)) {
             for (size_t index = 1; index < route.size(); index++) {
                 Object* blocker = obj_blocking_at(dude, route[index], dude->elevation);
                 if (blocker == NULL) {
@@ -3168,6 +3170,18 @@ bool start_route(int goal, bool run, std::string& error)
                 g_action.extra = extra.s;
                 add_message(safe_name(blocker) + " steps out of your way.");
                 return true;
+            }
+        }
+
+        // Is the way shut, or is somebody only standing in it?
+        std::vector<int> through;
+        if (plan_route(goal, through, 2)) {
+            for (size_t index = 1; index < through.size(); index++) {
+                Object* blocker = obj_blocking_at(dude, through[index], dude->elevation);
+                if (blocker != NULL && FID_TYPE(blocker->fid) == OBJ_TYPE_CRITTER) {
+                    error = std::string("no path: ") + safe_name(blocker) + " is standing in the way (wait a few seconds and try again, or come from another side)";
+                    return false;
+                }
             }
         }
 

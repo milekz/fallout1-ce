@@ -59,7 +59,7 @@ How the game is run for you:
 - Saving is done by code, the way a careful person does it: at a place seen for the first time, after a quest or a new level, before a doubtful fight or a theft, and every now and then. A few saves are kept (SAVED GAMES). Do not ask the pilot to save as a routine. After a disaster advise load_game; when the latest save leads straight back into the same trouble, load_game with back=1 takes an older one.
 - When many actions in a row bring no progress, a stronger model is consulted once. Its advice then appears as A STRONGER MODEL WAS CONSULTED: build on it instead of returning to what was failing.
 - Getting stronger: experience comes from quests and from fights that cost nothing, and a weak character dies on the road. EASY FIGHTS HERE lists opponents on this map that the safety check rates as all but riskless, with the experience they give: take every one of them with request_fight before leaving the map (code fights weak enemies hand to hand to save ammunition, and searches the bodies). An older lesson that says to avoid such creatures was written without these numbers: the list wins. Never start a fight the check doubts just for the experience. In every town take every quest you can find and finish each one that is possible at your level before moving on; ask people for work and follow their leads. Explore a town fully: every map of it, every area, every person with a name, every container that is not somebody's shop stock (TOWN CHECKLIST shows what is left). Leave something undone only when it is too dangerous for now or truly out of reach, and put it in notes to come back to. Do not start a long journey while that list is long.
-- Loot: what belongs to nobody is yours, and everything has a use or a price. THINGS TO TAKE HERE lists what this map still holds: containers with something inside, things lying on the ground, bodies not searched. Take all of it before leaving the map, in caves and ruins as much as in towns: search for containers and bodies, pick_up for things on the ground, use_skill lockpick on a locked container first. Keep weapons, ammunition, stimpaks, armor, books, tools and anything a quest may want; sell the rest to a trader. A container in somebody's home or shop may have an owner. The sign: a search takes nothing although things are inside, or somebody says to leave their things alone. Such a container is never touched again, whatever it holds and whether or not the place is a shop: a second try makes the owner attack, and the whole town with them. Code drops it from the list and refuses further tries. Mind the weight carried.
+- Loot: what belongs to nobody is yours, and everything has a use or a price. THINGS TO TAKE HERE lists what this map still holds: containers with something inside, things lying on the ground, bodies not searched. Take all of it before leaving the map, in caves and ruins as much as in towns: search for containers and bodies, pick_up for things on the ground. Locks are picked only where nobody lives (a cave, a ruin, an abandoned vault): in a town a locked door or box belongs to somebody, picking it is a crime, and the guards who answer it kill in one shot. Code refuses a lockpick with townspeople near and leaves locked things in towns off the list. If anybody tells the character to keep its hands off something, that thing is never touched again. Keep weapons, ammunition, stimpaks, armor, books, tools and anything a quest may want; sell the rest to a trader. A container in somebody's home or shop may have an owner. The sign: a search takes nothing although things are inside, or somebody says to leave their things alone. Such a container is never touched again, whatever it holds and whether or not the place is a shop: a second try makes the owner attack, and the whole town with them. Code drops it from the list and refuses further tries. Mind the weight carried.
 - The road: random encounters cannot be refused and the safety check does not apply to them. NOT FIT FOR THE ROAD lists what is missing (stimpaks, ammunition, health); fix it in town before travelling. travel_to refuses once when the character is not fit; asking again accepts the risk. In a fight that is going badly code runs for the nearest way off the map on its own.
 - Game time matters: healing and travel cost hours and days, and the water deadline is counted in days.
 - Some towns do not allow drawn weapons: have the pilot holster the weapon before entering or talking to guards.
@@ -106,6 +106,10 @@ WORDS = {
         "note_strategist": "[STRATEG] ", "note_pilot": "[POSTAC] ",
     },
 }
+
+# What people say when the character has its hands on something of theirs.
+HANDS_OFF = ("take your hands off", "hands off", "do not take", "don't take", "not yours", "get away from", "leave that alone", "leave it alone",
+             "don't touch", "do not touch", "stop that", "thief", "stealing", "you will pay for that")
 
 # Effects that count as getting somewhere (see Run.settle).
 PROGRESS_MARKS = ("XP +", "LEVEL UP", "NEW QUEST", "QUEST DONE", "gained ", "game flag ")
@@ -548,12 +552,24 @@ class Run:
             return None
         place = place_key(obs["map"]["file"], obs["map"].get("level", 0))
         gone = self.state["out_of_reach"] + self.state["owned"]
+        lived_in = tools.settlement(obs)
+        open_ways = tools.reachable_areas(obs)
+        any_ways = tools.reachable_areas(obs, through_locked=True)
         found = []
         for obj in obs.get("objects", []):
             if "%s|%s" % (place, obj.get("tile")) in gone:
                 continue
+            area = obj.get("area")
+            if area and any_ways is not None and area not in any_ways:
+                continue  # walled in: no door leads there
+            if area and open_ways is not None and area not in open_ways and lived_in:
+                continue  # behind somebody's locked door
             where = "%d hexes %s" % (obj["dist"], obj.get("dir", "?"))
+            if area and open_ways is not None and area not in open_ways:
+                where += ", behind a locked door"
             if obj.get("kind") == "container" and obj.get("items"):
+                if obj.get("locked") and lived_in:
+                    continue  # somebody's lock
                 if obj.get("locked"):
                     found.append((obj["dist"], "#%d %s, LOCKED, %d item(s) inside: use_skill lockpick, then search (%s)" % (obj["id"], obj["name"], obj["items"], where)))
                 else:
@@ -839,6 +855,14 @@ class Run:
             return
         # A lesson from a fight is about those enemies; any other one is about
         # the place, and general.
+        if not self.fight_report_topics:
+            # Outside a fight report one lesson now and then is plenty: a
+            # stream of them pushes the ones that matter out of memory.
+            gap = int((self.cfg.get("lessons") or {}).get("min_gap_steps", 8))
+            if self.state["step"] - self.state.get("lesson_step", -99) < gap:
+                return
+            texts = texts[:1]
+            self.state["lesson_step"] = self.state["step"]
         topics = list(self.fight_report_topics) if self.fight_report_topics else ["general"]
         if obs.get("in_game"):
             topics += [obs["map"].get("town", ""), obs["map"].get("name", "")]
@@ -996,6 +1020,11 @@ class Run:
                 self.hud_changed(event)
         # The game's own word about a save made by code belongs to no action.
         messages = [message for message in inbox["messages"] if not message.startswith("Quick save game")]
+        # "Hands off" often comes a moment after the deed: it is about the
+        # thing touched last.
+        aimed = getattr(self, "last_aimed", None)
+        if aimed is not None and any(phrase in message.lower() for message in messages for phrase in HANDS_OFF):
+            self.hands_off(aimed[0], aimed[1], " / ".join(messages))
 
         # Getting somewhere: something gained or changed for good, a place or
         # a line of a conversation met for the first time in this game.
@@ -1089,19 +1118,76 @@ class Run:
             return "advice is %d actions old" % (self.state["step"] - self.state["advice_step"])
         return None
 
-    def owned_container(self, call, obs):
-        """For a search of a container with something inside: (key, object),
-        the key being what the container is remembered by. Otherwise None."""
-        if call["name"] != "search" or not obs.get("in_game") or obs["mode"] != "map":
+    def aimed_at(self, call, obs):
+        """The thing (not a person) an action has its hands on: (key, object),
+        the key being what the thing is remembered by. Otherwise None."""
+        if call["name"] not in ("search", "use", "use_skill", "pick_up") or not obs.get("in_game") or obs["mode"] != "map":
             return None
         try:
             wanted = int(call["args"].get("id"))
         except (TypeError, ValueError):
             return None
-        thing = next((obj for obj in obs.get("objects", []) if obj["id"] == wanted and obj.get("kind") == "container" and obj.get("items")), None)
+        thing = next((obj for obj in obs.get("objects", []) if obj["id"] == wanted), None)
         if thing is None:
             return None
         return "%s|%s" % (place_key(obs["map"]["file"], obs["map"].get("level", 0)), thing.get("tile")), thing
+
+    def owned_container(self, call, obs):
+        """For a search of a container with something inside: (key, object)."""
+        aimed = self.aimed_at(call, obs)
+        if aimed is None or call["name"] != "search" or aimed[1].get("kind") != "container" or not aimed[1].get("items"):
+            return None
+        return aimed
+
+    def crime(self, call, obs):
+        """Why code will not do this, or None. Picking a lock where people
+        live and can see it gets the character killed."""
+        settings = self.cfg.get("crime_guard") or {}
+        if not settings.get("enabled", True) or call["name"] != "use_skill" or str(call["args"].get("skill", "")).lower() != "lockpick":
+            return None
+        aimed = self.aimed_at(call, obs)
+        if aimed is None or not tools.settlement(obs):
+            return None
+        radius = int(settings.get("radius", 14))
+        thing = aimed[1]
+        near = sorted((critter for critter in obs.get("critters", [])
+                       if critter.get("can_talk") and not critter.get("hostile") and not critter.get("dead") and not critter.get("party_member")
+                       and (critter["dist"] <= radius or critter.get("area") == thing.get("area"))), key=lambda critter: critter["dist"])
+        if not near:
+            return None
+        return ("REFUSED BY CODE: picking the lock of #%d %s with %s %d hexes away is a crime here. The owner attacks, the guards join, and they kill "
+                "in one shot. Leave it. (Locks are for places where nobody lives.)" % (thing["id"], thing["name"], near[0]["name"], near[0]["dist"]))
+
+    def hands_off(self, key, thing, text):
+        """Somebody said to leave the thing alone: it is never touched again."""
+        if key in self.state["owned"]:
+            return
+        self.state["owned"] = (self.state["owned"] + [key])[-300:]
+        self.log("  (#%d %s ma wlasciciela - skreslone, kolejne proby beda odrzucane)" % (thing["id"], thing["name"]), "dim")
+        self.journal.record({"type": "owned", "step": self.state["step"], "thing": thing.get("name"), "said": text[:200]})
+
+    def death_report(self, obs):
+        """Everything needed to see why the character died, in one file."""
+        path = os.path.join(self.run_dir, "death-step-%d.txt" % self.state["step"])
+        lines = ["THE CHARACTER DIED at decision %d." % self.state["step"], ""]
+        newest = self.saves.newest()
+        if newest:
+            lines.append("Latest save: decision %d (%d before the death), %s, made because: %s" % (
+                newest["step"], self.state["step"] - newest["step"], newest.get("where", "?"), newest.get("why", "?")))
+        lines += ["Last advice (%s, at decision %d): %s" % (self.state.get("advice_role", "strategist"), self.state["advice_step"], self.state["advice"]), "",
+                  "THE LAST ACTIONS (oldest first):"]
+        for entry in self.state["history"][-14:]:
+            lines.append("  %d [%s] %s -> %s" % (entry["step"], entry["mode"], entry["action"], entry["result"]))
+            for effect in entry.get("effects") or []:
+                lines.append("        effect: " + effect)
+            for message in entry.get("messages") or []:
+                lines.append("        game: " + message)
+        try:
+            with open(path, "w") as stream:
+                stream.write("\n".join(lines) + "\n")
+        except OSError:
+            return None
+        return path
 
     def search_body(self, body_id):
         """Walks up to a body and takes what it carries: (ok, text)."""
@@ -1138,6 +1224,16 @@ class Run:
         obs = self.observe()
         self.last_obs = obs
         effects = self.settle(obs)
+        if "YOU DIED" in effects and self.cfg.get("stop_on_death", True):
+            # A death is looked into before anything else happens.
+            report = self.death_report(obs)
+            self.log("\nSMIERC POSTACI - gra zatrzymana do analizy. Raport: %s" % (report or "(nie zapisano)"), "red")
+            self.journal.record({"type": "death", "step": self.state["step"], "report": report})
+            self.was_fighting = False
+            self.fight = None
+            self.stop_reason = "smierc postaci - zatrzymano do analizy (wznowienie wczyta ostatni zapis)"
+            self.prev_obs = obs
+            return
         self.spend_skill_points(obs)
 
         fighting = bool(obs.get("in_game") and obs["combat"].get("active"))
@@ -1270,10 +1366,15 @@ class Run:
         ctx = {"bridge": self.bridge, "obs": obs, "cfg": merge(self.cfg, self.cfg["combat"]), "world": self.world, "log": lambda text: self.log(text, "red"),
                "saves": self.saves, "state": self.state}
         guarded = self.owned_container(call, obs)
-        if guarded is not None and guarded[0] in self.state["owned"]:
+        aimed = self.aimed_at(call, obs)
+        crime = self.crime(call, obs)
+        self.last_aimed = aimed
+        if aimed is not None and aimed[0] in self.state["owned"]:
             # Its owner has already said no: a further try starts a fight.
             outcome = tools.Outcome(False, "REFUSED BY CODE: #%d %s has an owner who will not have it touched. Trying again makes them attack, and the whole "
-                                           "town with them. Leave it for good and go on with something else." % (guarded[1]["id"], guarded[1]["name"]))
+                                           "town with them. Leave it for good and go on with something else." % (aimed[1]["id"], aimed[1]["name"]))
+        elif crime is not None:
+            outcome = tools.Outcome(False, crime)
         else:
             try:
                 outcome = tools.execute(call["name"], call["args"], ctx)
@@ -1285,10 +1386,12 @@ class Run:
                 player = obs["player"]
                 if player.get("carry_weight", 0) < player.get("carry_max", 10 ** 6) * 0.95:
                     # Things inside and nothing taken: somebody is watching it.
-                    self.state["owned"] = (self.state["owned"] + [guarded[0]])[-300:]
+                    self.hands_off(guarded[0], guarded[1], outcome.text)
                     outcome.text += (" NOTHING WAS TAKEN: this container has an owner who will not allow it. Leave it alone for good - "
                                      "another try makes them attack, and the whole town with them.")
-                    self.log("  (pojemnik #%d ma wlasciciela - skreslony z listy, kolejne proby beda odrzucane)" % guarded[1]["id"], "dim")
+            if aimed is not None and any(phrase in outcome.text.lower() for phrase in HANDS_OFF):
+                self.hands_off(aimed[0], aimed[1], outcome.text)
+                outcome.text += " SOMEBODY SAID HANDS OFF: never touch #%d %s again - the next try makes them attack." % (aimed[1]["id"], aimed[1]["name"])
         self.log("  wynik: " + outcome.text, None if outcome.ok else "red")
         self.pilot_show(more="= " + outcome.text[:400])
 
