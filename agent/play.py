@@ -130,6 +130,8 @@ class Run:
             import switch
             switch.write_roles(self.roles_path, chosen)
         self.pool = llm.Pool(args.config, self.roles_path, api_key)
+        llm.on_wait = self.model_waits
+        self.waiting_since = None
         self.language = self.cfg.get("language", "Polish")
 
         knowledge_dir = os.path.join(HERE, "knowledge")
@@ -176,6 +178,13 @@ class Run:
     @property
     def pilot(self):
         return self.pool.get("pilot")
+
+    def model_waits(self, model, error, waited):
+        """A model cannot be reached: say so once, then once a minute."""
+        now = time.time()
+        if self.waiting_since is None or now - self.waiting_since >= 60 or waited < 3:
+            self.waiting_since = now
+            self.log("CZEKAM NA MODEL %s (%.0f s): %s" % (model.model, waited, str(error)[:160]), "red")
 
     def check_models(self):
         """Picks up a change of models made while the game is running."""

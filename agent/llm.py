@@ -23,6 +23,14 @@ class ModelError(Exception):
     pass
 
 
+# How long a model call keeps trying when the network or the service is down.
+# The game is frozen meanwhile, so waiting costs nothing but time.
+PATIENCE_SECONDS = 1800
+
+# Set by the program to hear about waiting: on_wait(model, error, seconds_so_far).
+on_wait = None
+
+
 class Reply:
     def __init__(self):
         self.text = ""
@@ -84,7 +92,10 @@ class Model:
         self.check_budget()
         started = time.time()
         last_error = None
-        for attempt in range(5):
+        patience = float(self.cfg.get("patience_seconds", PATIENCE_SECONDS))
+        attempt = 0
+        while True:
+            attempt += 1
             try:
                 if self.api == "anthropic":
                     reply = self._anthropic(system, user, tools, force_tool, images)
@@ -105,11 +116,17 @@ class Model:
                 if exc.code in (400, 401, 402, 403, 404):
                     raise ModelError("%s: %s" % (self.model, last_error))
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                time.sleep(min(60.0, float(retry_after) if retry_after and retry_after.isdigit() else 2.0 * (attempt + 1)))
+                pause = min(60.0, float(retry_after) if retry_after and retry_after.isdigit() else 2.0 * attempt)
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as exc:
                 last_error = repr(exc)
-                time.sleep(2.0 * (attempt + 1))
-        raise ModelError("%s: giving up after retries: %s" % (self.model, last_error))
+                pause = min(30.0, 2.0 * attempt)
+            # Rate limits, a busy service, no network: wait and try again.
+            waited = time.time() - started
+            if waited + pause > patience:
+                raise ModelError("%s: giving up after %.0f s of retries: %s" % (self.model, waited, last_error))
+            if on_wait is not None:
+                on_wait(self, last_error, waited)
+            time.sleep(pause)
 
     # ----- OpenAI chat completions (streamed, so long answers do not time out)
 
