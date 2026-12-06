@@ -588,6 +588,15 @@ class Run:
                 found.append((critter["dist"], "#%d body of %s, %d item(s): search (%d hexes %s)" % (critter["id"], critter["name"], critter["items"], critter["dist"], critter.get("dir", "?"))))
         if not found:
             return None
+        player = obs["player"]
+        weight, most = player.get("carry_weight", 0), player.get("carry_max", 0)
+        if most and weight >= most * 0.93:
+            # A full bag takes nothing more: say so instead of offering loot.
+            heavy = sorted((item for item in player.get("inventory", []) if not item.get("equipped")),
+                           key=lambda item: -item.get("weight", 0) * item.get("qty", 1))[:5]
+            return ("YOU CARRY ALL YOU CAN (%d of %d lbs): nothing more can be picked up or taken from a container until the load is lighter. "
+                    "Sell what is not needed to a trader, hand heavy things to a companion (give_item), or leave the rest of this map's loot for later. "
+                    "Heaviest in the bag: %s." % (weight, most, ", ".join("%dx %s (%d lbs)" % (item.get("qty", 1), item["name"], item.get("weight", 0) * item.get("qty", 1)) for item in heavy)))
         found.sort()
         limit = int((self.cfg.get("loot_list") or {}).get("shown", 12))
         lines = ["  " + text for _dist, text in found[:limit]]
