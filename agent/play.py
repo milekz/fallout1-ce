@@ -131,7 +131,7 @@ class Run:
             switch.write_roles(self.roles_path, chosen)
         self.pool = llm.Pool(args.config, self.roles_path, api_key)
         llm.on_wait = self.model_waits
-        self.waiting_since = None
+        self.wait_logged = None  # seconds waited when the log last said so
         self.language = self.cfg.get("language", "Polish")
 
         knowledge_dir = os.path.join(HERE, "knowledge")
@@ -180,11 +180,26 @@ class Run:
         return self.pool.get("pilot")
 
     def model_waits(self, model, error, waited):
-        """A model cannot be reached: say so once, then once a minute."""
-        now = time.time()
-        if self.waiting_since is None or now - self.waiting_since >= 60 or waited < 3:
-            self.waiting_since = now
-            self.log("CZEKAM NA MODEL %s (%.0f s): %s" % (model.model, waited, str(error)[:160]), "red")
+        """A model cannot be reached. Says so in the log (at once, then every
+        minute, later every ten), and ends the wait when the role has been
+        given to another model in the meantime."""
+        every = 60 if waited < 600 else 600
+        if self.wait_logged is None or waited < self.wait_logged or waited - self.wait_logged >= every:
+            self.wait_logged = waited
+            self.log("CZEKAM NA MODEL %s (juz %.0f s): %s" % (model.model, waited, str(error)[:160]), "red")
+            if waited >= 60:
+                self.log("  gra stoi w miejscu; mozna przelaczyc model: %s" % os.path.join(ROOT, "switch-model.sh"), "dim")
+        self.check_models()
+        return self.pool.get(model.role) is not model
+
+    def ask(self, role, *args, **kwargs):
+        """A question to whoever plays `role`. If that model cannot be reached
+        and the role is switched while waiting, the new model gets it."""
+        while True:
+            try:
+                return self.pool.get(role).chat(*args, **kwargs)
+            except llm.ModelChanged:
+                self.wait_logged = None
 
     def check_models(self):
         """Picks up a change of models made while the game is running."""
@@ -330,7 +345,7 @@ class Run:
         system = STRATEGIST_SYSTEM.replace("LANGUAGE", self.language)
         user = (self.context_text(obs, for_pilot=False) + "\n\nWhy you are asked now: " + reason
                 + "\n\nAnswer with the JSON object only; write its texts in %s." % self.language)
-        reply = self.strategist.chat(system, user, json_mode=True, images=self.frame("strategist"))
+        reply = self.ask("strategist", system, user, json_mode=True, images=self.frame("strategist"))
         data = llm.extract_json(reply.text) or {}
         advice = str(data.get("advice") or reply.text.strip()[:600] or "").strip()
         if not advice:
@@ -338,7 +353,7 @@ class Run:
             # once more, briefly; failing that, the previous advice stands.
             self.log("STRATEG (%s, %.1fs): pusta odpowiedz (zakonczenie: %s, %d tokenow) - pytam ponownie" % (
                 self.strategist.model, reply.seconds, reply.finish, reply.tokens_out), "cyan")
-            reply = self.strategist.chat(system, user + "\nBe brief: decide quickly and keep every text short.", json_mode=True)
+            reply = self.ask("strategist", system, user + "\nBe brief: decide quickly and keep every text short.", json_mode=True)
             data = llm.extract_json(reply.text) or {}
             advice = str(data.get("advice") or reply.text.strip()[:600] or "").strip()
         if not advice:
@@ -371,7 +386,7 @@ class Run:
         tool_list = tools.tools_for(obs, self.cfg["combat"]["played_by"] == "model")
         reply = None
         for attempt in range(2):
-            reply = self.pilot.chat(system, user if attempt == 0 else user + "\n\nYou must call exactly one tool now.", tools=tool_list, force_tool=True, images=self.frame("pilot"))
+            reply = self.ask("pilot", system, user if attempt == 0 else user + "\n\nYou must call exactly one tool now.", tools=tool_list, force_tool=True, images=self.frame("pilot"))
             if reply.tool_calls:
                 break
         thought = (reply.text or reply.reasoning or "").strip().replace("\n", " ")[:400]

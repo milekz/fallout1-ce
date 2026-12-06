@@ -8,6 +8,7 @@ Tools are described once, in the OpenAI function format, and translated for
 the Anthropic format. Every call is accounted against the model's budget.
 """
 
+import http.client
 import json
 import os
 import time
@@ -23,11 +24,23 @@ class ModelError(Exception):
     pass
 
 
-# How long a model call keeps trying when the network or the service is down.
-# The game is frozen meanwhile, so waiting costs nothing but time.
-PATIENCE_SECONDS = 1800
+class ModelChanged(Exception):
+    """Raised out of a wait when the program says the question should go to
+    another model (the role was switched while this one could not be reached)."""
+
+
+# How long a model call keeps trying when the network or the service is down:
+# 0 means for as long as it takes. The game is frozen meanwhile, so waiting
+# costs nothing but time. A model entry may set its own "patience_seconds".
+PATIENCE_SECONDS = 0
+
+# A streamed answer arrives in a steady flow (the longest silence measured
+# with the models in use is under two seconds). Silence this long means the
+# connection is dead; the call is then made again. "stall_seconds" per model.
+STALL_SECONDS = 45
 
 # Set by the program to hear about waiting: on_wait(model, error, seconds_so_far).
+# Returning True ends the wait with ModelChanged.
 on_wait = None
 
 
@@ -51,6 +64,7 @@ class Model:
         self.base_url = cfg.get("base_url", "https://inference.verda.com/v1").rstrip("/")
         self.api_key = api_key
         self.max_tokens = int(cfg.get("max_tokens", 8192))
+        self.stall_seconds = float(cfg.get("stall_seconds", STALL_SECONDS))
         self.reasoning_effort = cfg.get("reasoning_effort")
         self.price_in = float(cfg.get("usd_per_mtok_in", 0.0))
         self.price_out = float(cfg.get("usd_per_mtok_out", 0.0))
@@ -117,15 +131,16 @@ class Model:
                     raise ModelError("%s: %s" % (self.model, last_error))
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None
                 pause = min(60.0, float(retry_after) if retry_after and retry_after.isdigit() else 2.0 * attempt)
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as exc:
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError, ValueError) as exc:
+                # No network, a dead or broken connection, an answer cut short.
                 last_error = repr(exc)
                 pause = min(30.0, 2.0 * attempt)
             # Rate limits, a busy service, no network: wait and try again.
             waited = time.time() - started
-            if waited + pause > patience:
+            if patience > 0 and waited + pause > patience:
                 raise ModelError("%s: giving up after %.0f s of retries: %s" % (self.model, waited, last_error))
-            if on_wait is not None:
-                on_wait(self, last_error, waited)
+            if on_wait is not None and on_wait(self, last_error, waited):
+                raise ModelChanged(self.model)
             time.sleep(pause)
 
     # ----- OpenAI chat completions (streamed, so long answers do not time out)
@@ -158,13 +173,15 @@ class Model:
                                           "Accept": "text/event-stream"})
         reply = Reply()
         calls = {}
-        with urllib.request.urlopen(request, timeout=300) as response:
+        complete = False
+        with urllib.request.urlopen(request, timeout=self.stall_seconds) as response:
             for raw in response:
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
                 if data == "[DONE]":
+                    complete = True
                     break
                 chunk = json.loads(data)
                 if chunk.get("error"):
@@ -188,6 +205,10 @@ class Model:
                             slot["args"] += function["arguments"]
                     if choice.get("finish_reason"):
                         reply.finish = choice["finish_reason"]
+
+        # A stream that just stops is a lost connection, not an answer.
+        if not complete and reply.finish is None:
+            raise ConnectionError("the answer was cut off after %d characters" % (len(reply.text) + len(reply.reasoning)))
 
         for index in sorted(calls):
             slot = calls[index]

@@ -168,6 +168,8 @@ $ ./play-ai.sh --resume agent/runs/20261206-085515
 
 The program starts the game itself, prints where the log is, and plays. Press Ctrl+C in that terminal to stop: the game is saved (when the character stands on a map and is not fighting) and the run can be continued later with `--resume`. While the models play, the keyboard and mouse in the game window are ignored, the intro movies are skipped, and the game keeps running when its window is not in front.
 
+A weak or lost connection does not end a game. When a model cannot be reached (no network, a busy service, a connection that goes silent, an answer cut off half-way) the player waits and asks again, for as long as it takes; the game stands still meanwhile and the log says `CZEKAM NA MODEL`. The role can be given to another model while it waits (see below). Only errors that waiting cannot fix, such as a wrong key or an unknown model, end the run, and the game is saved first.
+
 | Option | Meaning |
 |---|---|
 | `--steps N` | Stop after N decisions of the pilot. Default: no limit. |
@@ -195,7 +197,7 @@ Every run gets a folder `agent/runs/<date-time>/`:
 | `state.json` | Plan, notes, recent history and counters; what `--resume` continues from. |
 | `game.log` | Output of the game process. |
 
-The log labels are in Polish: `STRATEG` strategist, `POSTAC` pilot, `akcja` action, `wynik` result, `skutki` effects, `WALKA` combat, `bramka walki` the check before a fight, `AWANS` level-up, `ZMIANA MODELU` model change, `BEZPIECZNIK` loop guard, `KONIEC` end. The language the models write in is the `language` setting.
+The log labels are in Polish: `STRATEG` strategist, `POSTAC` pilot, `akcja` action, `wynik` result, `skutki` effects, `WALKA` combat, `bramka walki` the check before a fight, `AWANS` level-up, `ZMIANA MODELU` model change, `CZEKAM NA MODEL` waiting for a model that does not answer, `BEZPIECZNIK` loop guard, `KONIEC` end. The language the models write in is the `language` setting.
 
 What the models learn is kept across runs in `agent/knowledge/`: `bestiary.json` (how fights against each kind of creature went), `world.json` (maps visited and their rooms), `dialogs_seen.json` (what dialog lines turned out to do).
 
@@ -212,7 +214,7 @@ $ ./switch-model.sh swap                     # the two change places
 
 This works while a game is running: the choice is stored in `agent/roles.json`, and the player reads it again before every question to a model. The change is noted in the log. The command answers in Polish (`Kto gra` who plays, `Modele do wyboru` models to choose from) and also accepts the Polish words `strateg`, `postac` and `zamien`. The settings of a model can also be edited in `config.json` during a game, and a new entry under `models` can be used right away.
 
-A model entry needs `model`, `api` and `base_url`. `api` is `openai` for any endpoint that speaks the OpenAI chat completions format with streaming and tool calls, or `anthropic` for the Messages format (written but not tried against a live endpoint). Optional: `max_tokens`, `reasoning_effort`, `forced_tools: false` for models that reject `tool_choice: "required"`, `api_key_file` or `api_key_env` for a key of its own, prices per million tokens (`usd_per_mtok_in`, `usd_per_mtok_out`) and budgets (`budget_usd`, `budget_tokens`). Prices are zero and budgets are off by default, so the log counts tokens but shows no cost.
+A model entry needs `model`, `api` and `base_url`. `api` is `openai` for any endpoint that speaks the OpenAI chat completions format with streaming and tool calls, or `anthropic` for the Messages format (written but not tried against a live endpoint). Optional: `max_tokens`, `reasoning_effort`, `forced_tools: false` for models that reject `tool_choice: "required"`, `api_key_file` or `api_key_env` for a key of its own, `stall_seconds` (how long a streamed answer may stay silent before the call is made again, default 45) and `patience_seconds` (give up after this long without an answer; default 0, never), prices per million tokens (`usd_per_mtok_in`, `usd_per_mtok_out`) and budgets (`budget_usd`, `budget_tokens`). Prices are zero and budgets are off by default, so the log counts tokens but shows no cost.
 
 ### Who does what
 
