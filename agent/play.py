@@ -116,6 +116,10 @@ WORDS = {
 HANDS_OFF = ("take your hands off", "hands off", "do not take", "don't take", "not yours", "get away from", "leave that alone", "leave it alone",
              "don't touch", "do not touch", "stop that", "thief", "stealing", "you will pay for that")
 
+# What people say when it is the hour that is wrong, not the visitor: a shop
+# closed for the night opens again in the morning.
+NOT_NOW = ("business hours", "closed", "come back", "tomorrow", "in the morning", "we open", "open at", "too late", "this hour", "sleep")
+
 # Effects that count as getting somewhere (see Run.settle).
 PROGRESS_MARKS = ("XP +", "LEVEL UP", "NEW QUEST", "QUEST DONE", "gained ", "game flag ")
 
@@ -274,6 +278,7 @@ class Run:
         self.need_strategy = "start"
         self.was_fighting = False
         self.stop_reason = None
+        self.refused = None  # (place|name, name, hour) of somebody a conversation did not start with, until it is judged
 
     # ----- the models (whoever plays the role at this moment)
 
@@ -773,6 +778,9 @@ class Run:
                                and "%s|%s" % (base, critter["name"]) not in self.state["talked"]))
         if strangers:
             lines.append("people here not spoken to yet: " + ", ".join(strangers[:14]))
+        late = [note for key, note in sorted((self.state.get("after_hours") or {}).items()) if key.split("|")[0] == base and key not in self.state["talked"]]
+        if late:
+            lines.append("came at the wrong hour, try again by day (07:00-19:00): " + ", ".join("%s (would not talk at %s)" % (note["name"], note["hour"]) for note in late[:8]))
 
         if not lines:
             return None
@@ -1236,6 +1244,8 @@ class Run:
 
         if self.pending is not None:
             entry = self.pending
+            if getattr(self, "refused", None):
+                self.refusal(entry, messages)
             entry["effects"] = effects
             if messages:
                 entry["messages"] = messages[-8:]
@@ -1277,6 +1287,29 @@ class Run:
         elif self.state["talk"] and obs["mode"] in ("map", "worldmap", "main_menu"):
             self.state["talk"] = []
         return effects
+
+    def refusal(self, entry, messages):
+        """A conversation did not start. At night, or when the person spoke
+        of opening hours, it is the hour that is wrong: nothing is held
+        against them and the models are told to come back by day. Otherwise
+        the second refusal crosses the person off."""
+        key, name, hour = self.refused
+        self.refused = None
+        said = [message for message in messages if any(phrase in message.lower() for phrase in NOT_NOW)]
+        night = hour >= 1900 or hour < 700
+        if said or night:
+            self.state.setdefault("after_hours", {})[key] = {"name": name, "hour": render.clock(hour), "step": self.state["step"]}
+            entry["result"] += " %s is not to be had at this hour (it is %s%s). That is no refusal for good: come back by day; shops keep daytime hours." % (
+                name, render.clock(hour), "; they said: " + said[0][:120] if said else "")
+            self.log("  (%s: zla pora, %s - to nie odmowa na stale, wroc w dzien)" % (name, render.clock(hour)), "dim")
+            return
+        silent = self.state.setdefault("silent", {})
+        silent[key] = silent.get(key, 0) + 1
+        if silent[key] >= 2:
+            if key not in self.state["talked"]:
+                self.state["talked"] = (self.state["talked"] + [key])[-600:]
+            entry["result"] += " %s has now refused twice by day: they have nothing to say and nothing to sell. Cross them off." % name
+            self.log("  (%s: druga odmowa w dzien - skreslony z listy osob do rozmowy)" % name, "dim")
 
     def strategy_reason(self, obs, effects):
         if self.need_strategy:
@@ -1624,17 +1657,15 @@ class Run:
             self.prev_obs = obs
             return
 
-        # Somebody who will not talk is not asked a third time.
+        # Somebody who will not talk is not asked a third time. Whether this
+        # was such a refusal is judged at the next look at the game, when
+        # what the person said is known (see `refusal`).
+        self.refused = None
         if call["name"] == "talk" and not outcome.ok and "did not start" in outcome.text and obs.get("in_game"):
             person = next((critter for critter in obs.get("critters", []) if critter["id"] == call["args"].get("id")), None)
             if person is not None:
-                key = "%s|%s" % (place_key(obs["map"]["file"], obs["map"].get("level", 0)).split("/")[0], person["name"])
-                silent = self.state.setdefault("silent", {})
-                silent[key] = silent.get(key, 0) + 1
-                if silent[key] >= 2:
-                    if key not in self.state["talked"]:
-                        self.state["talked"] = (self.state["talked"] + [key])[-600:]
-                    outcome.text += " %s has now refused twice: they have nothing to say and nothing to sell. Cross them off." % person["name"]
+                self.refused = ("%s|%s" % (place_key(obs["map"]["file"], obs["map"].get("level", 0)).split("/")[0], person["name"]), person["name"],
+                                int(obs["time"].get("hour", 1200)))
 
         # A thing no path leads to is not offered for the taking again.
         if not outcome.ok and call["name"] in ("search", "pick_up", "go_to", "use_skill") and obs.get("in_game") and ("no path" in outcome.text or "could not get to" in outcome.text):
