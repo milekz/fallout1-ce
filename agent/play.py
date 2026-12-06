@@ -109,6 +109,12 @@ PROGRESS_MARKS = ("XP +", "LEVEL UP", "NEW QUEST", "QUEST DONE", "gained ", "gam
 COLORS = {"dim": "\033[2m", "bold": "\033[1m", "cyan": "\033[36m", "green": "\033[32m", "yellow": "\033[33m", "red": "\033[31m", "magenta": "\033[35m", "end": "\033[0m"}
 
 
+def place_key(map_file, level):
+    """One name for a level of a map. The game calls a map X.MAP on the
+    first visit and X.SAV on later ones; both are the same place."""
+    return "%s/%s" % (os.path.splitext(str(map_file))[0].upper(), level)
+
+
 def ascii_only(text):
     return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
 
@@ -221,7 +227,7 @@ class Run:
         # Getting somewhere is counted from here; a run from before this was
         # counted starts with a clean sheet.
         self.state.setdefault("progress_step", self.state["step"])
-        self.state.setdefault("seen_maps", [])
+        self.state["seen_maps"] = sorted(set(place_key(*entry.rsplit("/", 1)) for entry in self.state.get("seen_maps", []) if "/" in entry))
         self.state.setdefault("seen_lines", [])
         if args.advice:
             self.state["human_advice"] = args.advice == "on"
@@ -872,7 +878,7 @@ class Run:
         progress = [effect for effect in effects if effect.startswith(PROGRESS_MARKS)]
         self.milestones = [effect for effect in effects if effect.startswith(("QUEST DONE", "LEVEL UP"))]
         if obs.get("in_game"):
-            place = "%s/%s" % (obs["map"]["file"], obs["map"].get("level", 0))
+            place = place_key(obs["map"]["file"], obs["map"].get("level", 0))
             if place not in self.state["seen_maps"]:
                 self.state["seen_maps"].append(place)
                 progress.append("new place")
