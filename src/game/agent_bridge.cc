@@ -1382,6 +1382,8 @@ void write_item(JsonWriter& w, Object* item, int quantity)
         }
     } else if (type == ITEM_TYPE_ARMOR) {
         w.kint("ac", item_ar_ac(item));
+        w.kint("dr", item_ar_dr(item, DAMAGE_TYPE_NORMAL));
+        w.kint("dt", item_ar_dt(item, DAMAGE_TYPE_NORMAL));
     }
     w.endObject();
 }
@@ -2339,6 +2341,8 @@ void write_barter(JsonWriter& w)
             write_weapon(w, item);
         } else if (type == ITEM_TYPE_ARMOR) {
             w.kint("ac", item_ar_ac(item));
+            w.kint("dr", item_ar_dr(item, DAMAGE_TYPE_NORMAL));
+            w.kint("dt", item_ar_dt(item, DAMAGE_TYPE_NORMAL));
         }
         w.endObject();
     }
@@ -3589,9 +3593,20 @@ void execute_world(const Request& request)
             int hand = intface_is_item_right_hand() != 0 ? 1 : 0;
             if (slot == "left") hand = 0;
             if (slot == "right") hand = 1;
+            Object* wornBefore = type == ITEM_TYPE_ARMOR ? inven_worn(dude) : NULL;
+            if (type == ITEM_TYPE_ARMOR && wornBefore == item) {
+                fail_action("already wearing it");
+                return;
+            }
             if (inven_wield(dude, item, hand) == -1) {
                 fail_action("cannot equip that item");
                 return;
+            }
+            // For the player's character the game changes only the looks
+            // here; what the armor protects from is added by the inventory
+            // screen, which is not in play.
+            if (type == ITEM_TYPE_ARMOR) {
+                adjust_ac(dude, wornBefore, item);
             }
             intface_update_items(false);
             intface_update_ac(false);
@@ -4754,6 +4769,24 @@ void handle_request(const Request& request)
         w.kint("id", id);
         w.kbool("ok", true);
         w.kint("level", stat_pc_get(PC_STAT_LEVEL));
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "debug_kill") {
+        // Testing aid: a critter drops dead where it stands, with no fight
+        // (to stage a body that can be searched).
+        Object* who = request.has("obj") ? object_from_handle(request.num("obj")) : NULL;
+        if (getenv("FALLOUT_AGENT_DEBUG") == NULL || !in_game() || who == NULL || who == obj_dude || FID_TYPE(who->fid) != OBJ_TYPE_CRITTER) {
+            send_error(id, "not available");
+            return;
+        }
+        critter_kill(who, -1, true);
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
         w.endObject();
         net_send(w.s);
         return;

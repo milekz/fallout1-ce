@@ -14,7 +14,7 @@ OPPOSITE = {"N": "S", "NE": "SW", "E": "W", "SE": "NW", "S": "N", "SW": "NE", "W
 CRIT_BONUS = {"eyes": 60, "head": 40, "groin": 30, "arms": 30, "legs": 20, "torso": 0}
 
 # What the combat code remembers within one fight.
-_fight = {"flares": set(), "sidesteps": 0, "swaps": 0, "flee": False, "odds_turn": None, "odds_said": False}
+_fight = {"flares": set(), "sidesteps": 0, "swaps": 0, "flee": False, "good_turns": 0, "odds_turn": None, "odds_said": False}
 
 
 def new_fight():
@@ -22,6 +22,7 @@ def new_fight():
     _fight["sidesteps"] = 0
     _fight["swaps"] = 0        # times the weapon was changed for a better one
     _fight["flee"] = False     # running for the way off the map
+    _fight["good_turns"] = 0   # turns in a row with good odds while running
     _fight["odds_turn"] = None  # the turn in which the odds were last weighed
     _fight["odds_said"] = False
 
@@ -368,12 +369,17 @@ def play_turn(bridge, cfg, log):
                 log("    walka: ocena szans: wygrana %d%%, smierc %d%% (wrogow: %d%s)" % (
                     round(win * 100), round(death * 100), len(hostiles), ", dolaczy zapewne %d" % len(joining) if joining else ""))
             if _fight["flee"]:
-                # Once running, turn round only for a clearly better fight.
-                if win >= float(cfg.get("flee_return_win", 0.7)) and win > death:
+                # Once running, turn round only for a clearly better fight,
+                # and one that looks so two turns in a row: who is counted
+                # changes as enemies drop out of sight and come back.
+                good = win >= float(cfg.get("flee_return_win", 0.7)) and win > death
+                _fight["good_turns"] = _fight["good_turns"] + 1 if good else 0
+                if _fight["good_turns"] >= 2:
                     _fight["flee"] = False
                     log("    walka: szanse sie poprawily (wygrana %d%%, smierc %d%%) - koniec ucieczki" % (round(win * 100), round(death * 100)))
             elif death > win and death >= float(cfg.get("flee_death_chance", 0.5)):
                 _fight["flee"] = True
+                _fight["good_turns"] = 0
                 log("    walka: ucieczka do wyjscia z mapy (wygrana %d%%, smierc %d%%)" % (round(win * 100), round(death * 100)))
                 done.append("the odds were bad (win %d%%, death %d%%): running for the way off the map" % (round(win * 100), round(death * 100)))
 

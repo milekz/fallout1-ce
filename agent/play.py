@@ -25,6 +25,7 @@ sys.path.insert(0, HERE)
 
 import bridge as bridge_module  # noqa: E402
 import combat  # noqa: E402
+import habits  # noqa: E402
 import llm  # noqa: E402
 import medic  # noqa: E402
 import memory  # noqa: E402
@@ -48,6 +49,7 @@ How the game is run for you:
 - The pilot can rest (hours, or until healed) where no enemies are near: it heals but costs game time.
 - Trading: in a conversation the pilot can call barter, then trade(give, take). Caps are pid 41. Sell loot you do not need; buy stimpaks, ammo, better weapons and armor.
 - Levelling is automatic: code spends skill points and picks perks by a plan made before the game.
+- Habits done by code: the best armor the character carries is put on; after a fight that was won the best weapon goes back in hand and is reloaded, and the bodies nearby are searched. So a weapon is drawn after every fight: in a town that does not allow drawn weapons have the pilot holster it again.
 - Books that teach a skill (Big Book of Science, Dean's Electronics, First Aid Book, Scout Handbook, Guns and Bullets) are read by code as soon as the character has them: each raises its skill for good and costs a few hours. Never sell one unread; one that is still in the inventory afterwards has nothing left to teach and may be sold. They are worth buying when there is money to spare.
 - Health between fights is looked after by code: it uses the First Aid and Doctor skills (free, a little game time), takes an antidote when poisoned and RadAway when irradiated, and patches up companions. Stimpaks outside a fight, resting, and Rad-X before a radioactive place are your call.
 - A new game starts with a character: take one of the three ready-made ones, or have the pilot build your own with create_character (seven stats adding up to 40, three tag skills, up to two traits). Build for the whole game: enough Intelligence for dialog and skill points, Agility for action points.
@@ -1038,6 +1040,34 @@ class Run:
             return "advice is %d actions old" % (self.state["step"] - self.state["advice_step"])
         return None
 
+    def search_body(self, body_id):
+        """Walks up to a body and takes what it carries: (ok, text)."""
+        ctx = {"bridge": self.bridge, "obs": self.bridge.observe(), "cfg": merge(self.cfg, self.cfg["combat"]), "world": self.world,
+               "log": lambda text: self.log(text, "red"), "saves": self.saves, "state": self.state}
+        try:
+            outcome = tools.execute("search", {"id": body_id}, ctx)
+        except bridge_module.BridgeError:
+            raise
+        except Exception as exc:
+            return False, "FAILED: %s" % exc
+        return outcome.ok, outcome.text
+
+    def housekeeping(self, obs, what, done):
+        """Notes something code did on its own between the models' decisions
+        and looks at the game again. Returns the fresh observation."""
+        if not done:
+            return obs
+        text = "; ".join(done)
+        self.log("NAWYKI (%s): %s" % (what, text), "green")
+        self.state["history"].append({"step": self.state["step"], "mode": "map", "action": "(code) %s" % what, "result": text[:500], "effects": [], "ok": True})
+        self.state["history"] = self.state["history"][-40:]
+        self.journal.record({"type": "habits", "step": self.state["step"], "what": what, "done": done})
+        self.pilot_show(["(%s) %s" % (self.words("code"), line) for line in done])
+        fresh = self.observe()
+        self.last_obs = fresh
+        self.bridge.drain()
+        return fresh
+
     # ----- one step
 
     def step(self):
@@ -1062,6 +1092,9 @@ class Run:
                 self.need_strategy = "combat is over: draw conclusions"
             else:
                 self.log("  (walka bez strat - strateg nie jest pytany)", "dim")
+            # What a player does next without thinking: weapon, bodies.
+            obs = self.housekeeping(obs, "after the fight", habits.after_fight(
+                self.bridge, obs, self.cfg, self.search_body, lambda text: self.log(text, "green")))
         self.was_fighting = fighting
 
         # Health between fights is looked after by code.
@@ -1076,6 +1109,10 @@ class Run:
                 obs = self.observe()
                 self.last_obs = obs
                 self.bridge.drain()
+
+        # The best armor carried is the one worn.
+        if not fighting:
+            obs = self.housekeeping(obs, "armor", habits.dress(self.bridge, obs, self.cfg, lambda text: self.log(text, "green")))
 
         # Books that teach a skill are read as soon as they are in the bag.
         if not fighting and obs.get("in_game") and obs["mode"] == "map":
