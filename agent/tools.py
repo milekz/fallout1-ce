@@ -3,6 +3,38 @@
 import combat
 
 PREMADE = ["Max Stone", "Natalia", "Albert"]
+SPECIAL = ["ST", "PE", "EN", "CH", "IN", "AG", "LK"]
+SKILLS = ["small_guns", "big_guns", "energy_weapons", "unarmed", "melee_weapons", "throwing", "first_aid", "doctor", "sneak",
+          "lockpick", "steal", "traps", "science", "repair", "speech", "barter", "gambling", "outdoorsman"]
+TRAITS = {
+    "Fast Metabolism": "heals faster, resists poison and radiation worse",
+    "Bruiser": "+2 Strength, 2 action points fewer",
+    "Small Frame": "+1 Agility, carries less",
+    "One Hander": "better with one-handed weapons, worse with two-handed ones",
+    "Finesse": "more critical hits, less damage per hit",
+    "Kamikaze": "acts earlier in a fight, no natural armor class",
+    "Heavy Handed": "more melee damage, weaker critical hits",
+    "Fast Shot": "ranged attacks cost 1 action point less, no aimed shots",
+    "Bloody Mess": "cosmetic only",
+    "Jinxed": "everybody, you included, fails critically more often",
+    "Good Natured": "better First Aid, Doctor, Speech and Barter, worse combat skills",
+    "Chem Reliant": "addicted more easily, recovers sooner",
+    "Chem Resistant": "addicted half as often, drugs last half as long",
+    "Night Person": "sharper at night, duller by day",
+    "Skilled": "more skill points per level, a perk only every fourth level",
+    "Gifted": "+1 to all seven stats, fewer skill points",
+}
+# What a line that gives the order says, and what a line says that opens the
+# part of the conversation where that order is found.
+DISTANCE_MENU = ["formation", "tactic", "distance", "how you fight", "change how"]
+ORDERS = {
+    "leave": {"say": ["you can leave", "part ways", "you can go now", "leave!", "go your own way", "don't need you"], "menu": []},
+    "stay_close": {"say": ["stay close", "close to me"], "menu": DISTANCE_MENU},
+    "medium_distance": {"say": ["moderate distance", "moderate", "medium"], "menu": DISTANCE_MENU},
+    "keep_distance": {"say": ["longer range", "move out", "farther", "further away", "far"], "menu": DISTANCE_MENU},
+    "draw_best_weapon": {"say": ["best weapon", "draw your"], "menu": []},
+    "put_weapons_away": {"say": ["weapons away", "put away", "holster"], "menu": []},
+}
 
 
 def _tool(name, description, properties=None, required=None):
@@ -33,6 +65,8 @@ MAP_TOOLS = [
     _tool("examine", "Look closely at an object or person and read its description. Costs no time.", {"id": ID}, ["id"]),
     _tool("steal", "Pick a person's pockets: code walks up from behind when it can (from the front the risk is higher) and opens their pockets; then you see what they carry and the risk for each item. Getting caught usually starts a fight, so save first.",
           {"id": ID}, ["id"]),
+    _tool("order_companion", "Give one of YOUR COMPANIONS an order; code finds the right lines in the conversation with it. In this game companions cannot be told to wait: they follow until told to leave. Not every companion knows every order.",
+          {"id": ID, "order": {"type": "string", "enum": sorted(ORDERS)}}, ["id", "order"]),
     _tool("give_item", "Hand an item from your inventory to one of YOUR COMPANIONS (a weapon, ammo, stimpaks, things to carry). Always works.",
           {"id": ID, "pid": PID, "qty": {"type": "integer"}}, ["id", "pid"]),
     _tool("take_item", "Take an item back from one of YOUR COMPANIONS (pid from what it carries). Always works.",
@@ -106,6 +140,16 @@ MENU_TOOLS = [
 
 SELECT_TOOLS = [
     _tool("take_character", "Start the game with one of the three ready-made characters.", {"name": {"type": "string", "enum": PREMADE}}, ["name"]),
+    _tool("create_character", "Start the game with a character of your own design. Rules: the seven stats (each 1 to 10) must add up to exactly 40; exactly three tag skills (they start 20% higher and grow twice as fast); at most two traits. "
+          "Stats: ST strength (melee damage, carry weight), PE perception (ranged accuracy), EN endurance (hit points), CH charisma, IN intelligence (skill points per level, dialog options need 4 or more), AG agility (action points), LK luck (critical hits). "
+          "Traits: " + "; ".join("%s = %s" % pair for pair in TRAITS.items()) + ".",
+          {"name": {"type": "string", "description": "Up to 32 letters."},
+           "special": {"type": "object", "properties": dict((key, {"type": "integer"}) for key in SPECIAL), "required": SPECIAL},
+           "tag_skills": {"type": "array", "items": {"type": "string", "enum": SKILLS}, "description": "Exactly three."},
+           "traits": {"type": "array", "items": {"type": "string", "enum": list(TRAITS)}, "description": "None, one or two."},
+           "gender": {"type": "string", "enum": ["male", "female"]},
+           "age": {"type": "integer", "description": "16 to 35."}},
+          ["name", "special", "tag_skills"]),
 ]
 
 BOX_TOOLS = [
@@ -142,6 +186,14 @@ def tools_for(obs, combat_by_model=False):
     if mode == "message_box":
         return BOX_TOOLS + OTHER_TOOLS
     return OTHER_TOOLS
+
+
+def show_ms(cfg, what):
+    """How long to let the person watching see `what` happen (0 = no pause)."""
+    watch = cfg.get("watch") or {}
+    if not watch.get("enabled", True):
+        return 0
+    return max(0, int(watch.get(what, 0)))
 
 
 class Outcome:
@@ -290,7 +342,7 @@ def execute(name, args, ctx):
             give, take = encode(args.get("give")), encode(args.get("take"))
         except (TypeError, ValueError):
             return Outcome(False, "FAILED: give and take must be lists of {pid, qty}")
-        answer = bridge.call("barter_offer", give=give, take=take)
+        answer = bridge.call("barter_offer", give=give, take=take, show_ms=show_ms(cfg, "trade_ms") or None)
         if not answer.get("ok"):
             return Outcome(False, "TRADE REFUSED: " + answer.get("error", "?"))
         info = answer.get("info") or {}
@@ -298,6 +350,12 @@ def execute(name, args, ctx):
 
     if name == "steal":
         return open_pockets(ctx, need_int("id"))
+
+    if name == "order_companion":
+        return order_companion(ctx, need_int("id"), str(args.get("order", "")))
+
+    if name == "create_character":
+        return create_character(ctx, args)
 
     if name in ("give_item", "take_item"):
         return companion_transfer(ctx, need_int("id"), need_int("pid"), need_int("qty"), name == "give_item")
@@ -343,7 +401,7 @@ def execute(name, args, ctx):
         option = need_int("option")
         if option is None:
             return Outcome(False, "FAILED: option number is required")
-        return call("say", option=option)
+        return call("say", option=option, show_ms=show_ms(cfg, "dialog_ms") or None)
 
     if name == "travel_to":
         if args.get("town"):
@@ -501,7 +559,7 @@ def steal_move(ctx, pid, qty, planting):
         return Outcome(False, "FAILED: no item with pid %s in %s" % (pid, "YOUR ITEMS" if planting else "THEIR ITEMS"))
     amount = item["qty"] if not qty or qty < 1 else min(qty, item["qty"])
 
-    answer = bridge.call("steal_plant" if planting else "steal_take", pid=pid, qty=amount)
+    answer = bridge.call("steal_plant" if planting else "steal_take", pid=pid, qty=amount, show_ms=show_ms(ctx.get("cfg") or {}, "steal_ms") or None)
     if not answer.get("ok"):
         return Outcome(False, "FAILED: " + answer.get("error", "?"))
     info = answer.get("info") or {}
@@ -539,6 +597,149 @@ def companion_transfer(ctx, target_id, pid, qty, giving):
     if outcome.ok:
         outcome.text = outcome.text.replace("planted", "gave %s" % person["name"]).replace("stole", "took from %s" % person["name"]).replace(" unnoticed", "")
     return outcome
+
+
+def check_character(spec):
+    """Why a character design cannot be built, or None. Returns the cleaned
+    design as the second value."""
+    special = spec.get("special")
+    if not isinstance(special, dict):
+        return "special must give the seven stats: " + ", ".join(SPECIAL), None
+    values = {}
+    lookup = dict((str(key).upper()[:2], value) for key, value in special.items())
+    for key in SPECIAL:
+        try:
+            values[key] = int(lookup[key])
+        except (KeyError, TypeError, ValueError):
+            return "special lacks %s" % key, None
+        if not 1 <= values[key] <= 10:
+            return "%s must be between 1 and 10" % key, None
+    if sum(values.values()) != 40:
+        return "the seven stats must add up to exactly 40; these add up to %d" % sum(values.values()), None
+
+    tags = [str(tag).strip().lower().replace(" ", "_") for tag in spec.get("tag_skills") or []]
+    if len(tags) != 3 or len(set(tags)) != 3 or any(tag not in SKILLS for tag in tags):
+        return "tag_skills must be three different skills out of: " + ", ".join(SKILLS), None
+
+    traits = []
+    for trait in spec.get("traits") or []:
+        wanted = "".join(ch for ch in str(trait).lower() if ch.isalnum())
+        match = next((name for name in TRAITS if "".join(ch for ch in name.lower() if ch.isalnum()) == wanted), None)
+        if match is None:
+            return "unknown trait %r; the traits are: %s" % (trait, ", ".join(TRAITS)), None
+        traits.append(match)
+    if len(traits) > 2 or len(set(traits)) != len(traits):
+        return "at most two different traits", None
+
+    name = "".join(ch for ch in str(spec.get("name") or "").strip() if 32 <= ord(ch) < 127)[:32]
+    if not name:
+        return "a name in plain letters is required", None
+    gender = str(spec.get("gender") or "male").lower()
+    if gender not in ("male", "female"):
+        gender = "male"
+    try:
+        age = max(16, min(35, int(spec.get("age") or 25)))
+    except (TypeError, ValueError):
+        age = 25
+    return None, {"name": name, "special": values, "tag_skills": tags, "traits": traits, "gender": gender, "age": age}
+
+
+def create_character(ctx, spec):
+    """Builds a character of one's own on the creation screen and starts the game."""
+    bridge = ctx["bridge"]
+    problem, design = check_character(spec if isinstance(spec, dict) else {})
+    if problem:
+        return Outcome(False, "FAILED: " + problem)
+
+    current = bridge.observe(map=False)
+    if current["mode"] == "character_select":
+        bridge.call("key", key="c")
+        current = bridge.observe(map=False)
+    if current["mode"] != "character_editor":
+        return Outcome(False, "FAILED: the character creation screen did not open (this works from the character selection screen)")
+
+    answer = bridge.call("create_character", name=design["name"], tags=",".join(design["tag_skills"]), traits=",".join(design["traits"]),
+                         gender=design["gender"], age=design["age"], show_ms=show_ms(ctx.get("cfg") or {}, "character_ms") or None, **design["special"])
+    text = "%s: %s; tag skills %s; traits %s" % (design["name"], " ".join("%s %d" % (key, design["special"][key]) for key in SPECIAL),
+                                                ", ".join(design["tag_skills"]), ", ".join(design["traits"]) or "none")
+    if not answer.get("ok"):
+        # Back to the selection screen, so that another try starts clean.
+        bridge.call("key", key="escape")
+        return Outcome(False, "FAILED: %s" % answer.get("error", "?"))
+    after = bridge.observe(map=False)
+    if after["mode"] in ("character_editor", "message_box"):
+        said = " ".join((after.get("message_box") or {}).get("body", []))
+        for _ in range(3):
+            if bridge.observe(map=False)["mode"] == "character_select":
+                break
+            bridge.call("key", key="escape")
+        return Outcome(False, "FAILED: the game did not accept the character. %s" % said)
+    return Outcome(True, "character created (%s). %s" % (text, _answer_text(answer)))
+
+
+def order_companion(ctx, target_id, order):
+    """Gives a companion an order by leading the conversation to the line
+    that means it. The lines differ from companion to companion, so they are
+    found by what they say."""
+    bridge = ctx["bridge"]
+    obs = ctx["obs"]
+    cfg = ctx.get("cfg") or {}
+    person = _critter(obs, target_id)
+    if person is None or person.get("dead"):
+        return Outcome(False, "FAILED: no living companion with that id")
+    if not person.get("party_member"):
+        return Outcome(False, "FAILED: #%d %s is not your companion" % (target_id, person["name"]))
+    if order not in ORDERS:
+        return Outcome(False, "FAILED: unknown order; the orders are: " + ", ".join(sorted(ORDERS)))
+    wanted = ORDERS[order]["say"]
+    menus = ORDERS[order]["menu"]
+    # A line that gives some other order is never taken as a way to a menu.
+    other_orders = [phrase for name, entry in ORDERS.items() if name != order for phrase in entry["say"]]
+
+    started = execute("talk", {"id": target_id}, ctx)
+    if bridge.observe(map=False)["mode"] != "dialog":
+        return Outcome(False, "FAILED: %s does not talk (%s). Animals take no orders." % (person["name"], started.text))
+
+    def pick(options, phrases):
+        for phrase in phrases:
+            for option in options:
+                if phrase in option["text"].lower():
+                    return option
+        return None
+
+    said = []
+    given = False
+    menus_entered = 0
+    for _ in range(8):
+        current = bridge.observe(map=False)
+        if current["mode"] != "dialog":
+            break
+        dialog = current.get("dialog") or {}
+        options = dialog.get("options") or []
+        if dialog.get("reply"):
+            said.append("%s: %s" % (person["name"], dialog["reply"].strip()[:160]))
+        if not options:
+            break
+        choice = None if given else pick(options, wanted)
+        if choice is not None:
+            given = True
+        elif given:
+            # The order is given: take the line that ends the conversation.
+            choice = options[-1] if len(options) > 1 else options[0]
+        else:
+            candidates = [option for option in options if not any(phrase in option["text"].lower() for phrase in other_orders)]
+            choice = pick(candidates, menus) if menus_entered < 2 else None
+            if choice is None:
+                return Outcome(False, "FAILED: %s has no line for the order %r here. The conversation is open: look at YOUR OPTIONS and pick yourself, or end it. So far: %s" % (
+                    person["name"], order, " / ".join(said[-3:])))
+            menus_entered += 1
+        said.append("You: " + choice["text"].lstrip("* ").strip()[:120])
+        bridge.call("say", option=choice["n"], show_ms=show_ms(cfg, "dialog_ms") or None)
+
+    if not given:
+        return Outcome(False, "FAILED: the order %r was not given. %s" % (order, " / ".join(said[-4:])))
+    still_open = bridge.observe(map=False)["mode"] == "dialog"
+    return Outcome(True, "order %r given to %s%s. %s" % (order, person["name"], " (the conversation is still open)" if still_open else "", " / ".join(said[-5:])))
 
 
 def rest(args, ctx):

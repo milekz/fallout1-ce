@@ -42,6 +42,41 @@
     "strategist": "glm",
     "pilot": "kimi"
   },
+  "memory_between_runs": true,
+  "memory_comment": "Przelacznik pamieci miedzy rozgrywkami (takze: --memory on|off). true: wnioski stratega, dziennik stworzen, odwiedzone mapy i skutki kwestii sa wspolne dla wszystkich gier (agent/knowledge). false: gra zaczyna od zera i trzyma swoje w katalogu rozgrywki.",
+  "lessons": {
+    "after_fight": "notable",
+    "fight_hp_share": 0.25,
+    "fight_turns": 5,
+    "shown": 12,
+    "max": 60,
+    "comment": "after_fight: notable = strateg wyciaga wnioski tylko po walce, ktora cos kosztowala (strata HP, stimpak, 5+ tur, nowy wrog, smierc); always; never."
+  },
+  "character": null,
+  "character_comment": "null = modele same wybieraja gotowa postac albo projektuja wlasna (create_character). Wlasna postac z gory: {\"name\": \"Vic\", \"special\": {\"ST\": 5, \"PE\": 7, \"EN\": 5, \"CH\": 4, \"IN\": 8, \"AG\": 8, \"LK\": 3}, \"tag_skills\": [\"small_guns\", \"speech\", \"lockpick\"], \"traits\": [\"Gifted\"], \"gender\": \"male\", \"age\": 25} - siedem cech musi dawac razem 40.",
+  "medic": {
+    "enabled": true,
+    "antidote_above": 10,
+    "radaway_above": 50,
+    "first_aid_below": 0.8,
+    "first_aid_tries": 3,
+    "doctor_for_injuries": true,
+    "heal_companions": true,
+    "companion_below": 0.6,
+    "companion_stimpak_below": 0.35,
+    "keep_stimpaks": 2,
+    "retry_hours": 6,
+    "comment": "Leczenie miedzy walkami robi kod: umiejetnosci First Aid i Doctor, antidotum na trucizne, RadAway od podanego poziomu promieniowania, opatrywanie towarzyszy. Stimpaki poza walka i odpoczynek zostaja modelom."
+  },
+  "watch": {
+    "enabled": true,
+    "reply_ms": 2500,
+    "dialog_ms": 1500,
+    "trade_ms": 2500,
+    "steal_ms": 1500,
+    "character_ms": 3000,
+    "comment": "Tryb dla widza: kwestia rozmowcy zostaje na ekranie co najmniej reply_ms, kursor najezdza na wybrana odpowiedz i czeka dialog_ms, towar lezy na stolach trade_ms przed zatwierdzeniem wymiany. enabled=false wylacza wszystkie pauzy."
+  },
   "strategist_every": 4,
   "history_length": 10,
   "combat": {

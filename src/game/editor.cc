@@ -6217,4 +6217,116 @@ static int is_supper_bonus()
     return 0;
 }
 
+// CE (agent): fills in the creation screen in one go, the way a person would
+// by clicking: seven primary stats (their values before traits; they must add
+// up to 40, the five spare points included), three tag skills, up to two
+// traits (-1 for none), name, age and gender. Nothing is changed when the
+// request is not valid; `error` then says why.
+int agent_editor_create(const int* special, const int* tags, const int* traits, const char* name, int age, int gender, char* error, size_t errorSize)
+{
+    if (!glblmode || edit_win == -1) {
+        snprintf(error, errorSize, "the character creation screen is not open");
+        return -1;
+    }
+
+    int total = 0;
+    for (int stat = 0; stat < 7; stat++) {
+        if (special[stat] < 1 || special[stat] > 10) {
+            snprintf(error, errorSize, "every primary stat must be between 1 and 10");
+            return -1;
+        }
+        total += special[stat];
+    }
+    if (total != 40) {
+        snprintf(error, errorSize, "the seven primary stats must add up to 40 (they add up to %d)", total);
+        return -1;
+    }
+
+    for (int index = 0; index < 3; index++) {
+        if (tags[index] < 0 || tags[index] >= SKILL_COUNT) {
+            snprintf(error, errorSize, "three tag skills are required");
+            return -1;
+        }
+        for (int other = 0; other < index; other++) {
+            if (tags[other] == tags[index]) {
+                snprintf(error, errorSize, "the three tag skills must be different");
+                return -1;
+            }
+        }
+    }
+
+    int first = traits[0];
+    int second = traits[1];
+    if (first == -1) {
+        first = second;
+        second = -1;
+    }
+    if ((first != -1 && (first < 0 || first >= TRAIT_COUNT)) || (second != -1 && (second < 0 || second >= TRAIT_COUNT)) || (first != -1 && first == second)) {
+        snprintf(error, errorSize, "unknown trait, or the same trait twice");
+        return -1;
+    }
+
+    if (name != NULL && (name[0] == '\0' || strlen(name) > DUDE_NAME_MAX_LENGTH)) {
+        snprintf(error, errorSize, "the name must have 1 to %d characters", DUDE_NAME_MAX_LENGTH);
+        return -1;
+    }
+
+    // Traits come first: they shift the stats, and a shifted stat must still
+    // be between 1 and 10 (the screen refuses to finish otherwise).
+    int oldFirst;
+    int oldSecond;
+    trait_get(&oldFirst, &oldSecond);
+    trait_set(first, second);
+    for (int stat = 0; stat < 7; stat++) {
+        int shifted = special[stat] + trait_adjust_stat(stat);
+        if (shifted < 1 || shifted > 10) {
+            trait_set(oldFirst, oldSecond);
+            snprintf(error, errorSize, "with these traits %s would be %d; every stat must stay between 1 and 10", stat_name(stat), shifted);
+            return -1;
+        }
+    }
+
+    temp_trait[0] = first;
+    temp_trait[1] = second;
+    trait_count = get_trait_count();
+
+    for (int stat = 0; stat < 7; stat++) {
+        // `stat_set_base` takes the value as shown, traits included.
+        stat_set_base(obj_dude, stat, special[stat] + trait_adjust_stat(stat));
+    }
+    character_points = 0;
+
+    for (int index = 0; index < NUM_TAGGED_SKILLS; index++) {
+        temp_tag_skill[index] = index < 3 ? tags[index] : -1;
+    }
+    skill_set_tags(temp_tag_skill, NUM_TAGGED_SKILLS);
+    tagskill_count = tagskl_free();
+
+    if (name != NULL) {
+        critter_pc_set_name(name);
+    }
+    if (age > 0) {
+        stat_set_base(obj_dude, STAT_AGE, age);
+    }
+    if (gender == GENDER_MALE || gender == GENDER_FEMALE) {
+        stat_set_base(obj_dude, STAT_GENDER, gender);
+    }
+
+    stat_recalc_derived(obj_dude);
+    critter_adjust_hits(obj_dude, 1000);
+
+    PrintBasicStat(RENDER_ALL_STATS, false, 0);
+    ListDrvdStats();
+    ListSkills(0);
+    ListTraits();
+    PrintBigNum(126, 282, 0, character_points, 0, edit_win);
+    PrintBigname();
+    PrintAgeBig();
+    PrintGender();
+    DrawInfoWin();
+    win_draw(edit_win);
+
+    return 0;
+}
+
 } // namespace fallout

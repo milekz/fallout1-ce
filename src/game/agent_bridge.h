@@ -9,6 +9,8 @@
 // While no command is being executed the game is frozen (the game clock stands
 // still), so the player on the other side can think for as long as it needs.
 
+#include <stddef.h>
+
 #include "game/object_types.h"
 
 namespace fallout {
@@ -201,6 +203,9 @@ bool agent_combat_is_combatant(Object* obj);
 
 // editor.cc calls this when a level brings a perk.
 void agent_bridge_choose_perk();
+
+// editor.cc
+int agent_editor_create(const int* special, const int* tags, const int* traits, const char* name, int age, int gender, char* error, size_t errorSize);
 
 // inventry.cc
 Object* agent_barter_merchant();

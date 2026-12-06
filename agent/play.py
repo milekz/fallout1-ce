@@ -26,6 +26,7 @@ sys.path.insert(0, HERE)
 import bridge as bridge_module  # noqa: E402
 import combat  # noqa: E402
 import llm  # noqa: E402
+import medic  # noqa: E402
 import memory  # noqa: E402
 import render  # noqa: E402
 import tools  # noqa: E402
@@ -46,6 +47,10 @@ How the game is run for you:
 - The pilot can rest (hours, or until healed) where no enemies are near: it heals but costs game time.
 - Trading: in a conversation the pilot can call barter, then trade(give, take). Caps are pid 41. Sell loot you do not need; buy stimpaks, ammo, better weapons and armor.
 - Levelling is automatic: code spends skill points and picks perks by a plan made before the game.
+- Health between fights is looked after by code: it uses the First Aid and Doctor skills (free, a little game time), takes an antidote when poisoned and RadAway when irradiated, and patches up companions. Stimpaks outside a fight, resting, and Rad-X before a radioactive place are your call.
+- A new game starts with a character: take one of the three ready-made ones, or have the pilot build your own with create_character (seven stats adding up to 40, three tag skills, up to two traits). Build for the whole game: enough Intelligence for dialog and skill points, Agility for action points.
+- Orders for companions: order_companion(id, order) with leave, stay_close, medium_distance, keep_distance, draw_best_weapon, put_weapons_away. They cannot be told to wait.
+- LESSONS are your own conclusions from earlier fights and earlier games; they are shown to you and to the pilot every time. Follow them. After a fight you get a FIGHT REPORT: say in "lessons" what should be done differently next time (which enemy to avoid until when, what weapon or tactic worked, what was wasted). Add a lesson at any other time too when you learn something that will still be true in a new game, such as a door that never opens or a trader worth visiting.
 - go_to opens unlocked doors on the way by itself; locked doors need use_skill lockpick or a key.
 - The pilot can save_game and load_game. Advise saving before anything risky and loading after a disaster.
 - Game time matters: healing and travel cost hours and days, and the water deadline is counted in days.
@@ -55,8 +60,8 @@ How the game is run for you:
 Use the journal about enemies and your own notes. Never repeat advice that has just failed; change the approach instead.
 
 Answer with one JSON object and nothing else:
-{"assessment": "1-2 sentences about the situation", "advice": "the next concrete steps for the pilot (1-3 steps; name object ids, tiles, area letters, option numbers)", "plan": ["up to 6 short lines, most urgent first"], "notes": ["up to 12 short lasting facts worth remembering; this replaces the old list, so keep what still matters"]}
-Write assessment, advice, plan and notes in LANGUAGE."""
+{"assessment": "1-2 sentences about the situation", "advice": "the next concrete steps for the pilot (1-3 steps; name object ids, tiles, area letters, option numbers)", "plan": ["up to 6 short lines, most urgent first"], "notes": ["up to 12 short lasting facts worth remembering; this replaces the old list, so keep what still matters"], "lessons": ["0-3 new conclusions for the future, each one full sentence that makes sense on its own; leave empty when there is nothing new, and never repeat a lesson already listed"]}
+Write assessment, advice, plan, notes and lessons in LANGUAGE."""
 
 PILOT_SYSTEM = """You are the PILOT of a two-model team playing Fallout (1997). You operate the character by calling exactly ONE tool per turn. A STRATEGIST model advises you: follow its advice unless the state shows it is impossible or already done; in that case do the most sensible next thing for the plan, or call ask_strategist.
 
@@ -66,6 +71,8 @@ Rules:
 - You never fight directly: call request_fight(id) and code decides and fights.
 - On the pickpocket screen take one kind of item per call and close the screen when done.
 - If an action failed, do not repeat it unchanged.
+- Act on the LESSONS listed in the state: they are conclusions from earlier fights and games.
+- At the start of a new game you may take a ready-made character or build your own with create_character; follow the strategist's advice on which.
 - Before the tool call write one short sentence in LANGUAGE saying what you do and why."""
 
 
@@ -134,16 +141,31 @@ class Run:
         self.wait_logged = None  # seconds waited when the log last said so
         self.language = self.cfg.get("language", "Polish")
 
-        knowledge_dir = os.path.join(HERE, "knowledge")
-        os.makedirs(knowledge_dir, exist_ok=True)
-        self.world = memory.World(os.path.join(knowledge_dir, "world.json"))
-        self.bestiary = memory.Bestiary(os.path.join(knowledge_dir, "bestiary.json"))
-        self.dialogs = memory.DialogMemory(os.path.join(knowledge_dir, "dialogs_seen.json"))
-        self.knowledge = memory.Knowledge(os.path.join(knowledge_dir, "dialogs.json"), os.path.join(knowledge_dir, "maps.json"))
-        self.gvar_names = load_gvar_names()
-
         self.run_dir = args.resume or os.path.join(HERE, "runs", time.strftime("%Y%m%d-%H%M%S"))
         self.journal = memory.Journal(self.run_dir)
+
+        knowledge_dir = os.path.join(HERE, "knowledge")
+        os.makedirs(knowledge_dir, exist_ok=True)
+        # Memory between games is a switch. On: what is learned (lessons, the
+        # journal about creatures, maps seen, what dialog lines did) is shared
+        # by all games. Off: this game keeps its own, in its run folder, and
+        # starts knowing nothing from earlier ones.
+        if args.memory:
+            self.cfg["memory_between_runs"] = args.memory == "on"
+        self.shared_memory = bool(self.cfg.get("memory_between_runs", True))
+        memory_dir = knowledge_dir if self.shared_memory else os.path.join(self.run_dir, "memory")
+        os.makedirs(memory_dir, exist_ok=True)
+        self.world = memory.World(os.path.join(memory_dir, "world.json"))
+        self.bestiary = memory.Bestiary(os.path.join(memory_dir, "bestiary.json"))
+        self.dialogs = memory.DialogMemory(os.path.join(memory_dir, "dialogs_seen.json"))
+        self.lessons = memory.Lessons(os.path.join(memory_dir, "lessons.json"), int((self.cfg.get("lessons") or {}).get("max", 60)))
+        # Read from the game's own files, not learned: always available.
+        self.knowledge = memory.Knowledge(os.path.join(knowledge_dir, "dialogs.json"), os.path.join(knowledge_dir, "maps.json"))
+        self.gvar_names = load_gvar_names()
+        self.fight = None          # what is known about the fight in progress
+        self.fight_report_topics = None
+        self.fight_report = None   # the last fight, until the strategist has seen it
+        self.reply_seen = (None, 0.0)  # the line on the dialog screen and when it appeared
         # One fixed path that always points at the log of the newest run.
         self.live_log = os.path.join(self.run_dir, "decisions.log")
         self.latest_link = os.path.join(HERE, "runs", "latest.log")
@@ -234,6 +256,7 @@ class Run:
         self.world.save()
         self.bestiary.save()
         self.dialogs.save()
+        self.lessons.save()
 
     # ----- game
 
@@ -246,6 +269,8 @@ class Run:
         self.bridge.connect(90)
         self.log("Polaczono z gra (port %d). Katalog rozgrywki: %s" % (self.args.port, self.run_dir), "dim")
         self.log("MODELE: " + self.pool.describe(), "bold")
+        self.log("PAMIEC MIEDZY ROZGRYWKAMI: %s (%d wnioskow, %d znanych stworzen)" % (
+            "wlaczona" if self.shared_memory else "wylaczona - ta gra uczy sie od zera", len(self.lessons.items), len(self.bestiary.data)), "bold")
         self.log("Zmiana modelu w trakcie gry: %s  (np. strateg deepseek)" % os.path.join(ROOT, "switch-model.sh"), "dim")
         perks = (self.cfg.get("perk_plan") or [])
         if perks:
@@ -281,6 +306,15 @@ class Run:
         known = self.bestiary.render(names)
         if known:
             parts.append("JOURNAL - WHAT YOU LEARNED ABOUT THESE CREATURES:\n" + "\n".join("  " + line for line in known))
+
+        topics = list(names)
+        if obs.get("in_game"):
+            topics += [obs["map"].get("town", ""), obs["map"].get("name", "")]
+        learned = self.lessons.relevant(topics, int((self.cfg.get("lessons") or {}).get("shown", 12)))
+        if learned:
+            parts.append("LESSONS FROM EARLIER FIGHTS AND GAMES (your own conclusions; act on them):\n" + "\n".join("  - " + line for line in learned))
+        if self.fight_report and not for_pilot:
+            parts.append(self.fight_report)
 
         if obs.get("in_game") and obs["mode"] in ("map", "worldmap", "townmap"):
             maps = self.world.render(obs["map"]["file"] if "map" in obs else None)
@@ -365,6 +399,8 @@ class Run:
             self.state["plan"] = [str(line)[:200] for line in data["plan"][:6]]
         if isinstance(data.get("notes"), list):
             self.state["notes"] = [str(line)[:240] for line in data["notes"][:12]]
+        self.learn(data.get("lessons"), obs)
+        self.fight_report = None
         self.state["advice"] = advice
         self.state["advice_step"] = self.state["step"]
 
@@ -378,6 +414,79 @@ class Run:
                              "plan": self.state["plan"], "notes": self.state["notes"], "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out, "seconds": round(reply.seconds, 2)})
         if obs.get("in_game") and advice:
             self.bridge.call("note", text=ascii_only("[STRATEG] " + advice)[:200])
+
+    def learn(self, texts, obs):
+        """Keeps the strategist's conclusions for later fights and games."""
+        if not isinstance(texts, list) or not texts:
+            return
+        topics = []
+        if self.fight_report_topics:
+            topics += self.fight_report_topics
+        if obs.get("in_game"):
+            topics += [critter["name"] for critter in obs.get("critters", []) if not critter.get("dead")][:8]
+            topics += [obs["map"].get("town", ""), obs["map"].get("name", "")]
+        if not topics:
+            topics = ["general"]
+        fresh = self.lessons.add(texts[:3], topics, os.path.basename(self.run_dir), time.strftime("%Y-%m-%d"))
+        for text in fresh:
+            self.log("WNIOSEK NA PRZYSZLOSC: " + text, "magenta")
+        if fresh:
+            self.journal.record({"type": "lessons", "step": self.state["step"], "lessons": fresh, "topics": sorted(set(t for t in topics if t))})
+        self.fight_report_topics = None
+
+    def fight_started(self, obs):
+        names = [critter["name"] for critter in obs.get("critters", []) if critter.get("hostile") and not critter.get("dead")]
+        player = obs["player"]
+        self.fight = {"enemies": set(names), "turns": 0, "hp_start": player["hp"], "hp_low": player["hp"], "max_hp": player["max_hp"],
+                      "stimpaks": sum(item["qty"] for item in player.get("inventory", []) if item["pid"] in combat.STIMPAK_PIDS),
+                      "xp": player.get("xp", 0), "first_time": [name for name in sorted(set(names)) if not self.bestiary.data.get(name, {}).get("fights")],
+                      "allies": [critter["name"] for critter in combat.companions(obs)]}
+        return names
+
+    def fight_seen(self, obs):
+        """Called on every look at a fight in progress."""
+        if self.fight is None or not obs.get("in_game"):
+            return
+        self.fight["enemies"].update(critter["name"] for critter in obs.get("critters", []) if critter.get("hostile") and not critter.get("dead"))
+        self.fight["hp_low"] = min(self.fight["hp_low"], obs["player"]["hp"])
+
+    def fight_ended(self, obs, effects):
+        """Sums the fight up and decides whether it is worth the strategist's
+        attention: a fight that cost nothing teaches nothing."""
+        fight, self.fight = self.fight, None
+        if fight is None:
+            return False
+        died = "YOU DIED" in effects or not obs.get("in_game")
+        hp_end = 0 if died else obs["player"]["hp"]
+        used = 0
+        gained = 0
+        if not died:
+            used = max(0, fight["stimpaks"] - sum(item["qty"] for item in obs["player"].get("inventory", []) if item["pid"] in combat.STIMPAK_PIDS))
+            gained = obs["player"].get("xp", 0) - fight["xp"]
+        lost = fight["hp_start"] - min(fight["hp_low"], hp_end)
+        settings = self.cfg.get("lessons") or {}
+        mode = settings.get("after_fight", "notable")
+        notable = (died or used > 0 or bool(fight["first_time"])
+                   or lost >= fight["max_hp"] * float(settings.get("fight_hp_share", 0.25))
+                   or fight["turns"] >= int(settings.get("fight_turns", 5)))
+        enemies = sorted(fight["enemies"]) or ["unknown"]
+        lines = ["FIGHT REPORT (the fight that just ended):",
+                 "  against: %s%s" % (", ".join(enemies), " | at your side: " + ", ".join(fight["allies"]) if fight["allies"] else ""),
+                 "  result: %s after %d turn(s) of yours" % ("YOU DIED" if died else "you won or it ended", fight["turns"]),
+                 "  hit points: %d at the start, lowest %d, %d at the end (of %d)" % (fight["hp_start"], min(fight["hp_low"], hp_end), hp_end, fight["max_hp"]),
+                 "  stimpaks used: %d | experience gained: %d" % (used, gained)]
+        if fight["first_time"]:
+            lines.append("  first fight ever against: " + ", ".join(fight["first_time"]))
+        for verdict in self.bestiary.render(enemies):
+            lines.append("  journal: " + verdict)
+        lines.append("  Draw your conclusions in \"lessons\": what to do differently next time against these enemies.")
+        self.journal.record({"type": "fight", "step": self.state["step"], "enemies": enemies, "turns": fight["turns"], "hp_start": fight["hp_start"],
+                             "hp_low": min(fight["hp_low"], hp_end), "hp_end": hp_end, "stimpaks_used": used, "xp": gained, "died": died, "notable": notable})
+        if mode == "never" or (mode != "always" and not notable):
+            return False
+        self.fight_report = "\n".join(lines)
+        self.fight_report_topics = ["fight"] + enemies
+        return True
 
     def ask_pilot(self, obs):
         self.check_models()
@@ -522,7 +631,9 @@ class Run:
             return "new line in the conversation"
         if self.state["history"] and not self.state["history"][-1].get("ok", True):
             return "the last action failed"
-        if any(effect.startswith(("LEVEL UP", "NEW QUEST", "QUEST DONE", "YOU DIED", "combat is over")) for effect in effects):
+        # The end of a fight is not in this list: `fight_ended` decides whether
+        # the fight is worth the strategist's time.
+        if any(effect.startswith(("LEVEL UP", "NEW QUEST", "QUEST DONE", "YOU DIED")) for effect in effects):
             return "important event"
         if self.state["step"] - self.state["advice_step"] >= int(self.cfg.get("strategist_every", 4)):
             return "advice is %d actions old" % (self.state["step"] - self.state["advice_step"])
@@ -538,16 +649,47 @@ class Run:
         fighting = bool(obs.get("in_game") and obs["combat"].get("active"))
         if fighting and not self.was_fighting:
             combat.new_fight()
-            names = [critter["name"] for critter in obs.get("critters", []) if critter.get("hostile")]
+            names = self.fight_started(obs)
             self.bestiary.record_fight(names)
             self.log("WALKA: zaczyna sie (%s)" % (", ".join(sorted(set(names))) or "?"), "red")
+        if fighting:
+            self.fight_seen(obs)
         if not fighting and self.was_fighting:
             self.log("WALKA: koniec, HP %d/%d" % (obs["player"]["hp"], obs["player"]["max_hp"]) if obs.get("in_game") else "WALKA: koniec", "red")
-            self.need_strategy = "combat is over"
+            # The strategist is asked only about fights that cost something.
+            if self.fight_ended(obs, effects):
+                self.need_strategy = "combat is over: draw conclusions"
+            else:
+                self.log("  (walka bez strat - strateg nie jest pytany)", "dim")
         self.was_fighting = fighting
+
+        # Health between fights is looked after by code.
+        if not fighting and obs.get("in_game") and obs["mode"] == "map":
+            cared = medic.care(self.bridge, obs, self.cfg, self.state.setdefault("medic", {}), lambda text: self.log(text, "green"))
+            if cared:
+                text = "; ".join(cared)
+                self.log("LEKI: " + text, "green")
+                self.state["history"].append({"step": self.state["step"], "mode": "map", "action": "(code) healing", "result": text[:500], "effects": [], "ok": True})
+                self.journal.record({"type": "medic", "step": self.state["step"], "done": cared})
+                obs = self.observe()
+                self.bridge.drain()
+
+        # A character described in the configuration is built without asking.
+        design = self.cfg.get("character")
+        if obs["mode"] == "character_select" and isinstance(design, dict) and not self.state.get("character_tried"):
+            self.state["character_tried"] = True
+            outcome = tools.create_character({"bridge": self.bridge, "obs": obs, "cfg": self.cfg}, design)
+            self.log("POSTAC Z KONFIGURACJI: " + outcome.text, "magenta")
+            self.state["history"].append({"step": self.state["step"], "mode": "character_select", "action": "(code) character from the configuration",
+                                          "result": outcome.text[:500], "effects": [], "ok": outcome.ok})
+            self.journal.record({"type": "character", "step": self.state["step"], "ok": outcome.ok, "result": outcome.text})
+            self.prev_obs = obs
+            return
 
         # Combat turns are played by code.
         if obs["mode"] == "combat" and fighting and self.cfg["combat"]["played_by"] != "model":
+            if self.fight is not None:
+                self.fight["turns"] += 1
             hp_before = obs["player"]["hp"]
             done = combat.play_turn(self.bridge, self.cfg["combat"], lambda text: self.log(text, "red"))
             self.state["history"].append({"step": self.state["step"], "mode": "combat", "action": "(code) combat turn %d" % obs["combat"].get("turn", 0),
@@ -567,7 +709,20 @@ class Run:
         if reason and self.args.strategist != "off":
             self.ask_strategist(obs, reason)
 
+        if fighting and obs["mode"] == "combat" and self.fight is not None:
+            self.fight["turns"] += 1
+
+        # For the person watching: a new line of a conversation stays on the
+        # screen for a moment before it is answered.
+        if obs["mode"] == "dialog" and obs.get("dialog"):
+            line = (obs["dialog"].get("reply") or "", obs["dialog"].get("node"))
+            if self.reply_seen[0] != line:
+                self.reply_seen = (line, time.time())
         thought, call, reply = self.ask_pilot(obs)
+        if obs["mode"] == "dialog" and call["name"] == "say":
+            remaining = tools.show_ms(self.cfg, "reply_ms") / 1000.0 - (time.time() - self.reply_seen[1])
+            if remaining > 0:
+                time.sleep(min(remaining, 10.0))
         action_text = "%s(%s)" % (call["name"], ", ".join("%s=%s" % (key, json.dumps(value, ensure_ascii=False)) for key, value in sorted(call["args"].items())))
         self.log("POSTAC (%s, %.1fs): %s" % (self.pilot.model, reply.seconds, thought or "-"), "yellow")
         self.log("  akcja: " + action_text, "yellow")
@@ -680,6 +835,7 @@ def main():
     parser.add_argument("--combat", choices=["code", "model"], help="who plays combat turns (default from config: code)")
     parser.add_argument("--strategist", choices=["on", "off"], default="on", help="off = the pilot plays alone")
     parser.add_argument("--strategist-every", type=int, help="ask the strategist at least every N actions")
+    parser.add_argument("--memory", choices=["on", "off"], help="memory between games: on = lessons, creature journal and maps are shared by all games; off = this game starts from nothing and keeps its own (default from config)")
     parser.add_argument("--strategist-model", metavar="NAME", help="model for the strategist: a name from \"models\" in the config, optionally NAME:effort")
     parser.add_argument("--pilot-model", metavar="NAME", help="model for the pilot (both can also be changed during the game with switch-model.sh)")
     args = parser.parse_args()

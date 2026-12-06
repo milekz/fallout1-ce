@@ -176,6 +176,72 @@ class Bestiary:
         return lines
 
 
+class Lessons:
+    """Conclusions the strategist drew from what happened, kept so that the
+    next fight, and the next game, starts from them.
+
+    A lesson is one sentence plus the things it is about ("topics": kinds of
+    creatures, a town, or "general"). Saying the same thing again does not add
+    a line; it counts as a confirmation."""
+
+    def __init__(self, path, limit=60):
+        self.path = path
+        self.limit = limit
+        self.items = _load(path, [])
+        if not isinstance(self.items, list):
+            self.items = []
+
+    def save(self):
+        _save(self.path, self.items)
+
+    @staticmethod
+    def _words(text):
+        return set(word for word in "".join(ch.lower() if ch.isalnum() else " " for ch in text).split() if len(word) > 2)
+
+    def _same(self, a, b):
+        first, second = self._words(a), self._words(b)
+        if not first or not second:
+            return a.strip().lower() == b.strip().lower()
+        return len(first & second) / float(len(first | second)) >= 0.7
+
+    def add(self, texts, topics, run="", day=""):
+        """Adds lessons; returns the ones that were new."""
+        fresh = []
+        topics = sorted(set(str(topic).lower() for topic in topics if topic))
+        for text in texts if isinstance(texts, list) else []:
+            text = " ".join(str(text).split())[:300]
+            if len(text) < 8:
+                continue
+            known = next((item for item in self.items if self._same(item["text"], text)), None)
+            if known is not None:
+                known["confirmed"] = known.get("confirmed", 0) + 1
+                known["topics"] = sorted(set(known.get("topics", [])) | set(topics))
+                continue
+            self.items.append({"text": text, "topics": topics or ["general"], "run": run, "day": day, "confirmed": 0})
+            fresh.append(text)
+        # Too many: the oldest unconfirmed ones go first.
+        while len(self.items) > self.limit:
+            victim = min(range(len(self.items)), key=lambda index: (self.items[index].get("confirmed", 0), index))
+            del self.items[victim]
+        return fresh
+
+    def relevant(self, topics, limit=12):
+        """Lessons about what is in front of the player now, then general
+        ones, newest first."""
+        wanted = set(str(topic).lower() for topic in topics if topic)
+        about, general, other = [], [], []
+        for item in reversed(self.items):
+            item_topics = set(item.get("topics", []))
+            line = item["text"] + (" (confirmed %d times)" % item["confirmed"] if item.get("confirmed") else "")
+            if item_topics & wanted:
+                about.append(line)
+            elif "general" in item_topics:
+                general.append(line)
+            else:
+                other.append(line)
+        return (about + general + other)[:limit]
+
+
 class Knowledge:
     """Offline knowledge built by knowledge_build.py from the game's scripts."""
 

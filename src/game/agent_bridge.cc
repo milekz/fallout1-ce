@@ -63,6 +63,7 @@
 #include "game/skill.h"
 #include "game/stat.h"
 #include "game/tile.h"
+#include "game/trait.h"
 #include "game/worldmap.h"
 #include "plib/color/color.h"
 #include "plib/db/db.h"
@@ -1553,6 +1554,28 @@ void write_player(JsonWriter& w, bool full)
     }
     w.endObject();
 
+    int tagged[NUM_TAGGED_SKILLS];
+    skill_get_tags(tagged, NUM_TAGGED_SKILLS);
+    w.key("tag_skills");
+    w.beginArray();
+    for (int index = 0; index < NUM_TAGGED_SKILLS; index++) {
+        if (tagged[index] >= 0 && tagged[index] < SKILL_COUNT) {
+            w.vstr(kSkillIds[tagged[index]]);
+        }
+    }
+    w.endArray();
+
+    int traits[2];
+    trait_get(&traits[0], &traits[1]);
+    w.key("traits");
+    w.beginArray();
+    for (int index = 0; index < 2; index++) {
+        if (traits[index] >= 0 && traits[index] < TRAIT_COUNT) {
+            w.vstr(trait_name(traits[index]));
+        }
+    }
+    w.endArray();
+
     if (full) {
         w.kint("tile", dude->tile);
         w.kint("elevation", dude->elevation);
@@ -2754,6 +2777,41 @@ void mouse_script_click(int x, int y, int button)
     mouse_script_add(x, y, 0, 3);
     mouse_script_add(x, y, button, 3);
     mouse_script_add(x, y, 0, 3);
+}
+
+// For the person watching: the cursor travels to (x, y) instead of jumping
+// there, and stays for `holdPolls` reads of the mouse.
+void mouse_script_glide(int x, int y, int holdPolls)
+{
+    int fromX;
+    int fromY;
+    mouse_get_position(&fromX, &fromY);
+
+    const int steps = 14;
+    for (int step = 1; step < steps; step++) {
+        mouse_script_add(fromX + (x - fromX) * step / steps, fromY + (y - fromY) * step / steps, 0, 1);
+    }
+    mouse_script_add(x, y, 0, holdPolls < 1 ? 1 : holdPolls);
+}
+
+// Where on the screen the button that sends `key` is: a point inside it,
+// towards its left end, where the text of a dialog line starts.
+bool button_point(int key, int* xPtr, int* yPtr)
+{
+    static AgentButtonInfo buttons[160];
+    int count = agent_gnw_collect_buttons(buttons, 160, NULL);
+    for (int index = 0; index < count; index++) {
+        if (buttons[index].key == key && buttons[index].width > 0 && buttons[index].height > 0) {
+            int inset = buttons[index].width / 2;
+            if (inset > 60) {
+                inset = 60;
+            }
+            *xPtr = buttons[index].x + inset;
+            *yPtr = buttons[index].y + buttons[index].height / 2;
+            return true;
+        }
+    }
+    return false;
 }
 
 // Cosmetic: show the cursor over the thing the player is acting on.
@@ -4080,10 +4138,109 @@ void handle_request(const Request& request)
         }
 
         agent_barter_refresh();
+
+        // For the person watching: what is offered lies on the tables for a
+        // moment, with the cursor on the button that seals the deal.
+        unsigned int showMs = (unsigned int)request.num("show_ms", 0);
+        if (showMs > 8000) showMs = 8000;
+        mouse_script_clear();
+        int pointX;
+        int pointY;
+        if (showMs > 0 && button_point('m', &pointX, &pointY)) {
+            mouse_script_glide(pointX, pointY, 2);
+        }
+
         key_script_clear();
-        key_script_add('m', 0);
-        begin_action(request, 500, 8000, 300);
+        key_script_add('m', showMs > 0 ? showMs + 300 : 0);
+        begin_action(request, 500, 8000 + showMs, 300);
         g_action.extra = "{\"asked\":" + std::to_string(asked) + ",\"offered\":" + std::to_string(offered) + "}";
+        return;
+    }
+
+    if (cmd == "create_character") {
+        if (mode != AGENT_MODE_CHARACTER_EDITOR) {
+            send_error(id, "the character creation screen is not open (press 'c' on the character selection screen first)");
+            return;
+        }
+
+        int special[7];
+        for (int stat = 0; stat < 7; stat++) {
+            special[stat] = request.num(kSpecialIds[stat], 5);
+        }
+
+        // "small_guns,lockpick,speech"
+        int tags[3] = { -1, -1, -1 };
+        int tagCount = 0;
+        std::string list = request.str("tags");
+        size_t start = 0;
+        while (start <= list.size() && tagCount < 3) {
+            size_t comma = list.find(',', start);
+            std::string word = lower_copy(list.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+            word.erase(std::remove(word.begin(), word.end(), ' '), word.end());
+            if (!word.empty()) {
+                int skill = find_skill(word);
+                if (skill == -1) {
+                    send_error(id, "unknown skill: " + word);
+                    return;
+                }
+                tags[tagCount++] = skill;
+            }
+            if (comma == std::string::npos) {
+                break;
+            }
+            start = comma + 1;
+        }
+
+        // "gifted,fast shot": names as the game shows them, case and spacing aside.
+        int traits[2] = { -1, -1 };
+        int traitCount = 0;
+        list = request.str("traits");
+        start = 0;
+        while (start <= list.size()) {
+            size_t comma = list.find(',', start);
+            std::string word = lower_copy(list.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+            word.erase(std::remove_if(word.begin(), word.end(), [](char ch) { return ch == ' ' || ch == '_' || ch == '-'; }), word.end());
+            if (!word.empty()) {
+                int found = -1;
+                std::string known;
+                for (int trait = 0; trait < TRAIT_COUNT; trait++) {
+                    std::string candidate = lower_copy(trait_name(trait));
+                    if (!known.empty()) known += ", ";
+                    known += trait_name(trait);
+                    candidate.erase(std::remove_if(candidate.begin(), candidate.end(), [](char ch) { return ch == ' ' || ch == '_' || ch == '-'; }), candidate.end());
+                    if (candidate == word) {
+                        found = trait;
+                    }
+                }
+                if (found == -1 || traitCount >= 2) {
+                    send_error(id, found == -1 ? "unknown trait: " + word + " (known: " + known + ")" : std::string("at most two traits"));
+                    return;
+                }
+                traits[traitCount++] = found;
+            }
+            if (comma == std::string::npos) {
+                break;
+            }
+            start = comma + 1;
+        }
+
+        std::string name = request.str("name");
+        std::string genderName = lower_copy(request.str("gender"));
+        int gender = genderName == "female" ? GENDER_FEMALE : (genderName == "male" ? GENDER_MALE : -1);
+
+        char problem[200];
+        problem[0] = '\0';
+        if (agent_editor_create(special, tags, traits, name.empty() ? NULL : name.c_str(), request.num("age", 0), gender, problem, sizeof(problem)) != 0) {
+            send_error(id, problem);
+            return;
+        }
+
+        // "Done": the screen runs its own checks and the game begins.
+        unsigned int showMs = (unsigned int)request.num("show_ms", 0);
+        if (showMs > 8000) showMs = 8000;
+        key_script_clear();
+        key_script_add(KEY_RETURN, showMs);
+        begin_action(request, 600, 20000 + showMs, 400);
         return;
     }
 
@@ -4103,7 +4260,13 @@ void handle_request(const Request& request)
         bool caught = moved == -2;
         // Let the game react: getting caught closes the window and wakes the
         // victim's script, which may start a fight.
-        begin_action(request, caught ? 700 : 150, 8000, caught ? 400 : 100);
+        unsigned int showMs = (unsigned int)request.num("show_ms", 0);
+        if (showMs > 5000) showMs = 5000;
+        unsigned int minMs = caught ? 700 : 150;
+        if (showMs > minMs) {
+            minMs = showMs;
+        }
+        begin_action(request, minMs, 8000 + showMs, caught ? 400 : 100);
         // What the game said about the move itself belongs to this action.
         g_action.messageSeq = messagesBefore;
         g_action.extra = std::string("{\"moved\":") + std::to_string(moved > 0 ? moved : 0) + ",\"caught\":" + (caught ? "true" : "false") + "}";
@@ -4243,9 +4406,22 @@ void handle_request(const Request& request)
             send_error(id, "no such option");
             return;
         }
+        // For the person watching: the cursor goes to the chosen line, which
+        // lights up, and only after a moment the line is taken.
+        unsigned int showMs = (unsigned int)request.num("show_ms", 0);
+        if (showMs > 5000) showMs = 5000;
+        mouse_script_clear();
+        int pointX;
+        int pointY;
+        if (showMs > 0 && button_point('0' + option, &pointX, &pointY)) {
+            mouse_script_glide(pointX, pointY, 2);
+        } else {
+            showMs = 0;
+        }
+
         key_script_clear();
-        key_script_add('0' + option, 0);
-        begin_action(request, 400, 8000, 250);
+        key_script_add('0' + option, showMs > 0 ? showMs + 300 : 0);
+        begin_action(request, 400, 8000 + showMs, 250);
         return;
     }
 

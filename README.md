@@ -175,6 +175,7 @@ A weak or lost connection does not end a game. When a model cannot be reached (n
 | `--steps N` | Stop after N decisions of the pilot. Default: no limit. |
 | `--resume RUN_DIR` | Continue an earlier run: its notes, plan, counters and saved game. |
 | `--strategist-model NAME`, `--pilot-model NAME` | Which model plays which role (see [Models](#models-and-switching-them-during-a-game)). |
+| `--memory on\|off` | Memory between games (see [What is remembered](#what-is-remembered)). Default from the configuration: on. |
 | `--combat code\|model` | Who plays combat turns. Default `code`. |
 | `--strategist off` | The pilot plays alone. |
 | `--strategist-every N` | Ask the strategist at least every N actions. |
@@ -197,9 +198,19 @@ Every run gets a folder `agent/runs/<date-time>/`:
 | `state.json` | Plan, notes, recent history and counters; what `--resume` continues from. |
 | `game.log` | Output of the game process. |
 
-The log labels are in Polish: `STRATEG` strategist, `POSTAC` pilot, `akcja` action, `wynik` result, `skutki` effects, `WALKA` combat, `bramka walki` the check before a fight, `AWANS` level-up, `ZMIANA MODELU` model change, `CZEKAM NA MODEL` waiting for a model that does not answer, `BEZPIECZNIK` loop guard, `KONIEC` end. The language the models write in is the `language` setting.
+The log labels are in Polish: `STRATEG` strategist, `POSTAC` pilot, `akcja` action, `wynik` result, `skutki` effects, `WALKA` combat, `bramka walki` the check before a fight, `AWANS` level-up, `LEKI` healing done by code, `WNIOSEK NA PRZYSZLOSC` a new lesson, `ZMIANA MODELU` model change, `CZEKAM NA MODEL` waiting for a model that does not answer, `BEZPIECZNIK` loop guard, `KONIEC` end. The language the models write in is the `language` setting.
 
-What the models learn is kept across runs in `agent/knowledge/`: `bestiary.json` (how fights against each kind of creature went), `world.json` (maps visited and their rooms), `dialogs_seen.json` (what dialog lines turned out to do).
+### What is remembered
+
+Four things are learned while playing: `lessons.json` (conclusions the strategist drew, see below), `bestiary.json` (how fights against each kind of creature went), `world.json` (maps visited and their rooms) and `dialogs_seen.json` (what dialog lines turned out to do).
+
+Memory between games is a switch: `memory_between_runs` in the configuration, or `--memory on|off`. On, the four files live in `agent/knowledge/` and every game reads and extends them, so a new game starts with what earlier ones found out. Off, a game starts knowing nothing from earlier games and keeps its own four files in its run folder; resuming that run continues with them.
+
+**Lessons.** After a fight that cost something (hit points, a stimpak, many turns, a kind of enemy met for the first time, a death) the strategist gets a report of the fight and is asked what should be done differently next time. It can also add a lesson at any other moment, for example that a door never opens. Lessons are shown to both models from then on, the ones about the creatures and the place in front of the character first. A lesson said again is counted as confirmed instead of being stored twice. Fights that cost nothing are not reported, and the strategist is not asked about them at all.
+
+### Watching
+
+The player acts faster than a person can follow, so some things are slowed down on purpose (`watch` in the configuration): a new line of a conversation stays on the screen for a moment before it is answered, the cursor travels to the chosen answer and rests on it before it is taken, and what is offered in a trade lies on the tables with the cursor on the offer button before the deal is made. `"enabled": false` removes all of these pauses.
 
 ### Models and switching them during a game
 
@@ -224,12 +235,12 @@ A model entry needs `model`, `api` and `base_url`. `api` is `openai` for any end
 
 | Screen | Tools |
 |---|---|
-| Map | `go_to`, `go`, `talk`, `use`, `search`, `pick_up`, `use_skill`, `use_item`, `use_item_on`, `equip`, `reload_weapon`, `holster_weapon`, `draw_weapon`, `examine`, `steal`, `give_item`, `take_item`, `request_fight`, `rest`, `sneak`, `wait`, `save_game`, `load_game`, `write_note`, `ask_strategist` |
+| Map | `go_to`, `go`, `talk`, `use`, `search`, `pick_up`, `use_skill`, `use_item`, `use_item_on`, `equip`, `reload_weapon`, `holster_weapon`, `draw_weapon`, `examine`, `steal`, `order_companion`, `give_item`, `take_item`, `request_fight`, `rest`, `sneak`, `wait`, `save_game`, `load_game`, `write_note`, `ask_strategist` |
 | Conversation | `say`, `barter` |
 | Trade | `trade`, `stop_trading` |
 | Pickpocket | `take`, `plant`, `close_screen` |
 | World map, town map | `travel_to`, `enter_location`, `write_note`; `choose_entrance`, `back_to_world_map` |
-| Menus | `new_game`, `load_game`, `take_character`, `confirm`, `cancel`, `close_screen`, `press_key` |
+| Menus | `new_game`, `load_game`, `take_character`, `create_character`, `confirm`, `cancel`, `close_screen`, `press_key` |
 | Combat, with `--combat model` | `attack` (optionally aimed at a body part, or the weapon's second mode), `go_to`, `use_item`, `equip`, `reload`, `end_turn`, `end_combat` |
 
 **Code** does the rest:
@@ -237,8 +248,10 @@ A model entry needs `model`, `api` and `base_url`. `api` is `openai` for any end
 - **Fights.** The pilot asks for a fight with `request_fight`. Code simulates it a few hundred times and allows it only when winning is more likely than dying. Then it plays every turn: picks the weapon, holds fire when the hit chance is poor, aims at a body part or fires a burst when that promises more damage, never fires a burst with a companion or a bystander in the spray, lights and throws a flare at a target in the dark, uses stimpaks, runs when badly hurt with poor odds.
 - **Movement.** Routes are planned over the whole level, walked in legs, and unlocked doors on the way are opened. A companion standing in a doorway is told to step aside.
 - **Level-ups.** Skill points and perks follow `skill_plan` and `perk_plan` from the configuration.
+- **Health between fights.** Cheapest cure first: the First Aid and Doctor skills (free, a little game time), an antidote when poisoned, RadAway when irradiated, then the same skills and, when one is badly hurt and there are stimpaks to spare, a stimpak for companions. Stimpaks for the character outside a fight, resting and Rad-X stay with the models, because they cost money or days.
 - **Trade, rest, stealing.** The pilot says what to give and take, how long to rest, whose pockets to pick; code operates the screens. For stealing it walks up from behind and shows the chance of being caught for each item.
-- **Companions.** They are listed with their health, weapon and what they carry; `give_item` and `take_item` move things between them and the character, and they count in the odds of a fight.
+- **Companions.** They are listed with their health, weapon and what they carry; `give_item` and `take_item` move things between them and the character, and they count in the odds of a fight. `order_companion` gives an order (leave, stay close, medium distance, keep distance, draw the best weapon, put weapons away): code leads the conversation with the companion to the line that means it. This game has no order to wait.
+- **The character.** At the start the pilot takes one of the three ready-made characters or builds one with `create_character`: seven stats that add up to 40, three tag skills, up to two traits, a name. A character written into the configuration (`character`) is built without asking the models.
 - **Safety.** When the same action fails five times in a row the pilot is warned, and the next failure ends the run. Doing the same thing repeatedly with no effect counts as failing.
 
 ### Settings of the player
@@ -248,6 +261,11 @@ A model entry needs `model`, `api` and `base_url`. `api` is `openai` for any end
 | Key | Meaning |
 |---|---|
 | `language` | Language the models write their advice and thoughts in. |
+| `memory_between_runs` | The switch for memory between games. |
+| `lessons.after_fight` | `notable` (default: only fights that cost something are reported to the strategist), `always` or `never`. `fight_hp_share` and `fight_turns` say what counts as costly; `shown` and `max` limit how many lessons are shown and kept. |
+| `character` | `null`: the models choose or build the character. Or a design to build: `name`, `special` (`ST`, `PE`, `EN`, `CH`, `IN`, `AG`, `LK`, adding up to 40), `tag_skills` (three), `traits` (up to two), `gender`, `age`. |
+| `medic` | Health between fights: `enabled`, `first_aid_below` (share of hit points under which First Aid is tried), `antidote_above`, `radaway_above`, `doctor_for_injuries`, `heal_companions`, `companion_below`, `companion_stimpak_below`, `keep_stimpaks`, `retry_hours` (how long to leave a skill alone after the game refused it). |
+| `watch` | Pauses for a person watching: `reply_ms`, `dialog_ms`, `trade_ms`, `steal_ms`, `character_ms`, `enabled`. |
 | `strategist_every` | Ask the strategist when its advice is this many actions old. |
 | `history_length` | How many recent actions the models are shown. |
 | `combat.played_by` | `code` or `model`. |
@@ -277,7 +295,7 @@ The engine side is `src/game/agent_bridge.cc` with its interface in `src/game/ag
 - **Looking:** `observe`, `examine`, `screenshot`, `map_survey`, `list_files`, `read_file`, `ping`.
 - **In the world:** `move_to`, `move_dir`, `talk`, `use`, `loot`, `pickup`, `use_skill`, `use_item`, `use_item_on`, `equip`, `unequip`, `reload`, `holster`, `draw`, `switch_hand`, `sneak`.
 - **Combat:** `attack` (with optional `mode` and `aim`), `end_turn`, `end_combat`, `start_combat`.
-- **Screens:** `say`, `barter_offer`, `steal_take`, `steal_plant`, `travel`, `enter`, `stop`, `choose_entrance`, `save`, `load`, `skill_up`, `perk_plan`, `note`.
+- **Screens:** `say`, `barter_offer`, `steal_take`, `steal_plant`, `create_character`, `travel`, `enter`, `stop`, `choose_entrance`, `save`, `load`, `skill_up`, `perk_plan`, `note`. `say`, `barter_offer` and the steal commands take `show_ms`: the cursor goes to the line or button first and the command waits that long before it acts.
 - **Raw input**, for screens without a command of their own: `key`, `keys`, `type`, `click`, `drag`, `mouse_move`, `wait`.
 
 `mode` in an answer names the screen: `main_menu`, `character_select`, `map`, `combat`, `dialog`, `barter`, `loot`, `worldmap`, `townmap`, `pipboy`, `message_box`, `death` and others. `agent/bridge.py` is a small client, and `agent/tools.py` shows how the commands are combined.
@@ -291,9 +309,9 @@ Other changes to the engine on this branch: SDL is 2.32.10 (with 2.26.1 the macO
 - The models have played the opening of the game: the cave, the trip to Shady Sands, conversations, trade, picking a pocket, handing items to a companion, fights with rats. The game has not been played to the end.
 - Checked by scripted tests in the game, without models: trade, rest, level-up with a perk, stealing and being caught, aimed shots and bursts, flares, companions, death followed by loading a save.
 - Checked with models only lightly: `--combat model`. Not checked: screenshots, the `anthropic` format.
-- Only the three ready-made characters can be chosen; there is no character creation.
+- Written and checked only against stand-ins for the game, not yet run in the game itself: building one's own character, orders for companions, healing by code, lessons and fight reports, the pauses for a person watching.
 - The atlas covers 47 maps, including every town. The survey that builds it can crash once in a while, because the engine redraws the screen from inside a file read while a map loads; run it again when that happens. An interrupted run leaves the existing files untouched.
-- Models have no memory between separate runs beyond the bestiary, the visited maps and the dialog effects, so a new game repeats early mistakes, such as trying to get back into Vault 13.
+- Lessons start empty. The first games still make the early mistakes, such as trying to get back into Vault 13, until the strategist has written them down.
 
 ## Contributing
 
