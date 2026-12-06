@@ -60,6 +60,7 @@ How the game is run for you:
 - When many actions in a row bring no progress, a stronger model is consulted once. Its advice then appears as A STRONGER MODEL WAS CONSULTED: build on it instead of returning to what was failing.
 - Getting stronger: experience comes from quests and from fights that cost nothing, and a weak character dies on the road. EASY FIGHTS HERE lists opponents on this map that the safety check rates as all but riskless, with the experience they give: take every one of them with request_fight before leaving the map (code fights weak enemies hand to hand to save ammunition, and searches the bodies). An older lesson that says to avoid such creatures was written without these numbers: the list wins. Never start a fight the check doubts just for the experience. In every town take every quest you can find and finish each one that is possible at your level before moving on; ask people for work and follow their leads. Explore a town fully: every map of it, every area, every person with a name, every container that is not somebody's shop stock (TOWN CHECKLIST shows what is left). Leave something undone only when it is too dangerous for now or truly out of reach, and put it in notes to come back to. Do not start a long journey while that list is long.
 - Loot: what belongs to nobody is yours, and everything has a use or a price. THINGS TO TAKE HERE lists what this map still holds: containers with something inside, things lying on the ground, bodies not searched. Take all of it before leaving the map, in caves and ruins as much as in towns: search for containers and bodies, pick_up for things on the ground. Locks are picked only where nobody lives (a cave, a ruin, an abandoned vault): in a town a locked door or box belongs to somebody, picking it is a crime, and the guards who answer it kill in one shot. Code refuses a lockpick with townspeople near and leaves locked things in towns off the list. If anybody tells the character to keep its hands off something, that thing is never touched again. Keep weapons, ammunition, stimpaks, armor, books, tools and anything a quest may want; sell the rest to a trader. A container in somebody's home or shop may have an owner. The sign: a search takes nothing although things are inside, or somebody says to leave their things alone. Such a container is never touched again, whatever it holds and whether or not the place is a shop: a second try makes the owner attack, and the whole town with them. Code drops it from the list and refuses further tries. Mind the weight carried.
+- Traders: what each trader had when last looked at is kept under TRADERS SEEN. A trader's stock does not change from one visit to the next on the same day, so never go back to one who did not have what is wanted, and never open the trade screen just to look again. When nobody in a town sells something (ammunition, a weapon, armor), stop looking for it there: write it in notes, get on with quests and the rest of the town, and buy it in the next town.
 - The road: random encounters cannot be refused and the safety check does not apply to them. NOT FIT FOR THE ROAD lists what is missing (stimpaks, ammunition, health); fix it in town before travelling. travel_to refuses once when the character is not fit; asking again accepts the risk. In a fight that is going badly code runs for the nearest way off the map on its own.
 - Game time matters: healing and travel cost hours and days, and the water deadline is counted in days.
 - Some towns do not allow drawn weapons: have the pilot holster the weapon before entering or talking to guards.
@@ -80,6 +81,7 @@ Rules:
 - On the pickpocket screen take one kind of item per call and close the screen when done.
 - If an action failed, do not repeat it unchanged.
 - Do not save as a routine: code saves at sensible moments (see SAVED GAMES). save_game is for a moment you judge special.
+- Do not go back to a trader listed under TRADERS SEEN without the thing you want: looking again changes nothing.
 - Take what THINGS TO TAKE HERE lists (search, pick_up) when nothing more urgent is at hand, and before leaving a map.
 - EASY FIGHTS HERE are free experience: take them with request_fight unless the strategist says otherwise.
 - In a town work through TOWN CHECKLIST (open quests, people not spoken to, places not entered) rather than leaving early: quests are where experience comes from.
@@ -246,6 +248,7 @@ class Run:
         self.state.setdefault("talked", [])       # "MAP|name" of people spoken to in this game
         self.state.setdefault("out_of_reach", [])  # "place|tile" of things no path led to
         self.state.setdefault("owned", [])         # "place|tile" of containers whose owner will not have them touched
+        self.state.setdefault("traders", {})       # "town|name" -> what the trader had when last looked at
         if args.advice:
             self.state["human_advice"] = args.advice == "on"
 
@@ -517,13 +520,17 @@ class Run:
         takings = self.loot_list(obs)
         if takings:
             parts.append(takings)
+        traders = self.traders_seen(obs)
+        if traders:
+            parts.append(traders)
 
         checklist = self.town_checklist(obs)
         if checklist:
             parts.append(checklist)
         problems = combat.road_problems(obs, self.cfg) if obs["mode"] in ("map", "worldmap", "townmap") else []
         if problems:
-            parts.append("NOT FIT FOR THE ROAD: %s. Fights on the road come uninvited; fix this in town first (sell loot, buy, rest)." % "; ".join(problems))
+            parts.append("NOT FIT FOR THE ROAD: %s. Fights on the road come uninvited; fix this in town first (sell loot, buy, rest). If no trader here "
+                         "has what is missing (TRADERS SEEN), do not circle looking for it: do what else the town offers, then go on carefully." % "; ".join(problems))
 
         died = dict((place, steps) for place, steps in (self.state.get("deaths") or {}).items() if steps)
         if died:
@@ -551,6 +558,34 @@ class Run:
         elif self.state["fail_count"] >= 2:
             parts.append("Note: the last %d attempts of the same action failed. Try another way." % self.state["fail_count"])
         return "\n\n".join(parts)
+
+    def note_trader(self, obs):
+        barter = obs["barter"]
+        goods = [item for item in barter.get("goods", []) if item.get("pid") != 41]
+        town = obs["map"].get("town") or obs["map"].get("name") or "?"
+        entry = {"step": self.state["step"], "day": obs["time"].get("date", ""), "town": town, "map": obs["map"].get("name") or obs["map"]["file"],
+                 "name": barter.get("merchant", "?"), "caps": sum(item.get("qty", 0) for item in barter.get("goods", []) if item.get("pid") == 41),
+                 "goods": ["%s x%d (%d)" % (item["name"], item.get("qty", 1), item.get("price", 0)) for item in goods[:24]],
+                 "kinds": sorted(set(item.get("type", "?") for item in goods))}
+        self.state["traders"]["%s|%s" % (town, entry["name"])] = entry
+        if len(self.state["traders"]) > 40:
+            oldest = min(self.state["traders"], key=lambda key: self.state["traders"][key]["step"])
+            del self.state["traders"][oldest]
+
+    def traders_seen(self, obs):
+        """What the traders met in this game had, the ones of this town first."""
+        traders = self.state.get("traders") or {}
+        if not traders or not obs.get("in_game"):
+            return None
+        town = obs["map"].get("town") or obs["map"].get("name") or "?"
+        lines = []
+        for entry in sorted(traders.values(), key=lambda entry: (entry["town"] != town, -entry["step"]))[:8]:
+            lacking = [word for word, kind in (("ammunition", "ammo"), ("weapons", "weapon"), ("armor", "armor"), ("medicine", "drug")) if kind not in entry["kinds"]]
+            lines.append("  %s (%s, %s; seen %d action(s) ago, %s): %d caps; %s%s" % (
+                entry["name"], entry["town"], entry["map"], self.state["step"] - entry["step"], entry["day"], entry["caps"],
+                ", ".join(entry["goods"][:14]) or "nothing for sale",
+                ". HAS NO " + ", NO ".join(lacking) if lacking else ""))
+        return "TRADERS SEEN (name, where, when; their caps; goods with prices - looking again changes nothing):\n" + "\n".join(lines)
 
     def loot_list(self, obs):
         """What this map still holds for the taking: containers with something
@@ -1104,6 +1139,11 @@ class Run:
             self.pending = None
         elif effects or messages:
             self.journal.record({"type": "world", "step": self.state["step"], "effects": effects, "messages": messages})
+
+        # What a trader has is written down, so that nobody has to go back
+        # and look again.
+        if obs.get("in_game") and obs["mode"] == "barter" and obs.get("barter"):
+            self.note_trader(obs)
 
         # Conversation transcript.
         if obs["mode"] == "dialog" and obs.get("dialog"):
