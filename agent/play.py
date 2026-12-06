@@ -66,7 +66,7 @@ How the game is run for you:
 - Some towns do not allow drawn weapons: have the pilot holster the weapon before entering or talking to guards.
 - In conversations you see what each option requires and, when known, what it does. Their reaction to the last line and every effect (XP, items, flags) is reported after each choice.
 
-Use the journal about enemies and your own notes. Never repeat advice that has just failed; change the approach instead.
+Use the journal about enemies and your own notes. YOUR OWN EARLIER ADVICE lists what you said the last times you were asked, and THE LAST ACTIONS IN SHORT what came of it: you have no other memory of it. Never repeat advice that has failed or brought nothing; when you see yourself saying the same thing a third time, the plan is wrong - change it.
 
 Answer with one JSON object and nothing else:
 {"assessment": "1-2 sentences about the situation", "advice": "the next concrete steps for the pilot (1-3 steps; name object ids, tiles, area letters, option numbers)", "plan": ["up to 6 short lines, most urgent first"], "notes": ["up to 12 short lasting facts worth remembering; this replaces the old list, so keep what still matters"], "lessons": ["0-3 new conclusions for the future, each one full sentence that makes sense on its own; leave empty when there is nothing new, and never repeat a lesson already listed"]}
@@ -454,14 +454,51 @@ class Run:
 
     # ----- prompts
 
-    def history_text(self, length=None):
+    def history_text(self, length=None, reasons=False):
         lines = []
         for entry in self.state["history"][-int(length or self.cfg.get("history_length", 10)):]:
             text = "step %d [%s] %s -> %s" % (entry["step"], entry["mode"], entry["action"], entry["result"])
+            if reasons and entry.get("why"):
+                text += " | the pilot's reason: " + entry["why"]
             if entry.get("effects"):
                 text += " | effects: " + "; ".join(entry["effects"][:8])
             lines.append(text)
         return lines
+
+    def digest(self, length=60):
+        """The last actions boiled down, so that going round in circles shows:
+        where the character has been, what it did how often, what it got."""
+        entries = [entry for entry in self.state["history"][-length:] if not entry["action"].startswith("(")]
+        if len(entries) < 12:
+            return None
+        trail = []
+        for entry in entries:
+            place = entry.get("place")
+            if place and (not trail or trail[-1][0] != place):
+                trail.append([place, 0])
+            if trail:
+                trail[-1][1] += 1
+        done = {}
+        for entry in entries:
+            name = entry["action"].split("(", 1)[0]
+            tally = done.setdefault(name, [0, 0])
+            tally[0] += 1
+            tally[1] += 0 if entry.get("ok", True) else 1
+        gains = [effect for entry in entries for effect in entry.get("effects") or []
+                 if effect.startswith(("XP +", "LEVEL UP", "NEW QUEST", "QUEST DONE", "caps ", "gained "))]
+        same = {}
+        for entry in entries:
+            same[entry["action"]] = same.get(entry["action"], 0) + 1
+        repeated = sorted(((count, action) for action, count in same.items() if count >= 3), reverse=True)[:5]
+        lines = ["THE LAST %d ACTIONS IN SHORT (decisions %d to %d):" % (len(entries), entries[0]["step"], entries[-1]["step"])]
+        if trail:
+            lines.append("  where: " + " -> ".join("%s (%d)" % (place, count) for place, count in trail[-14:]))
+        lines.append("  what: " + ", ".join("%s x%d%s" % (name, tally[0], " (%d failed)" % tally[1] if tally[1] else "")
+                                            for name, tally in sorted(done.items(), key=lambda pair: -pair[1][0])))
+        if repeated:
+            lines.append("  the very same action several times: " + "; ".join("%s x%d" % (action[:60], count) for count, action in repeated))
+        lines.append("  what it brought: " + ("; ".join(gains[-10:]) if gains else "NOTHING - no experience, no quest, no caps, no item"))
+        return "\n".join(lines)
 
     def context_text(self, obs, for_pilot, history=None):
         opts = {"ascii_map": not self.args.no_ascii_map, "combat_detail": self.cfg["combat"]["played_by"] == "model"}
@@ -501,7 +538,17 @@ class Run:
                 text += "\nITS EFFECTS: " + "; ".join(last["effects"])
             parts.append(text)
 
-        history = self.history_text(history)
+        if not for_pilot:
+            said = self.state.get("advice_log") or []
+            if said:
+                parts.append("YOUR OWN EARLIER ADVICE (oldest first; you have no other memory of it):\n" + "\n".join(
+                    "  at decision %d%s [%s]: %s" % (entry["step"], " (the stronger model)" if entry.get("role") == "escalation" else "", entry["why"], entry["advice"])
+                    for entry in said[-6:]))
+            short = self.digest()
+            if short:
+                parts.append(short)
+
+        history = self.history_text(history, reasons=not for_pilot)
         if len(history) > 1:
             parts.append("RECENT ACTIONS (oldest first):\n" + "\n".join("  " + line for line in history[:-1]))
 
@@ -759,6 +806,8 @@ class Run:
         self.state["advice"] = advice
         self.state["advice_step"] = self.state["step"]
         self.state["advice_role"] = role
+        self.state["advice_log"] = (self.state.get("advice_log") or [])[-7:] + [
+            {"step": self.state["step"], "role": role, "why": reason[:70], "advice": advice[:400]}]
         self.panel(strategist=self.advice_text(), **self.panel_titles(human=for_human))
 
         if for_human:
@@ -1325,7 +1374,7 @@ class Run:
         text = "; ".join(done)
         self.log("NAWYKI (%s): %s" % (what, text), "green")
         self.state["history"].append({"step": self.state["step"], "mode": "map", "action": "(code) %s" % what, "result": text[:500], "effects": [], "ok": True})
-        self.state["history"] = self.state["history"][-40:]
+        self.state["history"] = self.state["history"][-90:]
         self.journal.record({"type": "habits", "step": self.state["step"], "what": what, "done": done})
         self.pilot_show(["(%s) %s" % (self.words("code"), line) for line in done])
         fresh = self.observe()
@@ -1561,11 +1610,12 @@ class Run:
             self.need_strategy = "the pilot asks: " + str(call["args"].get("question", ""))[:200]
 
         self.state["step"] += 1
-        entry = {"step": self.state["step"], "mode": obs["mode"], "action": action_text, "result": outcome.text[:500], "effects": [], "ok": outcome.ok}
+        entry = {"step": self.state["step"], "mode": obs["mode"], "action": action_text, "result": outcome.text[:500], "effects": [], "ok": outcome.ok,
+                 "why": thought[:160], "place": (obs.get("map") or {}).get("name") or (obs.get("map") or {}).get("file") or obs["mode"]}
         if dialog_choice:
             entry["dialog_choice"] = dialog_choice
         self.state["history"].append(entry)
-        self.state["history"] = self.state["history"][-40:]
+        self.state["history"] = self.state["history"][-90:]
         self.pending = entry
         self.journal.record({"type": "decision", "step": self.state["step"], "mode": obs["mode"], "thought": thought, "tool": call["name"], "args": call["args"],
                              "ok": outcome.ok, "result": outcome.text, "advice": self.state["advice"], "tokens_in": reply.tokens_in,

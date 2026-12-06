@@ -262,6 +262,8 @@ A model entry needs `model`, `api` and `base_url`. `api` is `openai` for any end
 
 ### Who does what
 
+Every question to a model is a conversation of its own: the models remember nothing between two questions except what the program shows them again. For the strategist that is its current plan and notes, its own last six pieces of advice with the reason it was asked each time, the last ten actions with the pilot's stated reason, result and effects, and a digest of the last sixty actions (where the character went, what it did how often, which very same action it repeated, and what all of it brought), so that going round in circles is visible to the one who can stop it.
+
 **The strategist** gets the situation as text, the journal about the creatures in sight, the maps visited and the atlas, a checklist of what is left in the town, a warning when the character is not fit for the road, the conversation so far, recent actions with their effects, and its own plan and notes. It answers with a short assessment, advice for the next steps, a plan, and notes to keep. It is asked at the start, when the screen or the map changes, at every new line of a conversation, after a failed action, after a fight, a level-up or a quest change, when its advice is a few actions old, and when the pilot asks for it.
 
 **The pilot** gets the same situation plus the advice, and calls exactly one tool. The tools depend on the screen:
