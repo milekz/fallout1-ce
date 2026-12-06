@@ -412,6 +412,15 @@ def execute(name, args, ctx):
         return call("say", option=option, show_ms=show_ms(cfg, "dialog_ms") or None)
 
     if name == "travel_to":
+        # Fights on the road come uninvited. A character that is not fit for
+        # one is told so once; asking again means the risk is accepted.
+        state = ctx.get("state")
+        problems = combat.road_problems(obs, cfg)
+        if problems and state is not None and state["step"] - state.get("road_warned_step", -99) > int((cfg.get("road") or {}).get("warn_again_after", 12)):
+            state["road_warned_step"] = state["step"]
+            return Outcome(False, "NOT STARTED - not fit for the road: %s. Random encounters cannot be refused, and this is how characters die. "
+                                  "Go back into the town (enter_location) and fix it: sell loot, buy stimpaks and ammunition, rest. "
+                                  "If it cannot be fixed, call travel_to again to go anyway." % "; ".join(problems))
         if args.get("town"):
             wanted = str(args["town"]).strip().lower()
             for town in (obs.get("worldmap") or {}).get("towns", []):

@@ -55,6 +55,8 @@ How the game is run for you:
 - go_to opens unlocked doors on the way by itself; locked doors need use_skill lockpick or a key.
 - Saving is done by code, the way a careful person does it: at a place seen for the first time, after a quest or a new level, before a doubtful fight or a theft, and every now and then. A few saves are kept (SAVED GAMES). Do not ask the pilot to save as a routine. After a disaster advise load_game; when the latest save leads straight back into the same trouble, load_game with back=1 takes an older one.
 - When many actions in a row bring no progress, a stronger model is consulted once. Its advice then appears as A STRONGER MODEL WAS CONSULTED: build on it instead of returning to what was failing.
+- Getting stronger: experience comes from quests far more than from fights, and a weak character dies on the road. In every town take every quest you can find and finish each one that is possible at your level before moving on; ask people for work and follow their leads. Explore a town fully: every map of it, every area, every person with a name, every container that is not somebody's shop stock (TOWN CHECKLIST shows what is left). Leave something undone only when it is too dangerous for now or truly out of reach, and put it in notes to come back to. Do not start a long journey while that list is long.
+- The road: random encounters cannot be refused and the safety check does not apply to them. NOT FIT FOR THE ROAD lists what is missing (stimpaks, ammunition, health); fix it in town before travelling. travel_to refuses once when the character is not fit; asking again accepts the risk. In a fight that is going badly code runs for the nearest way off the map on its own.
 - Game time matters: healing and travel cost hours and days, and the water deadline is counted in days.
 - Some towns do not allow drawn weapons: have the pilot holster the weapon before entering or talking to guards.
 - In conversations you see what each option requires and, when known, what it does. Their reaction to the last line and every effect (XP, items, flags) is reported after each choice.
@@ -74,6 +76,7 @@ Rules:
 - On the pickpocket screen take one kind of item per call and close the screen when done.
 - If an action failed, do not repeat it unchanged.
 - Do not save as a routine: code saves at sensible moments (see SAVED GAMES). save_game is for a moment you judge special.
+- In a town work through TOWN CHECKLIST (open quests, people not spoken to, places not entered) rather than leaving early: quests are where experience comes from.
 - Act on the LESSONS listed in the state: they are conclusions from earlier fights and games.
 - At the start of a new game you may take a ready-made character or build your own with create_character; follow the strategist's advice on which.
 - Before the tool call write one short sentence in LANGUAGE saying what you do and why."""
@@ -229,6 +232,8 @@ class Run:
         self.state.setdefault("progress_step", self.state["step"])
         self.state["seen_maps"] = sorted(set(place_key(*entry.rsplit("/", 1)) for entry in self.state.get("seen_maps", []) if "/" in entry))
         self.state.setdefault("seen_lines", [])
+        self.state.setdefault("areas_seen", {})   # place -> areas entered in this game
+        self.state.setdefault("talked", [])       # "MAP|name" of people spoken to in this game
         if args.advice:
             self.state["human_advice"] = args.advice == "on"
 
@@ -489,6 +494,13 @@ class Run:
         if self.state["notes"]:
             parts.append("NOTES:\n" + "\n".join("  - " + line for line in self.state["notes"]))
 
+        checklist = self.town_checklist(obs)
+        if checklist:
+            parts.append(checklist)
+        problems = combat.road_problems(obs, self.cfg) if obs["mode"] in ("map", "worldmap", "townmap") else []
+        if problems:
+            parts.append("NOT FIT FOR THE ROAD: %s. Fights on the road come uninvited; fix this in town first (sell loot, buy, rest)." % "; ".join(problems))
+
         saved = self.saves.describe()
         if saved:
             parts.append("SAVED GAMES (made by code at sensible moments): " + saved)
@@ -508,6 +520,66 @@ class Run:
         elif self.state["fail_count"] >= 2:
             parts.append("Note: the last %d attempts of the same action failed. Try another way." % self.state["fail_count"])
         return "\n\n".join(parts)
+
+    def town_checklist(self, obs):
+        """What is left to do and see in the town the character is in."""
+        if not obs.get("in_game") or obs["mode"] != "map" or not (self.cfg.get("town_checklist") or {}).get("enabled", True):
+            return None
+        game_map = obs["map"]
+        town = game_map.get("town")
+        if not town:
+            return None
+        lines = []
+
+        quests = [quest for quest in obs.get("quests") or [] if not quest.get("completed")]
+        here = [quest for quest in quests if str(quest.get("location", "")).lower() in town.lower() or town.lower() in str(quest.get("location", "")).lower()]
+        if here:
+            lines.append("open quests here: " + "; ".join(quest["text"] for quest in here[:8]))
+        elsewhere = [quest for quest in quests if quest not in here]
+        if elsewhere:
+            lines.append("open quests elsewhere: " + "; ".join("[%s] %s" % (quest["location"], quest["text"]) for quest in elsewhere[:6]))
+        if not quests:
+            lines.append("open quests: none taken yet - ask the people here for work")
+
+        unseen = []
+        for entry in sorted(self.knowledge.maps.values(), key=lambda entry: entry.get("file", "")):
+            if entry.get("town") != town:
+                continue
+            for level in entry.get("levels", []):
+                if place_key(entry["file"], level["level"]) not in self.state["seen_maps"]:
+                    inside = []
+                    if level.get("people"):
+                        inside.append("people: " + ", ".join(sorted(level["people"])[:5]))
+                    if level.get("creatures"):
+                        inside.append("creatures: " + ", ".join("%s x%d" % pair for pair in sorted(level["creatures"].items())[:4]))
+                    unseen.append("%s \"%s\" level %d%s" % (entry["file"], entry.get("name", ""), level["level"], " (%s)" % "; ".join(inside) if inside else ""))
+        if unseen:
+            lines.append("parts of this town not visited yet: " + "; ".join(unseen[:8]) + " (skip what lies behind a door that will not open, and what is too dangerous at your level)")
+
+        place = place_key(game_map["file"], game_map.get("level", 0))
+        entered = self.state["areas_seen"].get(place, [])
+        rooms = []
+        for area in obs.get("areas", []):
+            alias = self.world.alias(game_map["file"], game_map.get("level", 0), area["id"])
+            if alias not in entered and area.get("size", 0) >= 12:
+                rooms.append(alias)
+        if rooms:
+            lines.append("areas of this map not entered yet: %s (one with no door and no path to it is sealed off: leave it)" % ", ".join(sorted(rooms)[:12]))
+
+        base = place.split("/")[0]
+        strangers = sorted(set(critter["name"] for critter in obs.get("critters", [])
+                               if critter.get("can_talk") and not critter.get("dead") and not critter.get("party_member") and not critter.get("hostile")
+                               and "%s|%s" % (base, critter["name"]) not in self.state["talked"]))
+        if strangers:
+            lines.append("people here not spoken to yet: " + ", ".join(strangers[:14]))
+
+        loot = [obj for obj in obs.get("objects", []) if obj.get("kind") == "container" and obj.get("items") and not obj.get("locked")]
+        if loot:
+            lines.append("containers with something inside: " + ", ".join("#%d %s" % (obj["id"], obj["name"]) for obj in loot[:8]))
+
+        if not lines:
+            return None
+        return "TOWN CHECKLIST - %s (finish what is possible here before moving on):\n%s" % (town, "\n".join("  " + line for line in lines))
 
     def frame(self, role):
         """PNG of the screen for a model, when screenshots are switched on."""
@@ -883,7 +955,16 @@ class Run:
                 self.state["seen_maps"].append(place)
                 progress.append("new place")
                 self.milestones.insert(0, "first time at %s" % (obs["map"].get("name") or obs["map"]["file"]))
+            for area in obs.get("areas", []):
+                if area.get("here"):
+                    entered = self.state["areas_seen"].setdefault(place, [])
+                    alias = self.world.alias(obs["map"]["file"], obs["map"].get("level", 0), area["id"])
+                    if alias not in entered:
+                        entered.append(alias)
             if obs["mode"] == "dialog" and obs.get("dialog"):
+                person = "%s|%s" % (place.split("/")[0], obs["dialog"].get("npc", "?"))
+                if person not in self.state["talked"]:
+                    self.state["talked"] = (self.state["talked"] + [person])[-600:]
                 line = "%s/%s/%s" % (obs["map"]["file"], obs["dialog"].get("npc", "?"), obs["dialog"].get("node", "?"))
                 if line not in self.state["seen_lines"]:
                     self.state["seen_lines"] = (self.state["seen_lines"] + [line])[-600:]
@@ -1073,7 +1154,7 @@ class Run:
                 self.state["talk"].append("You: " + chosen["text"].lstrip("* ").strip())
 
         ctx = {"bridge": self.bridge, "obs": obs, "cfg": merge(self.cfg, self.cfg["combat"]), "world": self.world, "log": lambda text: self.log(text, "red"),
-               "saves": self.saves}
+               "saves": self.saves, "state": self.state}
         try:
             outcome = tools.execute(call["name"], call["args"], ctx)
         except bridge_module.BridgeError:

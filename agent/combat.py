@@ -14,12 +14,16 @@ OPPOSITE = {"N": "S", "NE": "SW", "E": "W", "SE": "NW", "S": "N", "SW": "NE", "W
 CRIT_BONUS = {"eyes": 60, "head": 40, "groin": 30, "arms": 30, "legs": 20, "torso": 0}
 
 # What the combat code remembers within one fight.
-_fight = {"flares": set(), "sidesteps": 0}
+_fight = {"flares": set(), "sidesteps": 0, "swaps": 0, "flee": False, "odds_turn": None, "odds_said": False}
 
 
 def new_fight():
     _fight["flares"] = set()
     _fight["sidesteps"] = 0
+    _fight["swaps"] = 0        # times the weapon was changed for a better one
+    _fight["flee"] = False     # running for the way off the map
+    _fight["odds_turn"] = None  # the turn in which the odds were last weighed
+    _fight["odds_said"] = False
 
 
 def _attacks_per_turn(ap, cost):
@@ -63,11 +67,70 @@ def weapon_options(player):
     return options
 
 
-def best_weapon(player, enemies_far, ranged_bias=1.6):
+def scored_weapons(player, enemies_far, ranged_bias=1.6):
+    """The usable ways to attack, each with a score for the situation."""
     options = [option for option in weapon_options(player) if option["usable"]]
     for option in options:
         option["score"] = option["rating"] * (ranged_bias if option["ranged"] and enemies_far else 1.0)
-    return max(options, key=lambda option: option["score"])
+    return options
+
+
+def best_weapon(player, enemies_far, ranged_bias=1.6):
+    return max(scored_weapons(player, enemies_far, ranged_bias), key=lambda option: option["score"])
+
+
+def road_problems(obs, cfg):
+    """What makes the character unfit for a journey, as short phrases. On the
+    road fights come uninvited, and the safety check cannot refuse them."""
+    settings = cfg.get("road") or {}
+    if not settings.get("enabled", True) or not obs.get("in_game"):
+        return []
+    player = obs["player"]
+    inventory = player.get("inventory", [])
+    problems = []
+
+    stimpaks = sum(item["qty"] for item in inventory if item["pid"] in STIMPAK_PIDS)
+    wanted = int(settings.get("min_stimpaks", 2))
+    if stimpaks < wanted:
+        problems.append("%s (have at least %d)" % ("no stimpaks" if stimpaks == 0 else "only %d stimpak%s" % (stimpaks, "" if stimpaks == 1 else "s"), wanted))
+
+    guns = [item for item in inventory if item.get("type") == "weapon" and (item.get("weapon") or {}).get("ammo_max")
+            and (item["weapon"].get("range", 1) > 2) and item["weapon"].get("min_st", 0) <= player["special"]["ST"] + 2]
+    if not guns:
+        problems.append("no gun")
+    else:
+        def rounds(gun):
+            weapon = gun["weapon"]
+            spare = sum(item.get("qty", 1) * max(1, item.get("rounds", 1)) for item in inventory
+                        if item.get("type") == "ammo" and item.get("caliber") == weapon.get("caliber"))
+            return weapon.get("ammo", 0) + spare
+        best = max(guns, key=rounds)
+        if rounds(best) < int(settings.get("min_rounds", 12)):
+            problems.append("only %d round%s for the %s (have at least %d)" % (rounds(best), "" if rounds(best) == 1 else "s", best["name"], int(settings.get("min_rounds", 12))))
+
+    if player["hp"] < player["max_hp"] * float(settings.get("min_hp_share", 0.7)):
+        problems.append("hurt: %d of %d hit points (heal or rest first)" % (player["hp"], player["max_hp"]))
+    return problems
+
+
+def flee_step(bridge, hostiles, steps_left, act):
+    """One turn of running away: to the nearest way off the map that does not
+    lead through the enemy, else simply away from the nearest enemy. Returns
+    False when there was nowhere to go."""
+    nearest = min(hostiles, key=lambda critter: critter["dist"])
+    away = OPPOSITE.get(nearest.get("dir"), "N")
+    reach = max(2, steps_left)
+    full = bridge.observe()  # with the map this time: the exits are listed there
+    exits = [exit_info for area in full.get("areas", []) for exit_info in area.get("exits", [])]
+    if exits:
+        # An exit behind the enemy is a last resort.
+        goal = min(exits, key=lambda exit_info: (exit_info.get("dir") == nearest.get("dir") and exit_info["dist"] > nearest["dist"], exit_info["dist"]))
+        if act("move_to", tile=goal["tile"]).get("ok"):
+            return True
+        # Too far for the game to plot a path in one go: head that way.
+        if goal.get("dir") and act("move_dir", dir=goal["dir"], dist=reach).get("ok"):
+            return True
+    return bool(act("move_dir", dir=away, dist=reach).get("ok"))
 
 
 def attack_plans(player, target, ap, cfg):
@@ -252,6 +315,7 @@ def play_turn(bridge, cfg, log):
     min_to_hit = int(cfg.get("min_to_hit", 35))
     heal_below = float(cfg.get("heal_below", 0.4))
     moved_without_gain = 0
+    cornered = False  # tried to run this turn and could not
 
     for _step in range(16):
         obs = bridge.observe(map=False)
@@ -285,17 +349,49 @@ def play_turn(bridge, cfg, log):
             act("use_item", item=stimpak["pid"])
             continue
 
-        # Badly hurt, nothing to heal with and the odds are against us: run.
-        if not stimpak and player["hp"] <= player["max_hp"] * 0.3 and steps_left > 0:
-            win, death, _weapon = estimate(obs, hostiles, trials=150)
-            if death > win:
-                nearest = min(hostiles, key=lambda critter: critter["dist"])
-                log("    walka: ucieczka (wygrana %d%%, smierc %d%%)" % (round(win * 100), round(death * 100)))
-                act("move_dir", dir=OPPOSITE.get(nearest["dir"], "N"), dist=max(2, steps_left))
-                act("end_turn")
-                break
+        # 2. A fight more likely lost than won is not fought: the odds are
+        # weighed at the start of every turn of ours, from the first one on
+        # (an ambush is not asked for, so nothing has checked it before), and
+        # when they are bad the character runs for the way off the map.
+        if cfg.get("flee", True) and _fight["odds_turn"] != combat.get("turn"):
+            _fight["odds_turn"] = combat.get("turn")
+            # Whoever is on the side of an enemy and stands near will join,
+            # even if it has not turned on the character yet.
+            sides = set(critter.get("team") for critter in hostiles if critter.get("team") is not None)
+            near = int(cfg.get("fight_join_radius", 12)) * 2
+            joining = [critter for critter in obs.get("critters", [])
+                       if not critter.get("hostile") and not critter.get("dead") and not critter.get("party_member")
+                       and critter.get("team") in sides and critter["dist"] <= near]
+            win, death, _weapon = estimate(obs, hostiles + joining, trials=200)
+            if not _fight["odds_said"]:
+                _fight["odds_said"] = True
+                log("    walka: ocena szans: wygrana %d%%, smierc %d%% (wrogow: %d%s)" % (
+                    round(win * 100), round(death * 100), len(hostiles), ", dolaczy zapewne %d" % len(joining) if joining else ""))
+            if _fight["flee"]:
+                # Once running, turn round only for a clearly better fight.
+                if win >= float(cfg.get("flee_return_win", 0.7)) and win > death:
+                    _fight["flee"] = False
+                    log("    walka: szanse sie poprawily (wygrana %d%%, smierc %d%%) - koniec ucieczki" % (round(win * 100), round(death * 100)))
+            elif death > win and death >= float(cfg.get("flee_death_chance", 0.5)):
+                _fight["flee"] = True
+                log("    walka: ucieczka do wyjscia z mapy (wygrana %d%%, smierc %d%%)" % (round(win * 100), round(death * 100)))
+                done.append("the odds were bad (win %d%%, death %d%%): running for the way off the map" % (round(win * 100), round(death * 100)))
 
-        # 2. Pick a target: the one most likely to go down, closest first.
+        if _fight["flee"] and steps_left > 0 and not cornered:
+            # Nobody near any more: the fight may simply be called off.
+            if min(critter["dist"] for critter in hostiles) >= 12:
+                act("end_combat")
+                check = bridge.observe(map=False)
+                if check["mode"] != "combat" or not check["combat"].get("active"):
+                    break
+            if flee_step(bridge, hostiles, steps_left, act):
+                check = bridge.observe(map=False)
+                if check["mode"] == "combat" and check["combat"].get("active"):
+                    act("end_turn")
+                break
+            cornered = True  # nowhere to run: fight on this turn
+
+        # 3. Pick a target: the one most likely to go down, closest first.
         def worth(critter):
             return (critter.get("shot") != "ok", -critter.get("to_hit", 0), critter["hp"], critter["dist"])
 
@@ -306,7 +402,7 @@ def play_turn(bridge, cfg, log):
         cost = max(1, attack.get("ap_cost", 3))
         melee = attack.get("range", 1) <= 2
 
-        # 3. Shooting into the dark: light a flare and throw it at the target.
+        # 4. Shooting into the dark: light a flare and throw it at the target.
         flare = next((item for item in player["inventory"] if item["pid"] == FLARE_PID), None)
         lit = next((item for item in player["inventory"] if item["pid"] == LIT_FLARE_PID), None)
         if (cfg.get("use_flares", True) and not melee and shot in ("ok", "not_enough_ap") and target.get("to_hit", 0) < min_to_hit
@@ -326,14 +422,25 @@ def play_turn(bridge, cfg, log):
                 act("end_turn")
                 break
 
-        # 4. Right weapon in hand.
-        far = any(critter["dist"] > 2 for critter in hostiles)
-        weapon = best_weapon(player, far, float(cfg.get("ranged_bias", 1.6)))
+        # 5. Right weapon in hand. Changing it costs action points, so it is
+        # changed only when what is held cannot be used, or for a clear gain,
+        # and not back and forth: an enemy stepping away or closing in is no
+        # reason to swap a knife for a pistol and back every turn.
+        far = all(critter["dist"] > 2 for critter in hostiles)
+        options = scored_weapons(player, far, float(cfg.get("ranged_bias", 1.6)))
+        weapon = max(options, key=lambda option: option["score"])
         wanted = weapon["name"] if weapon["pid"] is not None else "unarmed"
         if wanted != holding and ap >= 2 + weapon["ap"]:
-            answer = act("unequip") if weapon["pid"] is None else act("equip", item=weapon["pid"])
-            if answer.get("ok"):
-                continue
+            current = next((option for option in options if (option["name"] if option["pid"] is not None else "unarmed") == holding), None)
+            useless = current is None or shot == "no_ammo"
+            clear_gain = (current is not None and weapon["score"] >= current["score"] * float(cfg.get("weapon_switch_gain", 1.2))
+                          and _fight["swaps"] < int(cfg.get("weapon_switches", 2)))
+            if useless or clear_gain:
+                answer = act("unequip") if weapon["pid"] is None else act("equip", item=weapon["pid"])
+                if answer.get("ok"):
+                    if not useless:
+                        _fight["swaps"] += 1
+                    continue
 
         if shot == "no_ammo":
             if act("reload").get("ok"):
@@ -343,14 +450,14 @@ def play_turn(bridge, cfg, log):
             act("end_turn")
             break
 
-        # 5. A companion stands in the line of fire: step aside.
+        # 6. A companion stands in the line of fire: step aside.
         if target.get("blocked_by_ally") and steps_left > 0 and _fight["sidesteps"] < 3:
             side = ["NE", "SE", "NW", "SW", "E", "W"][_fight["sidesteps"] % 6]
             _fight["sidesteps"] += 1
             if act("move_dir", dir=side, dist=1).get("ok"):
                 continue
 
-        # 6. Attack when the shot is good enough: plain, aimed at a body
+        # 7. Attack when the shot is good enough: plain, aimed at a body
         # part, or a burst, whichever promises the most damage this turn.
         plan = None
         if target.get("modes"):
@@ -368,7 +475,7 @@ def play_turn(bridge, cfg, log):
                 break
             continue
 
-        # 7. No good shot: get closer if that can help, otherwise hold fire.
+        # 8. No good shot: get closer if that can help, otherwise hold fire.
         closing = ("ok", "out_of_range", "aim_blocked", "not_enough_ap") if melee else ("ok", "out_of_range", "aim_blocked")
         if steps_left > 0 and target["dist"] > 1 and shot in closing and moved_without_gain < 2:
             before = target["dist"]

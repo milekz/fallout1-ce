@@ -111,6 +111,18 @@
     "after_steps": 15,
     "comment": "When after_steps decisions in a row bring no progress (no experience, quest change, new place, new item or new line of a conversation), the model in the 'escalation' role is asked once for a different approach; then the new advice gets as long again. ./switch-model.sh eskalacja <model> changes who that is."
   },
+  "road": {
+    "enabled": true,
+    "min_stimpaks": 2,
+    "min_rounds": 12,
+    "min_hp_share": 0.7,
+    "warn_again_after": 12,
+    "comment": "Fitness for a journey. With fewer stimpaks or rounds for the gun than this, or less than min_hp_share of hit points, the models are shown NOT FIT FOR THE ROAD, and travel_to refuses once (asking again goes anyway; the next refusal comes after warn_again_after decisions)."
+  },
+  "town_checklist": {
+    "enabled": true,
+    "comment": "Shows the models what is left in the town they are in: open quests, parts of the town and areas of the map not visited in this game, people not spoken to, containers with something inside."
+  },
   "strategist_every": 4,
   "history_length": 10,
   "combat": {
@@ -125,7 +137,12 @@
     "aim_min_to_hit": 50,
     "crit_value": 1.5,
     "burst": "auto",
-    "comment": "aimed_shots: code aims at body parts when that deals more damage; aim_min_to_hit: the lowest chance to hit for an aimed shot; crit_value: how much more a critical hit is worth; burst: auto or never (a burst is never fired when a companion or a bystander stands in the spray)."
+    "flee": true,
+    "flee_death_chance": 0.5,
+    "flee_return_win": 0.7,
+    "weapon_switch_gain": 1.2,
+    "weapon_switches": 2,
+    "comment": "aimed_shots: code aims at body parts when that deals more damage; aim_min_to_hit: the lowest chance to hit for an aimed shot; crit_value: how much more a critical hit is worth; burst: auto or never (a burst is never fired when a companion or a bystander stands in the spray). flee: at the start of each of its turns code weighs the odds, also in a fight it did not ask for, and when dying is likelier than winning and at least flee_death_chance it runs for the nearest way off the map; it turns back only when winning reaches flee_return_win. weapon_switch_gain: the weapon in hand is changed mid-fight only when another is this many times better (or the one in hand cannot be used), at most weapon_switches times a fight."
   },
   "loop_guard": {
     "warn_after": 5

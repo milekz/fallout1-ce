@@ -21,18 +21,44 @@ def _save(path, data):
     os.replace(tmp, path)
 
 
+def map_key(map_file):
+    """One name for a map. The game calls it X.MAP on the first visit and
+    X.SAV on later ones (the copy it keeps of a map already seen)."""
+    return os.path.splitext(str(map_file))[0].upper() + ".MAP"
+
+
 class World:
     """Maps seen so far: their rooms, doors, exits and who lives there."""
 
     def __init__(self, path):
         self.path = path
         self.data = _load(path, {"maps": {}})
+        # Files written before the two names of a map were told to be one.
+        merged = {}
+        for name in sorted(self.data["maps"], key=lambda name: (map_key(name) != name, name)):
+            entry = self.data["maps"][name]
+            kept = merged.setdefault(map_key(name), entry)
+            if kept is entry:
+                continue
+            for level_name, level in entry.get("levels", {}).items():
+                old = kept["levels"].get(level_name)
+                if old is None:
+                    kept["levels"][level_name] = level
+                    continue
+                for area_id, area in level.get("areas", {}).items():
+                    if area_id in old["areas"]:
+                        old["areas"][area_id]["visited"] = old["areas"][area_id].get("visited") or area.get("visited", False)
+                    elif area["alias"] not in [other["alias"] for other in old["areas"].values()]:
+                        old["areas"][area_id] = area
+                old["people"] = sorted(set(old.get("people", [])) | set(level.get("people", [])))[:40]
+                old["visits"] = old.get("visits", 0) + level.get("visits", 0)
+        self.data["maps"] = merged
 
     def save(self):
         _save(self.path, self.data)
 
     def _level(self, map_file, level):
-        entry = self.data["maps"].setdefault(map_file, {"name": "", "town": "", "levels": {}})
+        entry = self.data["maps"].setdefault(map_key(map_file), {"name": "", "town": "", "levels": {}})
         return entry["levels"].setdefault(str(level), {"areas": {}, "exits": [], "people": [], "visits": 0})
 
     def alias(self, map_file, level, area_id):
@@ -53,7 +79,7 @@ class World:
         if not obs.get("in_game") or obs["mode"] not in ("map", "combat"):
             return
         game_map = obs["map"]
-        entry = self.data["maps"].setdefault(game_map["file"], {"name": "", "town": "", "levels": {}})
+        entry = self.data["maps"].setdefault(map_key(game_map["file"]), {"name": "", "town": "", "levels": {}})
         entry["name"] = game_map.get("name", "")
         entry["town"] = game_map.get("town", "")
         level = self._level(game_map["file"], game_map["level"])
@@ -88,6 +114,7 @@ class World:
 
     def render(self, current_file=None, limit=14):
         lines = []
+        current_file = map_key(current_file) if current_file else None
         names = sorted(self.data["maps"], key=lambda name: (name != current_file, name))
         for map_file in names[:limit]:
             entry = self.data["maps"][map_file]
