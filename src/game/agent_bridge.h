@@ -63,6 +63,10 @@ bool agent_bridge_human();
 // key was the take-over key, which must not reach the game.
 bool agent_bridge_hotkey(int scancode, bool down);
 
+// A click in the window, in the coordinates of mouse events. True when it
+// landed on the side panel (and was dealt with there).
+bool agent_bridge_click(int x, int y);
+
 // True when keyboard and mouse belong to the remote player.
 static inline bool agent_bridge_blocks_input()
 {

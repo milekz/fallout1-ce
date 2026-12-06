@@ -4,3 +4,5 @@ __pycache__/
 knowledge/
 roles.json
 control.json
+hud.json
+config.local.json

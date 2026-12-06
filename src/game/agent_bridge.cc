@@ -73,6 +73,7 @@
 #include "plib/gnw/memory.h"
 #include "plib/gnw/mouse.h"
 #include "plib/gnw/svga.h"
+#include "plib/gnw/text.h"
 
 namespace fallout {
 
@@ -99,6 +100,7 @@ int agent_bridge_called_shot() { return HIT_LOCATION_UNCALLED; }
 void agent_bridge_attack_reset() { }
 bool agent_bridge_human() { return false; }
 bool agent_bridge_hotkey(int scancode, bool down) { return false; }
+bool agent_bridge_click(int x, int y) { return false; }
 void agent_bridge_worldmap_publish(const AgentWorldmapState* state) { }
 bool agent_bridge_worldmap_take_request(int* type, int* x, int* y) { return false; }
 void agent_bridge_townmap_publish(const AgentTownmapState* state) { }
@@ -356,8 +358,19 @@ bool parse_request(const std::string& line, Request& request)
                         break;
                     case 'u':
                         if (i + 4 < n) {
+                            // Kept as UTF-8; whoever shows the text decides
+                            // what to make of letters the game font lacks.
                             unsigned int code = (unsigned int)strtoul(line.substr(i + 1, 4).c_str(), NULL, 16);
-                            value.push_back(code < 0x100 ? (char)code : '?');
+                            if (code < 0x80) {
+                                value.push_back((char)code);
+                            } else if (code < 0x800) {
+                                value.push_back((char)(0xC0 | (code >> 6)));
+                                value.push_back((char)(0x80 | (code & 0x3F)));
+                            } else {
+                                value.push_back((char)(0xE0 | (code >> 12)));
+                                value.push_back((char)(0x80 | ((code >> 6) & 0x3F)));
+                                value.push_back((char)(0x80 | (code & 0x3F)));
+                            }
                             i += 4;
                         }
                         break;
@@ -3760,6 +3773,593 @@ void execute_world(const Request& request)
 }
 
 // ---------------------------------------------------------------------------
+// Side panel: what the strategist advised and what the character is doing
+// ---------------------------------------------------------------------------
+
+struct HudBlock {
+    std::string title;
+    std::string text;
+};
+
+bool g_hudOn = false;
+int g_hudPercent = 25;
+// Letter size, 1 (smallest) to HUD_SIZES: each step makes a dot of the font
+// one screen pixel bigger.
+const int HUD_SIZES = 5;
+int g_hudSize = 1;
+int g_hudFont = 1;
+HudBlock g_hudBlocks[2];
+std::string g_hudStatus;
+// The [-] and [+] buttons in the panel's corner, in window points from the
+// panel's left edge.
+SDL_Rect g_hudButtons[2] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
+
+// The game fonts have no Polish letters: those are drawn as the plain letter
+// with a mark added over, under or across it.
+enum {
+    HUD_MARK_NONE,
+    HUD_MARK_ACUTE,
+    HUD_MARK_DOT,
+    HUD_MARK_OGONEK,
+    HUD_MARK_STROKE,
+};
+
+struct HudGlyph {
+    char ch;
+    unsigned char mark;
+};
+
+typedef std::vector<HudGlyph> HudLine;
+
+void hud_glyph(unsigned int code, HudLine& out)
+{
+    static const struct {
+        unsigned int code;
+        const char* plain;
+        unsigned char mark;
+    } kLetters[] = {
+        { 0x0105, "a", HUD_MARK_OGONEK },
+        { 0x0104, "A", HUD_MARK_OGONEK },
+        { 0x0107, "c", HUD_MARK_ACUTE },
+        { 0x0106, "C", HUD_MARK_ACUTE },
+        { 0x0119, "e", HUD_MARK_OGONEK },
+        { 0x0118, "E", HUD_MARK_OGONEK },
+        { 0x0142, "l", HUD_MARK_STROKE },
+        { 0x0141, "L", HUD_MARK_STROKE },
+        { 0x0144, "n", HUD_MARK_ACUTE },
+        { 0x0143, "N", HUD_MARK_ACUTE },
+        { 0x00F3, "o", HUD_MARK_ACUTE },
+        { 0x00D3, "O", HUD_MARK_ACUTE },
+        { 0x015B, "s", HUD_MARK_ACUTE },
+        { 0x015A, "S", HUD_MARK_ACUTE },
+        { 0x017A, "z", HUD_MARK_ACUTE },
+        { 0x0179, "Z", HUD_MARK_ACUTE },
+        { 0x017C, "z", HUD_MARK_DOT },
+        { 0x017B, "Z", HUD_MARK_DOT },
+        { 0x00E9, "e", HUD_MARK_ACUTE },
+        { 0x00C9, "E", HUD_MARK_ACUTE },
+        { 0x00E1, "a", HUD_MARK_ACUTE },
+        { 0x00FA, "u", HUD_MARK_ACUTE },
+        { 0x00A0, " ", HUD_MARK_NONE },
+        { 0x00AB, "\"", HUD_MARK_NONE },
+        { 0x00BB, "\"", HUD_MARK_NONE },
+        { 0x00B7, "*", HUD_MARK_NONE },
+        { 0x00D7, "x", HUD_MARK_NONE },
+        { 0x2010, "-", HUD_MARK_NONE },
+        { 0x2011, "-", HUD_MARK_NONE },
+        { 0x2012, "-", HUD_MARK_NONE },
+        { 0x2013, "-", HUD_MARK_NONE },
+        { 0x2014, "-", HUD_MARK_NONE },
+        { 0x2212, "-", HUD_MARK_NONE },
+        { 0x2018, "'", HUD_MARK_NONE },
+        { 0x2019, "'", HUD_MARK_NONE },
+        { 0x201C, "\"", HUD_MARK_NONE },
+        { 0x201D, "\"", HUD_MARK_NONE },
+        { 0x201E, "\"", HUD_MARK_NONE },
+        { 0x2022, "*", HUD_MARK_NONE },
+        { 0x2026, "...", HUD_MARK_NONE },
+        { 0x2192, "->", HUD_MARK_NONE },
+        { 0x2190, "<-", HUD_MARK_NONE },
+        { 0x2265, ">=", HUD_MARK_NONE },
+        { 0x2264, "<=", HUD_MARK_NONE },
+    };
+
+    if (code == '\n') {
+        HudGlyph glyph = { '\n', HUD_MARK_NONE };
+        out.push_back(glyph);
+        return;
+    }
+
+    if (code < 0x20 || code == 0x7F) {
+        HudGlyph glyph = { ' ', HUD_MARK_NONE };
+        out.push_back(glyph);
+        return;
+    }
+
+    if (code < 0x7F) {
+        HudGlyph glyph = { (char)code, HUD_MARK_NONE };
+        out.push_back(glyph);
+        return;
+    }
+
+    for (size_t index = 0; index < sizeof(kLetters) / sizeof(kLetters[0]); index++) {
+        if (kLetters[index].code == code) {
+            for (const char* plain = kLetters[index].plain; *plain != '\0'; plain++) {
+                HudGlyph glyph = { *plain, kLetters[index].mark };
+                out.push_back(glyph);
+            }
+            return;
+        }
+    }
+
+    // Another letter of some alphabet: show that something was there.
+    // Pictures and other symbols are dropped.
+    if (code < 0x2000) {
+        HudGlyph glyph = { '?', HUD_MARK_NONE };
+        out.push_back(glyph);
+    }
+}
+
+void hud_glyphs(const std::string& text, HudLine& out)
+{
+    size_t i = 0;
+    while (i < text.size()) {
+        unsigned char lead = (unsigned char)text[i++];
+        unsigned int code = lead;
+        int extra = 0;
+        if (lead >= 0xF0) {
+            code = lead & 0x07;
+            extra = 3;
+        } else if (lead >= 0xE0) {
+            code = lead & 0x0F;
+            extra = 2;
+        } else if (lead >= 0xC0) {
+            code = lead & 0x1F;
+            extra = 1;
+        } else if (lead >= 0x80) {
+            continue;
+        }
+        for (int k = 0; k < extra && i < text.size(); k++, i++) {
+            code = (code << 6) | ((unsigned char)text[i] & 0x3F);
+        }
+        hud_glyph(code, out);
+    }
+}
+
+struct HudCanvas {
+    SDL_Surface* surface;
+    int zoom;
+    // Font rows of one letter cell, and the rows kept free above it for marks.
+    int cell;
+    int lead;
+    int scratchWidth;
+    std::vector<unsigned char> scratch;
+};
+
+void hud_plot(HudCanvas& canvas, int x, int y, Uint32 color)
+{
+    SDL_Surface* surface = canvas.surface;
+    for (int dy = 0; dy < canvas.zoom; dy++) {
+        int py = y + dy;
+        if (py < 0 || py >= surface->h) {
+            continue;
+        }
+        Uint32* row = (Uint32*)((Uint8*)surface->pixels + py * surface->pitch);
+        for (int dx = 0; dx < canvas.zoom; dx++) {
+            int px = x + dx;
+            if (px >= 0 && px < surface->w) {
+                row[px] = color;
+            }
+        }
+    }
+}
+
+void hud_fill(HudCanvas& canvas, int x, int y, int width, int height, Uint32 color)
+{
+    SDL_Rect rect = { x, y, width, height };
+    SDL_FillRect(canvas.surface, &rect, color);
+}
+
+// Width of one letter in panel pixels.
+int hud_advance(HudCanvas& canvas, const HudGlyph& glyph)
+{
+    char str[2] = { glyph.ch, '\0' };
+    int width = text_width(str);
+    if (glyph.mark == HUD_MARK_STROKE) {
+        width += glyph.ch == 'l' ? 2 : 1;
+    }
+    return width * canvas.zoom;
+}
+
+int hud_width(HudCanvas& canvas, const HudLine& line)
+{
+    int width = 0;
+    for (size_t index = 0; index < line.size(); index++) {
+        width += hud_advance(canvas, line[index]);
+    }
+    return width;
+}
+
+// Draws one letter with its top-left corner (marks included) at x, y.
+int hud_draw_glyph(HudCanvas& canvas, const HudGlyph& glyph, int x, int y, Uint32 color)
+{
+    char str[2] = { glyph.ch, '\0' };
+    int width = text_width(str);
+    int shift = glyph.mark == HUD_MARK_STROKE ? 1 : 0;
+    int zoom = canvas.zoom;
+
+    if (width <= 0 || width > canvas.scratchWidth) {
+        return hud_advance(canvas, glyph);
+    }
+
+    std::fill(canvas.scratch.begin(), canvas.scratch.end(), 0);
+    text_to_buf(&(canvas.scratch[0]), str, canvas.scratchWidth, canvas.scratchWidth, 1);
+
+    int top = canvas.cell;
+    int bottom = -1;
+    int left = width;
+    int right = -1;
+    int originY = y + canvas.lead * zoom;
+    for (int row = 0; row < canvas.cell; row++) {
+        for (int column = 0; column < width; column++) {
+            if (canvas.scratch[row * canvas.scratchWidth + column] != 0) {
+                hud_plot(canvas, x + (shift + column) * zoom, originY + row * zoom, color);
+                top = std::min(top, row);
+                bottom = std::max(bottom, row);
+                left = std::min(left, column);
+                right = std::max(right, column);
+            }
+        }
+    }
+
+    if (bottom >= 0) {
+        int middle = (left + right + 1) / 2;
+        switch (glyph.mark) {
+        case HUD_MARK_ACUTE:
+            hud_plot(canvas, x + middle * zoom, originY + (top - 2) * zoom, color);
+            hud_plot(canvas, x + (middle + 1) * zoom, originY + (top - 3) * zoom, color);
+            break;
+        case HUD_MARK_DOT:
+            hud_plot(canvas, x + middle * zoom, originY + (top - 2) * zoom, color);
+            break;
+        case HUD_MARK_OGONEK:
+            hud_plot(canvas, x + right * zoom, originY + (bottom + 1) * zoom, color);
+            hud_plot(canvas, x + (right + 1) * zoom, originY + (bottom + 2) * zoom, color);
+            break;
+        case HUD_MARK_STROKE: {
+            // A short slash across the stem.
+            int stem = shift + left;
+            int waist = (top + bottom) / 2;
+            hud_plot(canvas, x + (stem + 1) * zoom, originY + (waist - 1) * zoom, color);
+            hud_plot(canvas, x + (stem - 1) * zoom, originY + (waist + 1) * zoom, color);
+            if (glyph.ch == 'l' && right > left) {
+                hud_plot(canvas, x + (stem + 2) * zoom, originY + (waist - 1) * zoom, color);
+            }
+            break;
+        }
+        }
+    }
+
+    return hud_advance(canvas, glyph);
+}
+
+void hud_draw_line(HudCanvas& canvas, const HudLine& line, int x, int y, Uint32 color)
+{
+    for (size_t index = 0; index < line.size(); index++) {
+        x += hud_draw_glyph(canvas, line[index], x, y, color);
+    }
+}
+
+// Breaks text into lines no wider than `room` panel pixels. An empty line in
+// the result stands for a paragraph break.
+void hud_wrap(HudCanvas& canvas, const std::string& text, int room, std::vector<HudLine>& lines)
+{
+    HudLine glyphs;
+    hud_glyphs(text, glyphs);
+
+    HudLine line;
+    HudLine word;
+    int lineWidth = 0;
+    int wordWidth = 0;
+    HudGlyph space = { ' ', HUD_MARK_NONE };
+    int spaceWidth = hud_advance(canvas, space);
+
+    for (size_t index = 0; index <= glyphs.size(); index++) {
+        bool end = index == glyphs.size();
+        char ch = end ? '\n' : glyphs[index].ch;
+
+        if (ch != ' ' && ch != '\n') {
+            int advance = hud_advance(canvas, glyphs[index]);
+            // A word longer than a whole line is cut where the line ends.
+            if (wordWidth + advance > room && !word.empty()) {
+                if (!line.empty()) {
+                    lines.push_back(line);
+                    line.clear();
+                    lineWidth = 0;
+                }
+                lines.push_back(word);
+                word.clear();
+                wordWidth = 0;
+            }
+            word.push_back(glyphs[index]);
+            wordWidth += advance;
+            continue;
+        }
+
+        if (!word.empty()) {
+            int gap = line.empty() ? 0 : spaceWidth;
+            if (lineWidth + gap + wordWidth > room && !line.empty()) {
+                lines.push_back(line);
+                line.clear();
+                lineWidth = 0;
+                gap = 0;
+            }
+            if (gap != 0) {
+                line.push_back(space);
+                lineWidth += gap;
+            }
+            line.insert(line.end(), word.begin(), word.end());
+            lineWidth += wordWidth;
+            word.clear();
+            wordWidth = 0;
+        }
+
+        if (ch == '\n') {
+            if (!line.empty()) {
+                lines.push_back(line);
+                line.clear();
+                lineWidth = 0;
+            } else if (!end && !lines.empty() && !lines.back().empty()) {
+                lines.push_back(HudLine());
+            }
+        }
+    }
+
+    while (!lines.empty() && lines.back().empty()) {
+        lines.pop_back();
+    }
+}
+
+int hud_lines_height(const std::vector<HudLine>& lines, size_t count, int lineHeight)
+{
+    int height = 0;
+    for (size_t index = 0; index < count && index < lines.size(); index++) {
+        height += lines[index].empty() ? lineHeight / 2 : lineHeight;
+    }
+    return height;
+}
+
+// How many of the lines fit into `room` pixels of height.
+size_t hud_lines_fit(const std::vector<HudLine>& lines, int room, int lineHeight)
+{
+    int height = 0;
+    size_t count = 0;
+    while (count < lines.size()) {
+        height += lines[count].empty() ? lineHeight / 2 : lineHeight;
+        if (height > room) {
+            break;
+        }
+        count++;
+    }
+    return count;
+}
+
+void hud_draw()
+{
+    SDL_Surface* surface = svga_panel_surface();
+    if (surface == NULL) {
+        return;
+    }
+
+    const Uint32 kBackground = 0x0A0F0A;
+    const Uint32 kEdge = 0x2C4A2C;
+    const Uint32 kButton = 0x4C7C4C;
+    const Uint32 kTitle[2] = { 0x6CFF6C, 0xFFC84A };
+    const Uint32 kRule[2] = { 0x2F6F2F, 0x7A5E20 };
+    const Uint32 kText[2] = { 0xC4EEC4, 0xF0E2B8 };
+    const Uint32 kStatus = 0x93A093;
+
+    int oldFont = text_curr();
+    text_font(g_hudFont);
+
+    // One window point in pixels of the panel.
+    int unit = svga_panel_density();
+
+    HudCanvas canvas;
+    canvas.surface = surface;
+    canvas.zoom = unit + g_hudSize - 1;
+    canvas.cell = text_height();
+    canvas.lead = 3;
+    canvas.scratchWidth = text_max() + text_spacing() + 8;
+    canvas.scratch.resize((size_t)canvas.scratchWidth * (canvas.cell + 1));
+
+    SDL_FillRect(surface, NULL, kBackground);
+    hud_fill(canvas, 0, 0, unit, surface->h, kEdge);
+
+    int margin = 8 * unit;
+    int room = surface->w - 2 * margin;
+    int lineHeight = (canvas.cell + canvas.lead + 1) * canvas.zoom;
+    int gap = lineHeight / 2;
+
+    // Letter size buttons in the top right corner.
+    int side = 16;
+    for (int index = 0; index < 2; index++) {
+        SDL_Rect& button = g_hudButtons[index];
+        button.w = side;
+        button.h = side;
+        button.x = surface->w / unit - 8 - (2 - index) * side - (1 - index) * 4;
+        button.y = 6;
+
+        int x = button.x * unit;
+        int y = button.y * unit;
+        int size = side * unit;
+        bool usable = index == 0 ? g_hudSize > 1 : g_hudSize < HUD_SIZES;
+        Uint32 frame = usable ? kButton : kEdge;
+        hud_fill(canvas, x, y, size, unit, frame);
+        hud_fill(canvas, x, y + size - unit, size, unit, frame);
+        hud_fill(canvas, x, y, unit, size, frame);
+        hud_fill(canvas, x + size - unit, y, unit, size, frame);
+        Uint32 sign = usable ? kTitle[0] : kEdge;
+        hud_fill(canvas, x + 4 * unit, y + size / 2 - unit, size - 8 * unit, 2 * unit, sign);
+        if (index == 1) {
+            hud_fill(canvas, x + size / 2 - unit, y + 4 * unit, 2 * unit, size - 8 * unit, sign);
+        }
+    }
+    int buttonsWidth = (2 * side + 4 + 8) * unit;
+
+    std::vector<HudLine> titles[2];
+    std::vector<HudLine> texts[2];
+    std::vector<HudLine> status;
+    for (int block = 0; block < 2; block++) {
+        // The first title shares its row with the buttons.
+        hud_wrap(canvas, g_hudBlocks[block].title, block == 0 ? room - buttonsWidth : room, titles[block]);
+        hud_wrap(canvas, g_hudBlocks[block].text, room, texts[block]);
+    }
+    hud_wrap(canvas, g_hudStatus, room, status);
+    if (status.size() > 4) {
+        status.resize(4);
+    }
+
+    // The status sits at the bottom; the two blocks share what is above it.
+    int statusHeight = hud_lines_height(status, status.size(), lineHeight);
+    int bottom = surface->h - margin - statusHeight;
+    if (!status.empty()) {
+        hud_fill(canvas, margin, bottom - gap / 2, room, unit, kEdge);
+        int y = bottom;
+        for (size_t index = 0; index < status.size(); index++) {
+            hud_draw_line(canvas, status[index], margin, y, kStatus);
+            y += status[index].empty() ? lineHeight / 2 : lineHeight;
+        }
+        bottom -= gap;
+    }
+
+    int heads = 0;
+    for (int block = 0; block < 2; block++) {
+        heads += std::max(lineHeight, hud_lines_height(titles[block], titles[block].size(), lineHeight)) + gap;
+    }
+    int space = bottom - margin - heads - gap;
+    if (space < 0) {
+        space = 0;
+    }
+
+    // The character's block gets what it needs up to two fifths; the advice
+    // takes the rest, and gives back what it does not use.
+    int want[2];
+    for (int block = 0; block < 2; block++) {
+        want[block] = hud_lines_height(texts[block], texts[block].size(), lineHeight);
+    }
+    int share[2];
+    share[1] = std::min(want[1], std::max(space * 2 / 5, space - want[0]));
+    share[0] = std::min(want[0], space - share[1]);
+
+    int y = margin;
+    for (int block = 0; block < 2; block++) {
+        int top = y;
+        for (size_t index = 0; index < titles[block].size(); index++) {
+            hud_draw_line(canvas, titles[block][index], margin, y, kTitle[block]);
+            y += lineHeight;
+        }
+        // Never shorter than the buttons beside the first title.
+        y = std::max(y, top + (block == 0 ? std::max(lineHeight, (side + 2) * unit) : lineHeight));
+        hud_fill(canvas, margin, y + unit, room, unit, kRule[block]);
+        y += gap;
+
+        size_t shown = hud_lines_fit(texts[block], share[block], lineHeight);
+        for (size_t index = 0; index < shown; index++) {
+            HudLine line = texts[block][index];
+            if (index + 1 == shown && shown < texts[block].size()) {
+                // More text than room: say so on the last line shown.
+                HudGlyph dot = { '.', HUD_MARK_NONE };
+                int dots = 3 * hud_advance(canvas, dot);
+                while (!line.empty() && hud_width(canvas, line) + dots > room) {
+                    line.pop_back();
+                }
+                line.insert(line.end(), 3, dot);
+            }
+            hud_draw_line(canvas, line, margin, y, kText[block]);
+            y += line.empty() ? lineHeight / 2 : lineHeight;
+        }
+        y += gap;
+    }
+
+    if (oldFont >= 0) {
+        text_font(oldFont);
+    }
+
+    svga_panel_updated();
+}
+
+// Brings the window in line with what is wanted: panel there or not, and
+// how wide.
+void hud_apply()
+{
+    int width = 0;
+    if (g_hudOn) {
+        int gameWidth = screenGetWidth() * svga_window_scale();
+        width = gameWidth * g_hudPercent / 100;
+        if (!svga_window_fullscreen()) {
+            int room = svga_panel_room();
+            if (room > 0 && width > room) {
+                width = room;
+            }
+        }
+        if (width < 96) {
+            width = 96;
+        }
+    }
+
+    if (!svga_panel_set(width)) {
+        return;
+    }
+
+    hud_draw();
+    renderPresent();
+}
+
+// Tells the remote player what the person chose in the window, so that it
+// can be kept for the next game.
+void hud_changed()
+{
+    JsonWriter event;
+    event.beginObject();
+    event.kstr("type", "hud");
+    event.kbool("enabled", g_hudOn);
+    event.kint("size", g_hudSize);
+    event.kint("percent", g_hudPercent);
+    event.endObject();
+    add_event(event.s);
+}
+
+void set_hud(bool on)
+{
+    if (g_hudOn == on) {
+        return;
+    }
+
+    g_hudOn = on;
+    hud_apply();
+    hud_changed();
+}
+
+// Bigger or smaller letters; with `around` the biggest is followed by the
+// smallest.
+void hud_resize(int change, bool around)
+{
+    int size = g_hudSize + change;
+    if (around && size > HUD_SIZES) {
+        size = 1;
+    }
+    size = std::max(1, std::min(HUD_SIZES, size));
+    if (size == g_hudSize || !g_hudOn) {
+        return;
+    }
+
+    g_hudSize = size;
+    hud_apply();
+    hud_changed();
+}
+
+// ---------------------------------------------------------------------------
 // Command dispatch (runs while the game is frozen)
 // ---------------------------------------------------------------------------
 
@@ -3770,8 +4370,8 @@ void show_who_plays()
 {
     if (gSdlWindow != NULL) {
         SDL_SetWindowTitle(gSdlWindow, g_human
-                ? "Fallout - YOU are playing (F9 gives the game back to the models)"
-                : "Fallout - the models are playing (F9 to take over)");
+                ? "Fallout - YOU are playing (F9 gives the game back to the models, F8 side panel)"
+                : "Fallout - the models are playing (F9 to take over, F8 side panel)");
     }
 }
 
@@ -3837,7 +4437,7 @@ void serve_while_human()
         // Looking, and a note for the person to read in the message window,
         // are harmless while the game runs; so is giving the game back.
         std::string cmd = request.str("cmd");
-        if (cmd == "ping" || cmd == "observe" || cmd == "examine" || cmd == "note" || cmd == "control") {
+        if (cmd == "ping" || cmd == "observe" || cmd == "examine" || cmd == "note" || cmd == "hud" || cmd == "control") {
             handle_request(request);
             if (!g_human) {
                 return;
@@ -3962,6 +4562,94 @@ void handle_request(const Request& request)
         if (FID_TYPE(target->fid) == OBJ_TYPE_ITEM || (FID_TYPE(target->fid) == OBJ_TYPE_CRITTER && critter_is_dead(target))) {
             // What a search would show.
             w.kint("items", target->data.inventory.length);
+        }
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "hud") {
+        // {"cmd": "hud", "enabled": true, "strategist": "...", "pilot": "...",
+        //  "status": "..."}: only what is given changes.
+        if (request.has("percent")) {
+            g_hudPercent = std::max(10, std::min(60, request.num("percent", 25)));
+        }
+        if (request.has("size")) {
+            g_hudSize = std::max(1, std::min(HUD_SIZES, request.num("size", 1)));
+        }
+        if (request.has("font")) {
+            g_hudFont = request.num("font", 1);
+        }
+        if (request.has("strategist_title")) {
+            g_hudBlocks[0].title = request.str("strategist_title");
+        }
+        if (request.has("strategist")) {
+            g_hudBlocks[0].text = request.str("strategist");
+        }
+        if (request.has("pilot_title")) {
+            g_hudBlocks[1].title = request.str("pilot_title");
+        }
+        if (request.has("pilot")) {
+            g_hudBlocks[1].text = request.str("pilot");
+        }
+        if (request.has("status")) {
+            g_hudStatus = request.str("status");
+        }
+        if (request.has("enabled")) {
+            g_hudOn = request.flag("enabled");
+        }
+        hud_apply();
+
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kbool("enabled", g_hudOn);
+        w.kint("size", g_hudSize);
+        w.kint("percent", g_hudPercent);
+        w.kint("width", svga_panel_width());
+        w.kint("room", svga_panel_room());
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "debug_click") {
+        // Testing aid: a click in the window, as the mouse would report it.
+        if (getenv("FALLOUT_AGENT_DEBUG") == NULL) {
+            send_error(id, "debug commands are off");
+            return;
+        }
+        int x = request.num("x", 0);
+        if (request.flag("panel")) {
+            x += svga_panel_left();
+        }
+        bool taken = agent_bridge_click(x, request.num("y", 0));
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kbool("taken", taken);
+        w.kint("size", g_hudSize);
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "debug_window_shot") {
+        // Testing aid: the window as it is shown, side panel included.
+        std::string path = request.str("path");
+        if (getenv("FALLOUT_AGENT_DEBUG") == NULL || path.empty()) {
+            send_error(id, "debug commands are off");
+            return;
+        }
+        bool saved = svga_save_window(path.c_str());
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", saved);
+        if (!saved) {
+            w.kstr("error", SDL_GetError());
         }
         w.endObject();
         net_send(w.s);
@@ -4869,6 +5557,9 @@ void agent_bridge_init()
 
     g_action = ActionState();
     agent_bridge_active = true;
+    // A click on the side panel should work even when the window is not the
+    // one in front, which is the usual case while the models play.
+    SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
     fprintf(stderr, "agent bridge: listening on 127.0.0.1:%s\n", port);
 }
 
@@ -5105,12 +5796,54 @@ bool agent_bridge_human()
 
 bool agent_bridge_hotkey(int scancode, bool down)
 {
+    if (scancode == SDL_SCANCODE_F8) {
+        if (down) {
+            set_hud(!g_hudOn);
+        }
+        return true;
+    }
+    if (scancode == SDL_SCANCODE_F11) {
+        // The mouse belongs to the game while a person plays, so the letter
+        // size has a key as well: bigger each time, then small again.
+        if (down) {
+            hud_resize(1, true);
+        }
+        return true;
+    }
     if (scancode != SDL_SCANCODE_F9) {
         return false;
     }
     // Act on the press; swallow the release too.
     if (down) {
         set_human(!g_human);
+    }
+    return true;
+}
+
+bool agent_bridge_click(int x, int y)
+{
+    if (!agent_bridge_active || !g_hudOn || svga_panel_width() <= 0) {
+        return false;
+    }
+
+    // While a person plays the mouse is the game's own: the pointer is
+    // hidden and held, and where a click is reported says nothing.
+    if (g_human) {
+        return false;
+    }
+
+    x -= svga_panel_left();
+    if (x < 0) {
+        return false;
+    }
+
+    for (int index = 0; index < 2; index++) {
+        const SDL_Rect& button = g_hudButtons[index];
+        // A little slack around the button: it is small.
+        if (x >= button.x - 3 && x < button.x + button.w + 3 && y >= button.y - 3 && y < button.y + button.h + 3) {
+            hud_resize(index == 0 ? -1 : 1, false);
+            break;
+        }
     }
     return true;
 }

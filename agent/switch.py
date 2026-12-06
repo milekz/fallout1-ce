@@ -22,8 +22,9 @@ sys.path.insert(0, HERE)
 import llm  # noqa: E402
 
 ROLE_NAMES = {"strategist": "strategist", "strateg": "strategist", "s": "strategist",
-              "pilot": "pilot", "postac": "pilot", "postać": "pilot", "p": "pilot"}
-LABELS = {"strategist": "strateg", "pilot": "postac"}
+              "pilot": "pilot", "postac": "pilot", "postać": "pilot", "p": "pilot",
+              "escalation": "escalation", "eskalacja": "escalation", "ratunek": "escalation", "rescue": "escalation", "e": "escalation"}
+LABELS = {"strategist": "strateg", "pilot": "postac", "escalation": "eskalacja"}
 
 
 def read_json(path, default):
@@ -37,7 +38,7 @@ def read_json(path, default):
 def write_roles(path, changes):
     """Merges `changes` ({role: choice}) into the roles file."""
     roles = read_json(path, {})
-    roles = dict((role, choice) for role, choice in roles.items() if role in llm.ROLES)
+    roles = dict((role, choice) for role, choice in roles.items() if role in llm.ALL_ROLES)
     roles.update(changes)
     tmp = path + ".tmp"
     with open(tmp, "w") as stream:
@@ -73,17 +74,22 @@ def resolve(catalog, wanted):
 
 def show(catalog, roles):
     print("Kto gra:")
-    for role in llm.ROLES:
+    for role in llm.ALL_ROLES:
+        if role not in roles:
+            if role in llm.OPTIONAL_ROLES:
+                print("  %-9s (brak - gdy gra utknie, nikt mocniejszy nie zostanie zapytany)" % LABELS[role])
+                continue
         choice = roles.get(role, "?")
         name, effort = llm.split_choice(choice)
         settings = catalog.get(name, {})
         effort = effort or settings.get("reasoning_effort")
-        print("  %-8s %s (%s%s)" % (LABELS[role], name, settings.get("model", "?"), ", myslenie: %s" % effort if effort else ""))
+        note = "  <- pytany raz, gdy gra utknie" if role == "escalation" else ""
+        print("  %-9s %s (%s%s)%s" % (LABELS[role], name, settings.get("model", "?"), ", myslenie: %s" % effort if effort else "", note))
     print("Modele do wyboru:")
     for name in sorted(catalog):
         settings = catalog[name]
         print("  %-10s %s%s" % (name, settings.get("model", "?"), "  - " + settings["note"] if settings.get("note") else ""))
-    print("Zmiana: switch-model.sh strateg <model>   |   switch-model.sh postac <model>[:none|low|high|max]   |   switch-model.sh zamien")
+    print("Zmiana: switch-model.sh strateg <model>   |   switch-model.sh postac <model>[:none|low|high|max]   |   switch-model.sh eskalacja <model>   |   switch-model.sh zamien")
 
 
 def main(argv):
@@ -98,7 +104,7 @@ def main(argv):
     if not catalog:
         print("Brak sekcji \"models\" w %s" % config_path)
         return 1
-    roles.update((role, choice) for role, choice in read_json(roles_path, {}).items() if role in llm.ROLES)
+    roles.update((role, choice) for role, choice in read_json(roles_path, {}).items() if role in llm.ALL_ROLES)
 
     if not argv:
         show(catalog, roles)
@@ -117,7 +123,7 @@ def main(argv):
             for role_word, wanted in zip(words[::2], words[1::2]):
                 role = ROLE_NAMES.get(role_word.lower())
                 if role is None:
-                    raise ValueError("nieznana rola %r; uzyj: strateg albo postac" % role_word)
+                    raise ValueError("nieznana rola %r; uzyj: strateg, postac albo eskalacja" % role_word)
                 changes[role] = resolve(catalog, wanted)
     except (ValueError, KeyError) as exc:
         print("Blad: %s" % exc)

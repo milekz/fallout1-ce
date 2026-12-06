@@ -78,8 +78,9 @@ MAP_TOOLS = [
            "until": {"type": "string", "enum": ["healed", "morning", "noon", "evening", "midnight"], "description": "Rest until this instead of a number of hours."}}),
     _tool("sneak", "Toggle sneaking."),
     _tool("wait", "Let game time pass for a few seconds without doing anything.", {"seconds": {"type": "integer"}}),
-    _tool("save_game", "Save the game (one slot, overwritten)."),
-    _tool("load_game", "Load the last saved game."),
+    _tool("save_game", "Save the game now. Rarely needed: code already saves at new places, before doubtful fights and thefts, and every now and then; a save made a few actions ago is not repeated."),
+    _tool("load_game", "Load a saved game: the latest one, or an older one when the latest leads straight back into trouble (see SAVED GAMES).",
+          {"back": {"type": "integer", "description": "0 = the latest save (default), 1 = the one before it, 2 = the oldest."}}),
     _tool("write_note", "Add a lasting note for yourself and the strategist.", {"text": {"type": "string"}}, ["text"]),
     _tool("ask_strategist", "Ask the strategist for new advice when the current advice no longer fits.", {"question": {"type": "string"}}, ["question"]),
 ]
@@ -135,7 +136,8 @@ TOWNMAP_TOOLS = [
 
 MENU_TOOLS = [
     _tool("new_game", "Start a new game."),
-    _tool("load_game", "Load the last saved game."),
+    _tool("load_game", "Load a saved game: the latest one, or an older one when the latest leads straight back into trouble (see SAVED GAMES).",
+          {"back": {"type": "integer", "description": "0 = the latest save (default), 1 = the one before it, 2 = the oldest."}}),
 ]
 
 SELECT_TOOLS = [
@@ -380,10 +382,14 @@ def execute(name, args, ctx):
         return rest(args, ctx)
 
     if name == "save_game":
-        return call("save")
+        if ctx.get("saves") is None:
+            return call("save")
+        return Outcome(*ctx["saves"].by_model(obs))
 
     if name == "load_game":
-        return call("load")
+        if ctx.get("saves") is None:
+            return call("load")
+        return Outcome(*ctx["saves"].load(need_int("back") or 0))
 
     if name == "write_note":
         text = str(args.get("text", "")).strip()
@@ -527,6 +533,10 @@ def open_pockets(ctx, target_id, from_behind=True):
         return Outcome(False, "FAILED: it is dead; use search")
     if obs["combat"].get("active"):
         return Outcome(False, "FAILED: not possible during combat")
+
+    # Being caught can turn the whole town hostile: a person saves first.
+    if ctx.get("saves") is not None and not person.get("party_member"):
+        ctx["saves"].before_risk("before picking the pockets of %s" % person.get("name", "someone"), obs)
 
     # From behind the victim notices far less often.
     behind = person.get("behind_tile")
@@ -822,6 +832,11 @@ def request_fight(target_id, reason, ctx):
 
     if win <= death or win < float(cfg.get("min_win_chance", 0.5)):
         return Outcome(False, "FIGHT DENIED by the safety check: " + odds + ". Get stronger, heal, find a better weapon, or avoid it.")
+
+    # A person saves before a fight that may well be lost.
+    saves = ctx.get("saves")
+    if saves is not None and saves.doubtful(win):
+        saves.before_risk("before a doubtful fight with %s (win %d%%)" % (target["name"], round(win * 100)), obs)
 
     # Free before the fight starts: the right weapon in hand.
     holding = (obs["player"].get("attack") or {}).get("with", "unarmed")

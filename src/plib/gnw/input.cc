@@ -1107,6 +1107,11 @@ void GNW95_process_message()
         case SDL_MOUSEBUTTONDOWN:
         case SDL_MOUSEBUTTONUP:
         case SDL_MOUSEWHEEL:
+            // CE (agent): the side panel has buttons of its own.
+            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT && agent_bridge_enabled()
+                && agent_bridge_click(e.button.x, e.button.y)) {
+                break;
+            }
             handleMouseEvent(&e);
             break;
         case SDL_FINGERDOWN:

@@ -256,6 +256,10 @@ class Model:
 
 
 ROLES = ("strategist", "pilot")
+# Roles a game can do without: "escalation" is the stronger model asked once
+# when the two regular ones are stuck.
+OPTIONAL_ROLES = ("escalation",)
+ALL_ROLES = ROLES + OPTIONAL_ROLES
 EFFORTS = ("none", "low", "medium", "high", "max")
 
 
@@ -309,7 +313,7 @@ class Pool:
         if os.path.exists(self.roles_path):
             with open(self.roles_path) as stream:
                 live = json.load(stream)
-            roles.update((role, choice) for role, choice in live.items() if role in ROLES and choice)
+            roles.update((role, choice) for role, choice in live.items() if role in ALL_ROLES and choice)
         return catalog, roles
 
     def settings(self, catalog, choice):
@@ -335,8 +339,10 @@ class Pool:
             return ["cannot read the model settings (%s); nothing changes" % exc]
 
         notes = []
-        for role in ROLES:
+        for role in ALL_ROLES:
             choice = roles.get(role)
+            if choice is None and role in OPTIONAL_ROLES:
+                continue
             if choice is None or self.settings(catalog, choice) is None:
                 if role in self.roles:
                     notes.append("%s: unknown model %r, staying with %s (known: %s)" % (role, choice, self.roles[role], ", ".join(sorted(catalog))))
@@ -345,15 +351,15 @@ class Pool:
                     notes.append("%s: unknown model %r (known: %s)" % (role, choice, ", ".join(sorted(catalog))))
                     roles.pop(role, None)
         # The old catalog entry stays usable for a role that could not move.
-        for role in ROLES:
+        for role in ALL_ROLES:
             name = split_choice(roles.get(role, ""))[0]
             if name and name not in catalog and name in self.catalog:
                 catalog[name] = self.catalog[name]
 
         before = dict(self.roles)
-        self.catalog, self.roles = catalog, dict((role, roles[role]) for role in ROLES if role in roles)
+        self.catalog, self.roles = catalog, dict((role, roles[role]) for role in ALL_ROLES if role in roles)
 
-        for role in ROLES:
+        for role in ALL_ROLES:
             if role not in self.roles:
                 continue
             old, new = before.get(role), self.roles[role]
@@ -363,6 +369,9 @@ class Pool:
         return notes
 
     # ----- models
+
+    def has(self, role):
+        return role in self.roles
 
     def get(self, role):
         """The model that plays `role` now."""
@@ -390,7 +399,9 @@ class Pool:
     def describe(self):
         """One line: who plays what."""
         parts = []
-        for role in ROLES:
+        for role in ALL_ROLES:
+            if role not in self.roles:
+                continue
             model = self.get(role)
             effort = ", effort %s" % model.reasoning_effort if model.reasoning_effort else ""
             parts.append("%s = %s (%s%s)" % (role, self.roles[role], model.model, effort))

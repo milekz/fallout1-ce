@@ -30,6 +30,22 @@ int screenGetHeight();
 void handleWindowSizeChanged();
 void renderPresent();
 
+// CE (agent): a strip to the right of the game picture, `width` window points
+// wide (0 takes it away). The caller draws into the surface and says when it
+// has changed. The surface is in screen pixels: `svga_panel_density` of them
+// make one window point. `svga_panel_left` is where the strip begins, in
+// the coordinates mouse events come in.
+bool svga_panel_set(int width);
+int svga_panel_density();
+int svga_panel_left();
+int svga_window_scale();
+bool svga_window_fullscreen();
+int svga_panel_width();
+int svga_panel_room();
+SDL_Surface* svga_panel_surface();
+void svga_panel_updated();
+bool svga_save_window(const char* path);
+
 } // namespace fallout
 
 #endif /* FALLOUT_PLIB_GNW_SVGA_H_ */

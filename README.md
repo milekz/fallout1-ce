@@ -166,7 +166,7 @@ $ ./play-ai.sh --steps 50           # stop after 50 decisions
 $ ./play-ai.sh --resume agent/runs/20261206-085515
 ```
 
-The program starts the game itself, prints where the log is, and plays. Press Ctrl+C in that terminal to stop: the game is saved (when the character stands on a map and is not fighting) and the run can be continued later with `--resume`. While the models play, the keyboard and mouse in the game window are ignored (except F9, see below), the intro movies are skipped, and the game keeps running when its window is not in front.
+The program starts the game itself, prints where the log is, and plays. Press Ctrl+C in that terminal to stop: the game is saved (when the character stands on a map and is not fighting) and the run can be continued later with `--resume`. While the models play, the keyboard and mouse in the game window are ignored (except the keys F8, F9 and F11 and the buttons of the side panel, see below), the intro movies are skipped, and the game keeps running when its window is not in front.
 
 A weak or lost connection does not end a game. When a model cannot be reached (no network, a busy service, a connection that goes silent, an answer cut off half-way) the player waits and asks again, for as long as it takes; the game stands still meanwhile and the log says `CZEKAM NA MODEL`. The role can be given to another model while it waits (see below). Only errors that waiting cannot fix, such as a wrong key or an unknown model, end the run, and the game is saved first.
 
@@ -176,6 +176,8 @@ A weak or lost connection does not end a game. When a model cannot be reached (n
 | `--resume RUN_DIR` | Continue an earlier run: its notes, plan, counters and saved game. |
 | `--strategist-model NAME`, `--pilot-model NAME` | Which model plays which role (see [Models](#models-and-switching-them-during-a-game)). |
 | `--memory on\|off` | Memory between games (see [What is remembered](#what-is-remembered)). Default from the configuration: on. |
+| `--hud on\|off` | The panel beside the game picture (see [The side panel](#the-side-panel)). Default: as it was left last time. |
+| `--language NAME` | Language of the models' texts and of the panel, for example `English` or `Polish`. Default from the configuration: English. |
 | `--combat code\|model` | Who plays combat turns. Default `code`. |
 | `--strategist off` | The pilot plays alone. |
 | `--strategist-every N` | Ask the strategist at least every N actions. |
@@ -191,9 +193,23 @@ Do not run two games from the same `game/` folder at once. The engine keeps the 
 
 Press **F9** in the game window and the game is yours: it stops pausing, the keyboard and mouse work as in a normal game, and the models wait. Press F9 again to give it back. The window title says who is playing. From a terminal the same is done with `./control.sh human` and `./control.sh llm`; that takes a second or two, because the running player has to pick the request up.
 
-While you play, the strategist can keep watching and tell you what it would do next. Its advice appears in the game's message window (on the map screen) and in the log, when the scene changes and every half a minute otherwise. This is a switch: `human_play.advice` in the configuration, `--advice on|off` at start, or `./control.sh advice on|off` during the game.
+While you play, the strategist can keep watching and tell you what it would do next. Its advice appears in the side panel (with the panel hidden: in the game's message window, on the map screen) and in the log, when the scene changes and every half a minute otherwise. This is a switch: `human_play.advice` in the configuration, `--advice on|off` at start, or `./control.sh advice on|off` during the game.
 
 When the game comes back, the player looks at the state again, notes in the history that a person played and for how long, and asks the strategist to reconsider the plan. A decision that was in the making when you took over is dropped. If you stop the player (Ctrl+C) while you are playing, the game stays open; `./play-ai.sh --attach --resume RUN_DIR` connects the models to it again.
+
+### The side panel
+
+The game window is wider than the game: a panel on the right shows what the two models are doing, so that nothing is drawn over the game picture and it stays readable in a conversation, a trade or a fight. The upper part holds the strategist's latest advice and plan, the lower part the pilot's last decision (its one-sentence reason, the tool call, the result and the effects) or what code did in a combat turn. The line at the bottom gives the step, place, hit points and game time, and says which model is thinking while the game stands still.
+
+| In the game window | Does |
+|---|---|
+| **F8** | Shows or hides the panel; the window goes back to its normal width. |
+| **F11**, or the **[-] [+]** buttons in the panel's corner | Letter size, five steps. The buttons work with the mouse while the models play; while you play the mouse belongs to the game, so use the key (it goes round: after the biggest comes the smallest). |
+| **F9** | Takes the game over, or gives it back. |
+
+The panel's width is `hud.width_percent` of the game picture (30 by default, cut down when the screen has no room for it), the starting letter size `hud.font_size`. What you choose in the window is remembered in `agent/hud.json` for the next game. From a terminal: `--hud on|off` at start, `./control.sh hud on|off` and `./control.sh hud +` or `-` during a game.
+
+The text is written with one of the game's own fonts. Those have no Polish letters, so the panel draws them itself: the plain letter with its mark added. Other accented letters appear as `?`.
 
 ### Following a run
 
@@ -206,7 +222,7 @@ Every run gets a folder `agent/runs/<date-time>/`:
 | `state.json` | Plan, notes, recent history and counters; what `--resume` continues from. |
 | `game.log` | Output of the game process. |
 
-The log labels are in Polish: `STRATEG` strategist, `POSTAC` pilot, `akcja` action, `wynik` result, `skutki` effects, `WALKA` combat, `bramka walki` the check before a fight, `AWANS` level-up, `LEKI` healing done by code, `WNIOSEK NA PRZYSZLOSC` a new lesson, `ZMIANA MODELU` model change, `STERUJE CZLOWIEK` a person has taken the game over, `STRATEG DLA CZLOWIEKA` advice for that person, `STEROWANIE WRACA DO MODELI` the game given back, `CZEKAM NA MODEL` waiting for a model that does not answer, `BEZPIECZNIK` loop guard, `KONIEC` end. The language the models write in is the `language` setting.
+The log labels are in Polish: `STRATEG` strategist, `POSTAC` pilot, `akcja` action, `wynik` result, `skutki` effects, `WALKA` combat, `bramka walki` the check before a fight, `AWANS` level-up, `LEKI` healing done by code, `WNIOSEK NA PRZYSZLOSC` a new lesson, `ZMIANA MODELU` model change, `STERUJE CZLOWIEK` a person has taken the game over, `STRATEG DLA CZLOWIEKA` advice for that person, `STEROWANIE WRACA DO MODELI` the game given back, `CZEKAM NA MODEL` waiting for a model that does not answer, `ZAPIS GRY` and `WCZYTANIE GRY` a save made or loaded, `UTKNIECIE` no progress for a while, `ESKALACJA` the stronger model's answer to that, `PANEL` the side panel was changed in the window, `BEZPIECZNIK` loop guard, `KONIEC` end. The log itself is not translated. What the models write (advice, plan, notes, lessons) and the words in the side panel follow the `language` setting, English by default.
 
 ### What is remembered
 
@@ -216,6 +232,12 @@ Memory between games is a switch: `memory_between_runs` in the configuration, or
 
 **Lessons.** After a fight that cost something (hit points, a stimpak, many turns, a kind of enemy met for the first time, a death) the strategist gets a report of the fight and is asked what should be done differently next time. It can also add a lesson at any other moment, for example that a door never opens. Lessons are shown to both models from then on, the ones about the creatures and the place in front of the character first. A lesson said again is counted as confirmed instead of being stored twice. Fights that cost nothing are not reported, and the strategist is not asked about them at all.
 
+### Saved games
+
+The player saves the way a careful person does, not after every action. Code saves at a milestone (a place seen for the first time in this game, a quest done, a new level), before something that may go badly (a fight the safety check allows but does not like, picking a pocket), and otherwise only when the last save has become old. A milestone is skipped while enemies are in sight or the character is badly hurt, and nothing is saved twice within a few decisions; the numbers are under `saves` in the configuration. The pilot still has `save_game`, but a save made a moment ago is not repeated.
+
+Three slots are used in turn (`saves.slots`), so the newest save never replaces the only one. `load_game` takes the newest; `load_game` with `back=1` or `back=2` takes an older one, for the case where the newest leads straight back into the same death. The models see the list as `SAVED GAMES`. When a run is stopped the game is saved once more, and `--resume` loads that save.
+
 ### Watching
 
 The player acts faster than a person can follow, so some things are slowed down on purpose (`watch` in the configuration): a new line of a conversation stays on the screen for a moment before it is answered, the cursor travels to the chosen answer and rests on it before it is taken, and what is offered in a trade lies on the tables with the cursor on the offer button before the deal is made. `"enabled": false` removes all of these pauses.
@@ -224,14 +246,17 @@ The player acts faster than a person can follow, so some things are slowed down 
 
 `agent/config.json` lists the available models under `models` and the default roles under `roles`. Three are set up: `glm` (GLM-5.4, usually 15 to 60 seconds per answer), `kimi` (Kimi K3.1 Pro, 2 to 3 seconds at low reasoning effort) and `deepseek` (DeepSeek V4.1 Flash, 1 to 5 seconds without reasoning). Any of them can play either role.
 
+There is a third, optional role, `escalation`: a stronger (and usually slower) model that is asked only when the game is stuck. The player counts decisions that brought no progress: no experience, no quest change, no new place, no new item, no line of a conversation heard for the first time. After `stuck.after_steps` of them in a row (15 by default) that model gets the situation with a longer history and is asked to name the obstacle and propose a different approach. Its advice replaces the strategist's, both models keep seeing it until something moves, and it gets as many decisions again before the question is repeated. Without an `escalation` entry in `roles`, or with `stuck.enabled` false, nobody is asked.
+
 ```console
 $ ./switch-model.sh                          # who plays what, and the models to choose from
 $ ./switch-model.sh strategist deepseek
 $ ./switch-model.sh pilot kimi:high          # with a reasoning effort: none, low, high, max
 $ ./switch-model.sh swap                     # the two change places
+$ ./switch-model.sh escalation glm           # who is asked when the game is stuck
 ```
 
-This works while a game is running: the choice is stored in `agent/roles.json`, and the player reads it again before every question to a model. The change is noted in the log. The command answers in Polish (`Kto gra` who plays, `Modele do wyboru` models to choose from) and also accepts the Polish words `strateg`, `postac` and `zamien`. The settings of a model can also be edited in `config.json` during a game, and a new entry under `models` can be used right away.
+This works while a game is running: the choice is stored in `agent/roles.json`, and the player reads it again before every question to a model. The change is noted in the log. The command answers in Polish (`Kto gra` who plays, `Modele do wyboru` models to choose from) and also accepts the Polish words `strateg`, `postac`, `eskalacja` and `zamien`. The settings of a model can also be edited in `config.json` during a game, and a new entry under `models` can be used right away.
 
 A model entry needs `model`, `api` and `base_url`. `api` is `openai` for any endpoint that speaks the OpenAI chat completions format with streaming and tool calls, or `anthropic` for the Messages format (written but not tried against a live endpoint). Optional: `max_tokens`, `reasoning_effort`, `forced_tools: false` for models that reject `tool_choice: "required"`, `api_key_file` or `api_key_env` for a key of its own, `stall_seconds` (how long a streamed answer may stay silent before the call is made again, default 45) and `patience_seconds` (give up after this long without an answer; default 0, never), prices per million tokens (`usd_per_mtok_in`, `usd_per_mtok_out`) and budgets (`budget_usd`, `budget_tokens`). Prices are zero and budgets are off by default, so the log counts tokens but shows no cost.
 
@@ -264,17 +289,20 @@ A model entry needs `model`, `api` and `base_url`. `api` is `openai` for any end
 
 ### Settings of the player
 
-`agent/config.json`, besides `models` and `roles`:
+`agent/config.json`, besides `models` and `roles`. Settings meant for one machine only go into `agent/config.local.json`, which is not in the repository and is laid over the main file, for example `{"language": "Polish"}`.
 
 | Key | Meaning |
 |---|---|
-| `language` | Language the models write their advice and thoughts in. |
+| `language` | Language the models write their advice and thoughts in, and of the words in the side panel. `English` by default; `Polish` is the other one the panel knows. |
 | `memory_between_runs` | The switch for memory between games. |
 | `lessons.after_fight` | `notable` (default: only fights that cost something are reported to the strategist), `always` or `never`. `fight_hp_share` and `fight_turns` say what counts as costly; `shown` and `max` limit how many lessons are shown and kept, `per_creature` how many from fights with one kind of creature. |
 | `character` | `null`: the models choose or build the character. Or a design to build: `name`, `special` (`ST`, `PE`, `EN`, `CH`, `IN`, `AG`, `LK`, adding up to 40), `tag_skills` (three), `traits` (up to two), `gender`, `age`. |
 | `medic` | Health between fights: `enabled`, `first_aid_below` (share of hit points under which First Aid is tried), `antidote_above`, `radaway_above`, `doctor_for_injuries`, `heal_companions`, `companion_below`, `companion_stimpak_below`, `keep_stimpaks`, `retry_hours` (how long to leave a skill alone after the game refused it). |
 | `watch` | Pauses for a person watching: `reply_ms`, `dialog_ms`, `trade_ms`, `steal_ms`, `character_ms`, `enabled`. |
 | `human_play` | While a person has taken the game over: `advice` (the strategist advises the person), `advice_every_s`, `advice_min_gap_s`. |
+| `hud` | The side panel: `enabled`, `width_percent` (of the game picture), `font_size` (1 to 5). |
+| `saves` | Saved games: `slots` (the game's slots used in turn, counted from 0, so `[7, 8, 9]` are the game's slots 8 to 10), `min_gap_steps` (a milestone is saved only when the last save is this many decisions old), `risky_gap_steps` (the same before a doubtful fight or a theft), `every_steps` (save anyway after this many), `model_min_gap_steps` (the pilot's own `save_game` is not repeated sooner), `fight_below` (a fight with a lower chance of winning counts as doubtful), `min_hp_share` (no milestone save when hurt worse). |
+| `stuck` | `enabled`, and `after_steps`: decisions without progress before the `escalation` model is asked. |
 | `strategist_every` | Ask the strategist when its advice is this many actions old. |
 | `history_length` | How many recent actions the models are shown. |
 | `combat.played_by` | `code` or `model`. |
@@ -287,7 +315,6 @@ A model entry needs `model`, `api` and `base_url`. `api` is `openai` for any end
 | `combat.fight_join_radius` | Enemies this close to the target are expected to join the fight. |
 | `loop_guard.warn_after` | Identical failures before the warning. |
 | `skill_plan`, `perk_plan` | Skill points per level and the order of perks. |
-| `save_slot` | Save slot the player uses, counted from 0. The default 9 is the tenth slot, `game/DATA/SAVEGAME/SLOT10`. |
 | `travel_leg_ms` | How long one leg of travel on the world map may take before the models are asked again. |
 
 ### The bridge
@@ -302,7 +329,8 @@ The engine side is `src/game/agent_bridge.cc` with its interface in `src/game/ag
 ```
 
 - **Looking:** `observe`, `examine`, `screenshot`, `map_survey`, `list_files`, `read_file`, `ping`.
-- **Who plays:** `control` with `human` true or false hands the game to a person or takes it back, like F9. While a person plays, the game is not paused; `ping`, `observe`, `examine`, `note` and `control` are answered and everything else is refused. Every answer carries `human`.
+- **Who plays:** `control` with `human` true or false hands the game to a person or takes it back, like F9. While a person plays, the game is not paused; `ping`, `observe`, `examine`, `note`, `hud` and `control` are answered and everything else is refused. Every answer carries `human`.
+- **Side panel:** `hud` with any of `enabled`, `percent`, `size`, `strategist_title`, `strategist`, `pilot_title`, `pilot`, `status`; only what is given changes. Text is UTF-8. A change made in the window (F8, F11, the buttons) comes back as an event of type `hud`.
 - **In the world:** `move_to`, `move_dir`, `talk`, `use`, `loot`, `pickup`, `use_skill`, `use_item`, `use_item_on`, `equip`, `unequip`, `reload`, `holster`, `draw`, `switch_hand`, `sneak`.
 - **Combat:** `attack` (with optional `mode` and `aim`), `end_turn`, `end_combat`, `start_combat`.
 - **Screens:** `say`, `barter_offer`, `steal_take`, `steal_plant`, `create_character`, `travel`, `enter`, `stop`, `choose_entrance`, `save`, `load`, `skill_up`, `perk_plan`, `note`. `say`, `barter_offer` and the steal commands take `show_ms`: the cursor goes to the line or button first and the command waits that long before it acts.
@@ -310,7 +338,7 @@ The engine side is `src/game/agent_bridge.cc` with its interface in `src/game/ag
 
 `mode` in an answer names the screen: `main_menu`, `character_select`, `map`, `combat`, `dialog`, `barter`, `loot`, `worldmap`, `townmap`, `pipboy`, `message_box`, `death` and others. `agent/bridge.py` is a small client, and `agent/tools.py` shows how the commands are combined.
 
-With `FALLOUT_AGENT_DEBUG` set as well, a few commands for scripted tests are available: `debug_xp`, `debug_hp` (hit points, poison, radiation), `debug_item`, `debug_party`, `debug_place`, `debug_tile`.
+With `FALLOUT_AGENT_DEBUG` set as well, a few commands for scripted tests are available: `debug_xp`, `debug_hp` (hit points, poison, radiation), `debug_item`, `debug_party`, `debug_place`, `debug_tile`, `debug_click` (a mouse click in the window) and `debug_window_shot` (the window as shown, side panel included, as a BMP file).
 
 Other changes to the engine on this branch: SDL is 2.32.10 (with 2.26.1 the macOS cursor froze outside the window), `ai_find_attackers` no longer reads an uninitialized pointer, and `proto_ptr` survives an empty slot in the prototype list.
 
@@ -318,6 +346,9 @@ Other changes to the engine on this branch: SDL is 2.32.10 (with 2.26.1 the macO
 
 - The models have played the first part of the game: building their own character, the cave, Shady Sands, Vault 15 and the Hub, conversations, trade, picking a pocket, handing items to a companion, fights with rats, and writing lessons that the next game then followed. The game has not been played to the end.
 - Checked by scripted tests in the game, without models: trade, rest, level-up with a perk, stealing and being caught, aimed shots and bursts, flares, companions, death followed by loading a save, building a character and the refusals for a bad design, orders for a companion (all of Ian's), healing by code (antidote, RadAway, First Aid, a stimpak for a hurt companion), the pauses for a person watching.
+- The side panel was checked on pictures of the window: five letter sizes, Polish letters, text too long for its room, both languages, and after real runs with the models. The buttons were pressed by a test command, not by a mouse, and the F8 and F11 keys by nobody yet: a script cannot press them. Only a windowed game on a dense (Retina) display was tried; full screen and a plain display were not.
+- Saved games were checked in the game by a script (three slots in turn, loading the newest and the two older ones puts the character back where each was made) and in short runs with the models (a save on first entering the map, one at the end). A save before a doubtful fight or a theft, and a model loading an older save after a death, have not come up in a run yet.
+- Getting unstuck was tried once with the threshold lowered to 3: GLM took 140 seconds, named the obstacle (a terminal that refuses the access code) and sent the team another way, and the pilot followed.
 - Not seen in the game yet: the Doctor skill on a crippled limb, orders for companions other than Ian, a fight report after a costly fight or a death (the reports seen so far were after rat fights).
 - Checked with models only lightly: `--combat model`. Not checked: screenshots, the `anthropic` format.
 - The atlas covers 47 maps, including every town. The survey that builds it can crash once in a while, because the engine redraws the screen from inside a file read while a map loads; run it again when that happens. An interrupted run leaves the existing files untouched.

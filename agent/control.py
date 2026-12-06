@@ -4,6 +4,8 @@
     control.py human          you play; the models wait
     control.py llm            the models play again
     control.py advice on|off  while you play, the strategist keeps giving advice (to you), or not
+    control.py hud on|off     the panel beside the game picture (the same as F8 in the game window)
+    control.py hud + | -      bigger or smaller letters in the panel (F11, or the buttons in its corner)
     control.py                says how to use it
 
 The same thing is done at once by the F9 key in the game window. This command
@@ -36,10 +38,20 @@ def main(argv):
         leave_note({"advice": ON_OFF[words[1]]})
         print("Zapisane: podpowiedzi stratega dla czlowieka %s." % ("wlaczone" if ON_OFF[words[1]] else "wylaczone"))
         return 0
+    if len(words) == 2 and words[0] in ("hud", "panel") and words[1] in ON_OFF:
+        leave_note({"hud": ON_OFF[words[1]]})
+        print("Zapisane: panel obok obrazu gry %s." % ("wlaczony" if ON_OFF[words[1]] else "wylaczony"))
+        return 0
+    if len(words) == 2 and words[0] in ("hud", "panel") and words[1] in ("+", "-", "plus", "minus"):
+        bigger = words[1] in ("+", "plus")
+        leave_note({"hud_size": 1 if bigger else -1})
+        print("Zapisane: %s litery w panelu." % ("wieksze" if bigger else "mniejsze"))
+        return 0
     who = WORDS.get(words[0]) if len(words) == 1 else None
     if who is None:
         print("Uzycie: control.sh human  (sterujesz Ty)  |  control.sh llm  (steruja modele)  |  control.sh advice on|off  (podpowiedzi stratega, gdy grasz)")
-        print("Od reki dziala tez klawisz F9 w oknie gry.")
+        print("        control.sh hud on|off  (panel obok obrazu gry)  |  control.sh hud + albo -  (wielkosc liter)")
+        print("Od reki dzialaja tez klawisze w oknie gry: F9 przejecie gry, F8 panel, F11 wielkosc liter.")
         return 0 if not argv else 1
     leave_note({"who": who})
     print("Zapisane: %s. Dzialajaca rozgrywka przelaczy sie za chwile." % ("steruje czlowiek" if who == "human" else "steruja modele"))

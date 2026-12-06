@@ -1,6 +1,7 @@
 {
-  "language": "Polish",
-  "models_comment": "Pula modeli. Kto gra ktora role: 'roles' ponizej to ustawienie domyslne, a biezacy wybor zmienia ./switch-model.sh (takze w trakcie gry). Nowy model: dopisz wpis tutaj. Wlasny klucz modelu: api_key_file albo api_key_env.",
+  "language": "English",
+  "language_comment": "The language the models write in (advice, plan, notes, lessons) and of the panel in the game window, e.g. English or Polish. Settings for this machine only go into agent/config.local.json (not in the repository), which is laid over this file: {\"language\": \"Polish\"}.",
+  "models_comment": "The pool of models. Who plays which role: 'roles' below is the default, the live choice is changed with ./switch-model.sh (also during a game). A new model: add an entry here. A key of its own for a model: api_key_file or api_key_env.",
   "models": {
     "glm": {
       "model": "glm-5-4",
@@ -8,7 +9,7 @@
       "base_url": "https://inference.verda.com/v1",
       "max_tokens": 16384,
       "forced_tools": false,
-      "note": "mysli zawsze dlugo (15-60 s), najmocniejszy w planowaniu",
+      "note": "always thinks long (15-60 s), the strongest at planning",
       "usd_per_mtok_in": 0.0,
       "usd_per_mtok_out": 0.0,
       "budget_usd": null,
@@ -20,7 +21,7 @@
       "base_url": "https://inference.verda.com/v1",
       "max_tokens": 16384,
       "reasoning_effort": "low",
-      "note": "szybki (2-3 s przy low); poziomy: low, high, max",
+      "note": "fast (2-3 s at low); efforts: low, high, max",
       "usd_per_mtok_in": 0.0,
       "usd_per_mtok_out": 0.0,
       "budget_usd": null,
@@ -31,7 +32,7 @@
       "api": "openai",
       "base_url": "https://inference.verda.com/v1",
       "max_tokens": 32768,
-      "note": "najszybszy (1-5 s bez myslenia); poziomy: none, low, high, max",
+      "note": "the fastest (1-5 s without reasoning); efforts: none, low, high, max",
       "usd_per_mtok_in": 0.0,
       "usd_per_mtok_out": 0.0,
       "budget_usd": null,
@@ -40,10 +41,11 @@
   },
   "roles": {
     "strategist": "glm",
-    "pilot": "kimi"
+    "pilot": "kimi",
+    "escalation": "glm"
   },
   "memory_between_runs": true,
-  "memory_comment": "Przelacznik pamieci miedzy rozgrywkami (takze: --memory on|off). true: wnioski stratega, dziennik stworzen, odwiedzone mapy i skutki kwestii sa wspolne dla wszystkich gier (agent/knowledge). false: gra zaczyna od zera i trzyma swoje w katalogu rozgrywki.",
+  "memory_comment": "Memory between games (also: --memory on|off). true: the strategist's lessons, the journal about creatures, maps seen and what dialog lines did are shared by all games (agent/knowledge). false: a game starts from nothing and keeps its own in its run folder.",
   "lessons": {
     "after_fight": "notable",
     "fight_hp_share": 0.25,
@@ -51,10 +53,10 @@
     "shown": 12,
     "max": 60,
     "per_creature": 3,
-    "comment": "after_fight: notable = strateg wyciaga wnioski tylko po walce, ktora cos kosztowala (strata HP, stimpak, 5+ tur, nowy wrog, smierc); always; never. per_creature: ile wnioskow z walk trzymac o jednym rodzaju stworzenia."
+    "comment": "after_fight: notable = the strategist draws conclusions only after a fight that cost something (hit points lost, a stimpak, 5+ turns, a new enemy, death); always; never. per_creature: how many fight lessons to keep about one kind of creature."
   },
   "character": null,
-  "character_comment": "null = modele same wybieraja gotowa postac albo projektuja wlasna (create_character). Wlasna postac z gory: {\"name\": \"Vic\", \"special\": {\"ST\": 5, \"PE\": 7, \"EN\": 5, \"CH\": 4, \"IN\": 8, \"AG\": 8, \"LK\": 3}, \"tag_skills\": [\"small_guns\", \"speech\", \"lockpick\"], \"traits\": [\"Gifted\"], \"gender\": \"male\", \"age\": 25} - siedem cech musi dawac razem 40.",
+  "character_comment": "null = the models take a ready-made character or design their own (create_character). A character fixed in advance: {\"name\": \"Vic\", \"special\": {\"ST\": 5, \"PE\": 7, \"EN\": 5, \"CH\": 4, \"IN\": 8, \"AG\": 8, \"LK\": 3}, \"tag_skills\": [\"small_guns\", \"speech\", \"lockpick\"], \"traits\": [\"Gifted\"], \"gender\": \"male\", \"age\": 25} - the seven stats must add up to 40.",
   "medic": {
     "enabled": true,
     "antidote_above": 10,
@@ -67,7 +69,7 @@
     "companion_stimpak_below": 0.35,
     "keep_stimpaks": 2,
     "retry_hours": 6,
-    "comment": "Leczenie miedzy walkami robi kod: umiejetnosci First Aid i Doctor, antidotum na trucizne, RadAway od podanego poziomu promieniowania, opatrywanie towarzyszy. Stimpaki poza walka i odpoczynek zostaja modelom."
+    "comment": "Healing between fights is done by code: the First Aid and Doctor skills, an antidote against poison, RadAway from the given level of radiation, patching up companions. Stimpaks outside a fight and resting are left to the models."
   },
   "watch": {
     "enabled": true,
@@ -76,13 +78,38 @@
     "trade_ms": 2500,
     "steal_ms": 1500,
     "character_ms": 3000,
-    "comment": "Tryb dla widza: kwestia rozmowcy zostaje na ekranie co najmniej reply_ms, kursor najezdza na wybrana odpowiedz i czeka dialog_ms, towar lezy na stolach trade_ms przed zatwierdzeniem wymiany. enabled=false wylacza wszystkie pauzy."
+    "comment": "For the person watching: a line of a conversation stays on the screen for at least reply_ms, the cursor moves onto the chosen answer and waits dialog_ms, goods lie on the tables for trade_ms before a trade is confirmed. enabled=false removes all pauses."
   },
   "human_play": {
     "advice": true,
     "advice_every_s": 30,
     "advice_min_gap_s": 8,
-    "comment": "Gdy gre przejmuje czlowiek (F9): advice=true - strateg dalej obserwuje i podpowiada czlowiekowi (okno komunikatow w grze i log); przy zmianie sceny nie czesciej niz co advice_min_gap_s, poza tym co advice_every_s. Wlacznik takze: --advice on|off oraz ./control.sh advice on|off w trakcie gry."
+    "comment": "When a person takes the game over (F9): advice=true - the strategist keeps watching and advises the person (side panel, or the game's message window, and the log); on a change of scene not more often than every advice_min_gap_s, otherwise every advice_every_s. Also: --advice on|off and ./control.sh advice on|off during a game."
+  },
+  "hud": {
+    "enabled": true,
+    "width_percent": 30,
+    "font_size": 2,
+    "comment": "The panel to the right of the game picture with the strategist's advice and the pilot's last action. width_percent: its width as a share of the game picture (cut to what the screen has room for); font_size 1-5. In the game window: F8 shows or hides it, F11 or the [-] [+] buttons change the letter size; both are remembered in agent/hud.json. Also: --hud on|off, ./control.sh hud on|off|+|-."
+  },
+  "saves": {
+    "slots": [
+      7,
+      8,
+      9
+    ],
+    "min_gap_steps": 30,
+    "risky_gap_steps": 10,
+    "every_steps": 80,
+    "model_min_gap_steps": 20,
+    "fight_below": 0.8,
+    "min_hp_share": 0.4,
+    "comment": "Saving the way a person does. slots: the game's slots used in turn, counted from 0 (the game shows 7, 8, 9 as 8, 9, 10). Code saves at a milestone (a place seen for the first time, a quest done, a new level) when the last save is at least min_gap_steps decisions old; before a fight with a chance of winning below fight_below and before a theft when it is at least risky_gap_steps old; otherwise every every_steps. The pilot's own save_game is not repeated within model_min_gap_steps. No milestone save below min_hp_share of hit points or with enemies in sight."
+  },
+  "stuck": {
+    "enabled": true,
+    "after_steps": 15,
+    "comment": "When after_steps decisions in a row bring no progress (no experience, quest change, new place, new item or new line of a conversation), the model in the 'escalation' role is asked once for a different approach; then the new advice gets as long again. ./switch-model.sh eskalacja <model> changes who that is."
   },
   "strategist_every": 4,
   "history_length": 10,
@@ -98,13 +125,13 @@
     "aim_min_to_hit": 50,
     "crit_value": 1.5,
     "burst": "auto",
-    "comment": "aimed_shots: kod sam celuje w czesci ciala, gdy to daje wiecej obrazen; aim_min_to_hit: minimalna szansa trafienia dla strzalu mierzonego; crit_value: o ile wiecej wart jest cios krytyczny; burst: auto albo never (seria nigdy nie idzie, gdy w stozku stoi towarzysz lub postronny)."
+    "comment": "aimed_shots: code aims at body parts when that deals more damage; aim_min_to_hit: the lowest chance to hit for an aimed shot; crit_value: how much more a critical hit is worth; burst: auto or never (a burst is never fired when a companion or a bystander stands in the spray)."
   },
   "loop_guard": {
     "warn_after": 5
   },
   "skill_plan": {
-    "comment": "Punkty umiejetnosci po awansie rozdziela kod: najpierw wpis dla danego poziomu, reszta wedlug proporcji z 'default'.",
+    "comment": "Skill points of a new level are spent by code: first the entry for that level, the rest by the shares in 'default'.",
     "levels": {
       "2": {
         "small_guns": 10,
@@ -123,7 +150,6 @@
     }
   },
   "travel_leg_ms": 20000,
-  "save_slot": 9,
   "perk_plan": [
     "Awareness",
     "Toughness",
