@@ -54,6 +54,21 @@ static inline bool agent_bridge_enabled()
 // Reads the environment and starts listening. Safe to call more than once.
 void agent_bridge_init();
 
+// A person can take the game over from the remote player and give it back
+// with a key in the game window (F9). While the person plays, the game runs
+// as usual: it does not pause, and keyboard and mouse are the person's.
+bool agent_bridge_human();
+
+// Called for every key event while the bridge is on. Returns true when the
+// key was the take-over key, which must not reach the game.
+bool agent_bridge_hotkey(int scancode, bool down);
+
+// True when keyboard and mouse belong to the remote player.
+static inline bool agent_bridge_blocks_input()
+{
+    return agent_bridge_active && !agent_bridge_human();
+}
+
 // Pause point. Called from `get_input`, i.e. from every UI loop in the game.
 void agent_bridge_tick();
 

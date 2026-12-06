@@ -136,6 +136,8 @@ class Run:
         if chosen:
             import switch
             switch.write_roles(self.roles_path, chosen)
+        if args.advice:
+            self.cfg.setdefault("human_play", {})["advice"] = args.advice == "on"
         self.pool = llm.Pool(args.config, self.roles_path, api_key)
         llm.on_wait = self.model_waits
         self.wait_logged = None  # seconds waited when the log last said so
@@ -183,6 +185,8 @@ class Run:
             with open(self.state_path) as stream:
                 self.state = merge(self.state, json.load(stream))
             self.pool.restore(self.state["usage"])
+        if args.advice:
+            self.state["human_advice"] = args.advice == "on"
 
         self.bridge = bridge_module.Bridge(args.port)
         self.process = None
@@ -273,6 +277,7 @@ class Run:
         self.log("PAMIEC MIEDZY ROZGRYWKAMI: %s (%d wnioskow, %d znanych stworzen)" % (
             "wlaczona" if self.shared_memory else "wylaczona - ta gra uczy sie od zera", len(self.lessons.items), len(self.bestiary.data)), "bold")
         self.log("Zmiana modelu w trakcie gry: %s  (np. strateg deepseek)" % os.path.join(ROOT, "switch-model.sh"), "dim")
+        self.log("Przejecie sterowania przez czlowieka: klawisz F9 w oknie gry (drugi raz F9 oddaje gre modelom)", "dim")
         perks = (self.cfg.get("perk_plan") or [])
         if perks:
             self.bridge.call("perk_plan", names=",".join(perks))
@@ -375,7 +380,7 @@ class Run:
 
     # ----- the two models
 
-    def ask_strategist(self, obs, reason):
+    def ask_strategist(self, obs, reason, for_human=False):
         self.check_models()
         system = STRATEGIST_SYSTEM.replace("LANGUAGE", self.language)
         user = (self.context_text(obs, for_pilot=False) + "\n\nWhy you are asked now: " + reason
@@ -404,7 +409,10 @@ class Run:
         self.state["advice"] = advice
         self.state["advice_step"] = self.state["step"]
 
-        self.log("STRATEG (%s, %.1fs) [%s]" % (self.strategist.model, reply.seconds, reason), "cyan")
+        if for_human:
+            self.log("STRATEG DLA CZLOWIEKA (%s, %.1fs)" % (self.strategist.model, reply.seconds), "cyan")
+        else:
+            self.log("STRATEG (%s, %.1fs) [%s]" % (self.strategist.model, reply.seconds, reason), "cyan")
         if data.get("assessment"):
             self.log("  ocena: " + str(data["assessment"]))
         self.log("  rada:  " + advice)
@@ -415,6 +423,76 @@ class Run:
                              "plan": self.state["plan"], "notes": self.state["notes"], "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out, "seconds": round(reply.seconds, 2)})
         if obs.get("in_game") and advice:
             self.bridge.call("note", text=ascii_only("[STRATEG] " + advice)[:200])
+
+    def control_request(self):
+        """`control.sh` leaves a note in a file; it is passed on to the game."""
+        path = os.path.join(HERE, "control.json")
+        try:
+            with open(path) as stream:
+                note = json.load(stream)
+            os.remove(path)
+            wanted = note.get("who")
+        except (OSError, ValueError, AttributeError):
+            return
+        if isinstance(note.get("advice"), bool):
+            self.state["human_advice"] = note["advice"]
+            self.log("PODPOWIEDZI STRATEGA DLA CZLOWIEKA: %s" % ("wlaczone" if note["advice"] else "wylaczone"), "bold")
+        if wanted in ("human", "llm"):
+            self.bridge.call("control", human=(wanted == "human"))
+
+    def hand_over(self):
+        """Waits for as long as a person plays the game (F9 in the game
+        window, or control.sh). Returns True when that happened."""
+        self.control_request()
+        if not self.bridge.call("ping").get("human"):
+            return False
+        started = time.time()
+        self.log("\nSTERUJE CZLOWIEK - modele czekaja. Sterowanie oddaje F9 w oknie gry albo: %s llm" % os.path.join(ROOT, "control.sh"), "bold")
+        self.journal.record({"type": "control", "step": self.state["step"], "human": True})
+        settings = self.cfg.get("human_play") or {}
+        asked_at = 0.0
+        seen = None
+        while True:
+            time.sleep(1.0)
+            self.control_request()
+            if not self.bridge.call("ping").get("human"):
+                break
+            if not self.state.get("human_advice", bool(settings.get("advice", True))) or self.args.strategist == "off":
+                continue
+            # The strategist keeps watching and tells the person what it would
+            # do: when the scene changes, and now and then otherwise.
+            obs = self.bridge.observe()
+            if not obs.get("ok") or not obs.get("human"):
+                continue
+            scene = (obs["mode"], (obs.get("map") or {}).get("file"), bool((obs.get("combat") or {}).get("active")),
+                     (obs.get("dialog") or {}).get("reply") if obs["mode"] == "dialog" else None)
+            waited = time.time() - asked_at
+            if (scene != seen and waited >= float(settings.get("advice_min_gap_s", 8))) or waited >= float(settings.get("advice_every_s", 30)):
+                seen = scene
+                self.coach(obs)
+                asked_at = time.time()
+        minutes = (time.time() - started) / 60.0
+        self.log("STEROWANIE WRACA DO MODELI (czlowiek gral %.1f min)" % minutes, "bold")
+        self.journal.record({"type": "control", "step": self.state["step"], "human": False, "minutes": round(minutes, 1)})
+        # What changed meanwhile is credited to the person, and the
+        # strategist looks at the situation with fresh eyes.
+        entry = {"step": self.state["step"], "mode": "map", "action": "(human) a person played the game for %.1f minutes" % minutes,
+                 "result": "the person has given the game back; what changed is listed in the effects", "effects": [], "ok": True}
+        self.state["history"].append(entry)
+        self.pending = entry
+        self.need_strategy = "a person played the game for %.1f minutes and has now given it back: look at the situation afresh, the plan may be out of date" % minutes
+        return True
+
+    def coach(self, obs):
+        """Advice from the strategist for the person who is playing."""
+        self.world.update(obs)
+        reason = ("A PERSON is playing right now instead of the pilot, and reads your advice in the game's message window. "
+                  "Say what you would do next in their place: one or two concrete steps, under 180 characters, naming people and places "
+                  "by their names and directions (object ids mean nothing to a person). Keep plan and notes up to date as usual.")
+        try:
+            self.ask_strategist(obs, reason, for_human=True)
+        except llm.ModelError as exc:
+            self.log("STRATEG DLA CZLOWIEKA: brak odpowiedzi (%s)" % str(exc)[:120], "red")
 
     def learn(self, texts, obs):
         """Keeps the strategist's conclusions for later fights and games."""
@@ -622,7 +700,9 @@ class Run:
         prev = self.prev_obs
         if prev is None:
             return "start"
-        if prev["mode"] != obs["mode"]:
+        # A fight handing the screen back to the map is not news by itself:
+        # `fight_ended` has already decided whether the fight is worth a word.
+        if prev["mode"] != obs["mode"] and not (prev["mode"] == "combat" and obs["mode"] == "map"):
             return "screen changed to " + obs["mode"]
         if obs.get("in_game") and prev.get("in_game") and prev["map"]["file"] != obs["map"]["file"]:
             return "new map"
@@ -641,6 +721,7 @@ class Run:
     # ----- one step
 
     def step(self):
+        self.hand_over()
         obs = self.observe()
         effects = self.settle(obs)
         self.spend_skill_points(obs)
@@ -691,6 +772,9 @@ class Run:
                 self.fight["turns"] += 1
             hp_before = obs["player"]["hp"]
             done = combat.play_turn(self.bridge, self.cfg["combat"], lambda text: self.log(text, "red"))
+            if self.bridge.call("ping").get("human"):
+                self.prev_obs = obs
+                return
             self.state["history"].append({"step": self.state["step"], "mode": "combat", "action": "(code) combat turn %d" % obs["combat"].get("turn", 0),
                                           "result": "; ".join(done)[:500] or "nothing to do", "effects": [], "ok": True})
             self.pending = self.state["history"][-1]
@@ -743,6 +827,13 @@ class Run:
         except Exception as exc:  # a bad argument from the model must not end the run
             outcome = tools.Outcome(False, "FAILED: %s" % exc)
         self.log("  wynik: " + outcome.text, None if outcome.ok else "red")
+
+        if not outcome.ok and self.bridge.call("ping").get("human"):
+            # The person took the game over in the middle of this step: it
+            # is not the pilot's failure, and nothing is recorded for it.
+            self.log("  (decyzja przerwana: sterowanie przejal czlowiek)", "dim")
+            self.prev_obs = obs
+            return
 
         if outcome.note:
             self.state["notes"] = (self.state["notes"] + [outcome.note])[-12:]
@@ -810,6 +901,12 @@ class Run:
                 self.log("Zapis gry na koniec: %s" % ("ok" if answer.get("ok") else answer.get("error")), "dim")
         except Exception:
             pass
+        try:
+            if self.bridge.call("ping").get("human"):
+                self.args.keep_game = True
+                self.log("Gra zostaje otwarta, bo steruje czlowiek. Powrot modeli: %s --attach --resume %s" % (os.path.join(ROOT, "play-ai.sh"), self.run_dir), "bold")
+        except Exception:
+            pass
         self.journal.record({"type": "end", "reason": self.stop_reason, "cost": self.pool.usage()})
         self.save_state()
         self.log("Dziennik decyzji: %s" % os.path.join(self.run_dir, "decisions.log"))
@@ -834,6 +931,7 @@ def main():
     parser.add_argument("--combat", choices=["code", "model"], help="who plays combat turns (default from config: code)")
     parser.add_argument("--strategist", choices=["on", "off"], default="on", help="off = the pilot plays alone")
     parser.add_argument("--strategist-every", type=int, help="ask the strategist at least every N actions")
+    parser.add_argument("--advice", choices=["on", "off"], help="while a person plays (F9), the strategist keeps giving advice, to the person (default from config: on)")
     parser.add_argument("--memory", choices=["on", "off"], help="memory between games: on = lessons, creature journal and maps are shared by all games; off = this game starts from nothing and keeps its own (default from config)")
     parser.add_argument("--strategist-model", metavar="NAME", help="model for the strategist: a name from \"models\" in the config, optionally NAME:effort")
     parser.add_argument("--pilot-model", metavar="NAME", help="model for the pilot (both can also be changed during the game with switch-model.sh)")

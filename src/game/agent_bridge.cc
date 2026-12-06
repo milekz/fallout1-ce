@@ -97,6 +97,8 @@ void agent_bridge_mouse_state(int* dx, int* dy, int* buttons) { *dx = 0; *dy = 0
 void agent_bridge_auto_loot(Object* looter, Object* target) { }
 int agent_bridge_called_shot() { return HIT_LOCATION_UNCALLED; }
 void agent_bridge_attack_reset() { }
+bool agent_bridge_human() { return false; }
+bool agent_bridge_hotkey(int scancode, bool down) { return false; }
 void agent_bridge_worldmap_publish(const AgentWorldmapState* state) { }
 bool agent_bridge_worldmap_take_request(int* type, int* x, int* y) { return false; }
 void agent_bridge_townmap_publish(const AgentTownmapState* state) { }
@@ -594,6 +596,11 @@ ActionState g_action;
 
 // Body part for the attack being started (see "attack" with "aim").
 int g_calledShot = HIT_LOCATION_UNCALLED;
+
+// A person has taken the game over (F9 in the game window, or "control").
+bool g_human = false;
+unsigned int g_humanSince = 0;
+bool g_titleSet = false;
 
 bool g_hasPending = false;
 Request g_pending;
@@ -2621,6 +2628,7 @@ void build_observation(JsonWriter& w, const Request& request)
     int mode = current_mode();
 
     w.kstr("mode", kModeNames[mode]);
+    w.kbool("human", g_human);
     w.key("mode_stack");
     w.beginArray();
     for (size_t index = 0; index < g_modes.size(); index++) {
@@ -3755,6 +3763,100 @@ void execute_world(const Request& request)
 // Command dispatch (runs while the game is frozen)
 // ---------------------------------------------------------------------------
 
+void finish_action(bool timedOut);
+void handle_request(const Request& request);
+
+void show_who_plays()
+{
+    if (gSdlWindow != NULL) {
+        SDL_SetWindowTitle(gSdlWindow, g_human
+                ? "Fallout - YOU are playing (F9 gives the game back to the models)"
+                : "Fallout - the models are playing (F9 to take over)");
+    }
+}
+
+// Hands keyboard and mouse to the person, or back to the remote player.
+void set_human(bool human)
+{
+    if (g_human == human) {
+        return;
+    }
+
+    mouse_script_clear();
+    key_script_clear();
+    g_hasPending = false;
+    g_worldmapRequest = AGENT_WM_REQUEST_NONE;
+
+    if (human) {
+        // Whatever the remote player was doing ends here.
+        if (g_running) {
+            g_action.failed = true;
+            g_action.error = "interrupted: a person took over the game";
+            g_human = true;
+            finish_action(false);
+        }
+        g_human = true;
+        g_humanSince = SDL_GetTicks();
+        // The usual way the game reads the mouse.
+        SDL_SetRelativeMouseMode(SDL_TRUE);
+        SDL_ShowCursor(SDL_DISABLE);
+        SDL_GetRelativeMouseState(NULL, NULL);
+        add_message("A person took over the game. F9 gives it back to the models.");
+    } else {
+        g_human = false;
+        SDL_SetRelativeMouseMode(SDL_FALSE);
+        SDL_ShowCursor(SDL_ENABLE);
+        add_message("The person gave the game back to the models.");
+    }
+
+    show_who_plays();
+
+    JsonWriter event;
+    event.beginObject();
+    event.kstr("type", "control");
+    event.kbool("human", g_human);
+    event.kint("played_ms", g_human ? 0 : (long long)(SDL_GetTicks() - g_humanSince));
+    event.endObject();
+    add_event(event.s);
+}
+
+// While a person plays the game is not paused, so requests are answered on
+// the fly: looking is allowed, acting is not.
+void serve_while_human()
+{
+    std::vector<std::string> lines;
+    net_poll(0, lines);
+
+    for (size_t index = 0; index < lines.size(); index++) {
+        Request request;
+        if (!parse_request(lines[index], request)) {
+            send_error(0, "malformed request");
+            continue;
+        }
+
+        // Looking, and a note for the person to read in the message window,
+        // are harmless while the game runs; so is giving the game back.
+        std::string cmd = request.str("cmd");
+        if (cmd == "ping" || cmd == "observe" || cmd == "examine" || cmd == "note" || cmd == "control") {
+            handle_request(request);
+            if (!g_human) {
+                return;
+            }
+            continue;
+        }
+
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", request.num("id", 0));
+        w.kbool("ok", false);
+        w.kstr("error", "a person is playing (F9 in the game window gives the game back)");
+        w.kbool("human", true);
+        w.kstr("mode", kModeNames[current_mode()]);
+        w.endObject();
+        net_send(w.s);
+    }
+}
+
 std::string base64(const unsigned char* data, size_t length)
 {
     static const char kTable[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -3791,6 +3893,20 @@ void handle_request(const Request& request)
         w.kbool("ok", true);
         w.kint("protocol", 1);
         w.kstr("mode", kModeNames[mode]);
+        w.kbool("human", g_human);
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "control") {
+        // {"cmd": "control", "human": true}: the same as the key in the window.
+        set_human(request.flag("human", !g_human));
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kbool("human", g_human);
         w.endObject();
         net_send(w.s);
         return;
@@ -4650,6 +4766,7 @@ void finish_action(bool timedOut)
         w.kstr("note", "the game never reached a point where this could be done");
     }
     w.kstr("mode", kModeNames[current_mode()]);
+    w.kbool("human", g_human);
     if (!g_action.extra.empty()) {
         w.key("info");
         w.raw(g_action.extra);
@@ -4700,11 +4817,11 @@ void pause_loop()
 
     follow_character(30);
 
-    while (!g_running) {
+    while (!g_running && !g_human) {
         std::vector<std::string> lines;
         net_poll(10, lines);
 
-        for (size_t index = 0; index < lines.size() && !g_running; index++) {
+        for (size_t index = 0; index < lines.size() && !g_running && !g_human; index++) {
             Request request;
             if (!parse_request(lines[index], request)) {
                 send_error(0, "malformed request");
@@ -4801,6 +4918,18 @@ void agent_bridge_tick()
     }
 
     g_inTick = true;
+
+    if (!g_titleSet && gSdlWindow != NULL) {
+        g_titleSet = true;
+        show_who_plays();
+    }
+
+    if (g_human) {
+        // The game runs on; the remote player may only look.
+        serve_while_human();
+        g_inTick = false;
+        return;
+    }
 
     if (g_running) {
         unsigned int now = agent_bridge_ticks();
@@ -4967,6 +5096,23 @@ void agent_bridge_clear_box()
 int agent_bridge_called_shot()
 {
     return g_calledShot;
+}
+
+bool agent_bridge_human()
+{
+    return g_human;
+}
+
+bool agent_bridge_hotkey(int scancode, bool down)
+{
+    if (scancode != SDL_SCANCODE_F9) {
+        return false;
+    }
+    // Act on the press; swallow the release too.
+    if (down) {
+        set_human(!g_human);
+    }
+    return true;
 }
 
 void agent_bridge_attack_reset()

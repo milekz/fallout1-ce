@@ -64,8 +64,9 @@ bool dxinput_get_mouse_state(MouseData* mouseState)
     // update mouse position manually.
     SDL_PumpEvents();
 
-    // CE (agent): the mouse is driven by the agent bridge, not by the user.
-    if (agent_bridge_enabled()) {
+    // CE (agent): the mouse is driven by the agent bridge, not by the user,
+    // unless the user has taken the game over.
+    if (agent_bridge_blocks_input()) {
         int agentButtons = 0;
         agent_bridge_mouse_state(&(mouseState->x), &(mouseState->y), &agentButtons);
         mouseState->buttons[0] = (agentButtons & 0x01) != 0;

@@ -78,6 +78,12 @@
     "character_ms": 3000,
     "comment": "Tryb dla widza: kwestia rozmowcy zostaje na ekranie co najmniej reply_ms, kursor najezdza na wybrana odpowiedz i czeka dialog_ms, towar lezy na stolach trade_ms przed zatwierdzeniem wymiany. enabled=false wylacza wszystkie pauzy."
   },
+  "human_play": {
+    "advice": true,
+    "advice_every_s": 30,
+    "advice_min_gap_s": 8,
+    "comment": "Gdy gre przejmuje czlowiek (F9): advice=true - strateg dalej obserwuje i podpowiada czlowiekowi (okno komunikatow w grze i log); przy zmianie sceny nie czesciej niz co advice_min_gap_s, poza tym co advice_every_s. Wlacznik takze: --advice on|off oraz ./control.sh advice on|off w trakcie gry."
+  },
   "strategist_every": 4,
   "history_length": 10,
   "combat": {

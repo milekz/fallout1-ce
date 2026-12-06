@@ -1120,8 +1120,13 @@ void GNW95_process_message()
             break;
         case SDL_KEYDOWN:
         case SDL_KEYUP:
-            // CE (agent): the human keyboard does not drive the game in agent mode.
-            if (!kb_is_disabled() && !agent_bridge_enabled()) {
+            // CE (agent): the human keyboard does not drive the game in agent
+            // mode, except for the key that takes the game over and back, and
+            // for as long as the person has taken it over.
+            if (agent_bridge_enabled() && agent_bridge_hotkey(e.key.keysym.scancode, (e.key.state & SDL_PRESSED) != 0)) {
+                break;
+            }
+            if (!kb_is_disabled() && !agent_bridge_blocks_input()) {
                 keyboardData.key = e.key.keysym.scancode;
                 keyboardData.down = (e.key.state & SDL_PRESSED) != 0;
                 GNW95_process_key(&keyboardData);

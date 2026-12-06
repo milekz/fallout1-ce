@@ -166,7 +166,7 @@ $ ./play-ai.sh --steps 50           # stop after 50 decisions
 $ ./play-ai.sh --resume agent/runs/20261206-085515
 ```
 
-The program starts the game itself, prints where the log is, and plays. Press Ctrl+C in that terminal to stop: the game is saved (when the character stands on a map and is not fighting) and the run can be continued later with `--resume`. While the models play, the keyboard and mouse in the game window are ignored, the intro movies are skipped, and the game keeps running when its window is not in front.
+The program starts the game itself, prints where the log is, and plays. Press Ctrl+C in that terminal to stop: the game is saved (when the character stands on a map and is not fighting) and the run can be continued later with `--resume`. While the models play, the keyboard and mouse in the game window are ignored (except F9, see below), the intro movies are skipped, and the game keeps running when its window is not in front.
 
 A weak or lost connection does not end a game. When a model cannot be reached (no network, a busy service, a connection that goes silent, an answer cut off half-way) the player waits and asks again, for as long as it takes; the game stands still meanwhile and the log says `CZEKAM NA MODEL`. The role can be given to another model while it waits (see below). Only errors that waiting cannot fix, such as a wrong key or an unknown model, end the run, and the game is saved first.
 
@@ -187,6 +187,14 @@ A weak or lost connection does not end a game. When a model cannot be reached (n
 
 Do not run two games from the same `game/` folder at once. The engine keeps the state of every visited map as a file in `game/DATA/MAPS`, and a second game there overwrites the files of the first. `knowledge_build.py` avoids this by starting its game in a throwaway folder with its own copy of the application.
 
+### Taking the game over yourself
+
+Press **F9** in the game window and the game is yours: it stops pausing, the keyboard and mouse work as in a normal game, and the models wait. Press F9 again to give it back. The window title says who is playing. From a terminal the same is done with `./control.sh human` and `./control.sh llm`; that takes a second or two, because the running player has to pick the request up.
+
+While you play, the strategist can keep watching and tell you what it would do next. Its advice appears in the game's message window (on the map screen) and in the log, when the scene changes and every half a minute otherwise. This is a switch: `human_play.advice` in the configuration, `--advice on|off` at start, or `./control.sh advice on|off` during the game.
+
+When the game comes back, the player looks at the state again, notes in the history that a person played and for how long, and asks the strategist to reconsider the plan. A decision that was in the making when you took over is dropped. If you stop the player (Ctrl+C) while you are playing, the game stays open; `./play-ai.sh --attach --resume RUN_DIR` connects the models to it again.
+
 ### Following a run
 
 Every run gets a folder `agent/runs/<date-time>/`:
@@ -198,7 +206,7 @@ Every run gets a folder `agent/runs/<date-time>/`:
 | `state.json` | Plan, notes, recent history and counters; what `--resume` continues from. |
 | `game.log` | Output of the game process. |
 
-The log labels are in Polish: `STRATEG` strategist, `POSTAC` pilot, `akcja` action, `wynik` result, `skutki` effects, `WALKA` combat, `bramka walki` the check before a fight, `AWANS` level-up, `LEKI` healing done by code, `WNIOSEK NA PRZYSZLOSC` a new lesson, `ZMIANA MODELU` model change, `CZEKAM NA MODEL` waiting for a model that does not answer, `BEZPIECZNIK` loop guard, `KONIEC` end. The language the models write in is the `language` setting.
+The log labels are in Polish: `STRATEG` strategist, `POSTAC` pilot, `akcja` action, `wynik` result, `skutki` effects, `WALKA` combat, `bramka walki` the check before a fight, `AWANS` level-up, `LEKI` healing done by code, `WNIOSEK NA PRZYSZLOSC` a new lesson, `ZMIANA MODELU` model change, `STERUJE CZLOWIEK` a person has taken the game over, `STRATEG DLA CZLOWIEKA` advice for that person, `STEROWANIE WRACA DO MODELI` the game given back, `CZEKAM NA MODEL` waiting for a model that does not answer, `BEZPIECZNIK` loop guard, `KONIEC` end. The language the models write in is the `language` setting.
 
 ### What is remembered
 
@@ -266,6 +274,7 @@ A model entry needs `model`, `api` and `base_url`. `api` is `openai` for any end
 | `character` | `null`: the models choose or build the character. Or a design to build: `name`, `special` (`ST`, `PE`, `EN`, `CH`, `IN`, `AG`, `LK`, adding up to 40), `tag_skills` (three), `traits` (up to two), `gender`, `age`. |
 | `medic` | Health between fights: `enabled`, `first_aid_below` (share of hit points under which First Aid is tried), `antidote_above`, `radaway_above`, `doctor_for_injuries`, `heal_companions`, `companion_below`, `companion_stimpak_below`, `keep_stimpaks`, `retry_hours` (how long to leave a skill alone after the game refused it). |
 | `watch` | Pauses for a person watching: `reply_ms`, `dialog_ms`, `trade_ms`, `steal_ms`, `character_ms`, `enabled`. |
+| `human_play` | While a person has taken the game over: `advice` (the strategist advises the person), `advice_every_s`, `advice_min_gap_s`. |
 | `strategist_every` | Ask the strategist when its advice is this many actions old. |
 | `history_length` | How many recent actions the models are shown. |
 | `combat.played_by` | `code` or `model`. |
@@ -293,6 +302,7 @@ The engine side is `src/game/agent_bridge.cc` with its interface in `src/game/ag
 ```
 
 - **Looking:** `observe`, `examine`, `screenshot`, `map_survey`, `list_files`, `read_file`, `ping`.
+- **Who plays:** `control` with `human` true or false hands the game to a person or takes it back, like F9. While a person plays, the game is not paused; `ping`, `observe`, `examine`, `note` and `control` are answered and everything else is refused. Every answer carries `human`.
 - **In the world:** `move_to`, `move_dir`, `talk`, `use`, `loot`, `pickup`, `use_skill`, `use_item`, `use_item_on`, `equip`, `unequip`, `reload`, `holster`, `draw`, `switch_hand`, `sneak`.
 - **Combat:** `attack` (with optional `mode` and `aim`), `end_turn`, `end_combat`, `start_combat`.
 - **Screens:** `say`, `barter_offer`, `steal_take`, `steal_plant`, `create_character`, `travel`, `enter`, `stop`, `choose_entrance`, `save`, `load`, `skill_up`, `perk_plan`, `note`. `say`, `barter_offer` and the steal commands take `show_ms`: the cursor goes to the line or button first and the command waits that long before it acts.

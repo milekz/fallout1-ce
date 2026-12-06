@@ -3,3 +3,4 @@ runs/
 __pycache__/
 knowledge/
 roles.json
+control.json

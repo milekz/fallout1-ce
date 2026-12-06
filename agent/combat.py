@@ -256,8 +256,8 @@ def play_turn(bridge, cfg, log):
     for _step in range(16):
         obs = bridge.observe(map=False)
         combat = obs.get("combat") or {}
-        if obs["mode"] != "combat" or not combat.get("active"):
-            break
+        if obs["mode"] != "combat" or not combat.get("active") or obs.get("human"):
+            break  # the fight is over, or a person has taken the game over
 
         player = obs["player"]
         ap = combat.get("ap", 0)
@@ -380,6 +380,7 @@ def play_turn(bridge, cfg, log):
         act("end_turn")
         break
     else:
-        bridge.call("end_turn")
+        if not bridge.observe(map=False).get("human"):
+            bridge.call("end_turn")
 
     return done
