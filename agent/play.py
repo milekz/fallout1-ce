@@ -48,6 +48,7 @@ How the game is run for you:
 - The pilot can rest (hours, or until healed) where no enemies are near: it heals but costs game time.
 - Trading: in a conversation the pilot can call barter, then trade(give, take). Caps are pid 41. Sell loot you do not need; buy stimpaks, ammo, better weapons and armor.
 - Levelling is automatic: code spends skill points and picks perks by a plan made before the game.
+- Books that teach a skill (Big Book of Science, Dean's Electronics, First Aid Book, Scout Handbook, Guns and Bullets) are read by code as soon as the character has them: each raises its skill for good and costs a few hours. Never sell one unread; one that is still in the inventory afterwards has nothing left to teach and may be sold. They are worth buying when there is money to spare.
 - Health between fights is looked after by code: it uses the First Aid and Doctor skills (free, a little game time), takes an antidote when poisoned and RadAway when irradiated, and patches up companions. Stimpaks outside a fight, resting, and Rad-X before a radioactive place are your call.
 - A new game starts with a character: take one of the three ready-made ones, or have the pilot build your own with create_character (seven stats adding up to 40, three tag skills, up to two traits). Build for the whole game: enough Intelligence for dialog and skill points, Agility for action points.
 - Orders for companions: order_companion(id, order) with leave, stay_close, medium_distance, keep_distance, draw_best_weapon, put_weapons_away. They cannot be told to wait.
@@ -1072,6 +1073,19 @@ class Run:
                 self.state["history"].append({"step": self.state["step"], "mode": "map", "action": "(code) healing", "result": text[:500], "effects": [], "ok": True})
                 self.journal.record({"type": "medic", "step": self.state["step"], "done": cared})
                 self.pilot_show(["(%s) %s:" % (self.words("code"), self.words("healing"))] + cared)
+                obs = self.observe()
+                self.last_obs = obs
+                self.bridge.drain()
+
+        # Books that teach a skill are read as soon as they are in the bag.
+        if not fighting and obs.get("in_game") and obs["mode"] == "map":
+            read = medic.study(self.bridge, obs, self.cfg, lambda text: self.log(text, "green"))
+            if read:
+                text = "; ".join(read)
+                self.log("KSIAZKI: " + text, "green")
+                self.state["history"].append({"step": self.state["step"], "mode": "map", "action": "(code) reading skill books", "result": text[:500], "effects": [], "ok": True})
+                self.journal.record({"type": "books", "step": self.state["step"], "read": read})
+                self.pilot_show(["(%s) %s" % (self.words("code"), line) for line in read])
                 obs = self.observe()
                 self.last_obs = obs
                 self.bridge.drain()

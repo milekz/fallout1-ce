@@ -130,3 +130,45 @@ def care(bridge, obs, cfg, state, log):
                     done.append("gave %s a %s (%d -> %d HP)" % (friend["name"], item["name"], now["hp"], after["hp"]))
 
     return done
+
+
+# Books that teach: reading one raises its skill for good by a tenth of what
+# is missing to 100% and takes (11 - Intelligence) hours. The book is used up.
+BOOKS = {73: "science", 76: "repair", 80: "first_aid", 86: "outdoorsman", 102: "small_guns"}
+
+
+def study(bridge, obs, cfg, log):
+    """Reads the skill books the character carries, as soon as it is quiet.
+    A book that would teach nothing is left alone: it is worth more sold.
+    Returns what was read, as text."""
+    settings = cfg.get("books") or {}
+    if not settings.get("read", True):
+        return []
+    if not obs.get("in_game") or obs.get("mode") != "map" or (obs.get("combat") or {}).get("active"):
+        return []
+    if any(critter.get("hostile") and not critter.get("dead") for critter in obs.get("critters", [])):
+        return []
+
+    done = []
+    player = obs["player"]
+    for item in list(player.get("inventory", [])):
+        skill = BOOKS.get(item["pid"])
+        if skill is None:
+            continue
+        for _copy in range(int(item.get("qty", 1))):
+            level = player["skills"].get(skill, 0)
+            if (100 - level) // 10 <= 0:
+                break
+            answer = bridge.call("use_item", item=item["pid"])
+            after = bridge.observe(map=False)
+            if not after.get("in_game"):
+                return done
+            gained = after["player"]["skills"].get(skill, level) - level
+            said = "; ".join(answer.get("messages") or [])
+            log("    ksiazki: use_item item=%d%s%s" % (item["pid"], " -> " + said if said else "", "" if answer.get("ok") else " (nieudane: %s)" % answer.get("error")))
+            player = after["player"]
+            if not answer.get("ok") or gained <= 0:
+                break
+            done.append("read %s: %s %d%% -> %d%%" % (item["name"], skill.replace("_", " "), level, level + gained))
+    return done
+

@@ -71,6 +71,10 @@
     "retry_hours": 6,
     "comment": "Healing between fights is done by code: the First Aid and Doctor skills, an antidote against poison, RadAway from the given level of radiation, patching up companions. Stimpaks outside a fight and resting are left to the models."
   },
+  "books": {
+    "read": true,
+    "comment": "Skill books are read by code as soon as the character carries them and nobody hostile is in sight: a book raises its skill by a tenth of what is missing to 100% and takes (11 - Intelligence) hours. One that would teach nothing is kept for sale."
+  },
   "watch": {
     "enabled": true,
     "reply_ms": 2500,
