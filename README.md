@@ -246,7 +246,7 @@ The player acts faster than a person can follow, so some things are slowed down 
 
 `agent/config.json` lists the available models under `models` and the default roles under `roles`. Three are set up: `glm` (GLM-5.4, usually 15 to 60 seconds per answer), `kimi` (Kimi K3.1 Pro, 2 to 3 seconds at low reasoning effort) and `deepseek` (DeepSeek V4.1 Flash, 1 to 5 seconds without reasoning). Any of them can play either role.
 
-There is a third, optional role, `escalation`: a stronger (and usually slower) model that is asked only when the game is stuck. The player counts decisions that brought no progress: no experience, no quest change, no new place, no new item, no line of a conversation heard for the first time. After `stuck.after_steps` of them in a row (15 by default) that model gets the situation with a longer history and is asked to name the obstacle and propose a different approach. Its advice replaces the strategist's, both models keep seeing it until something moves, and it gets as many decisions again before the question is repeated. Without an `escalation` entry in `roles`, or with `stuck.enabled` false, nobody is asked.
+There is a third, optional role, `escalation`: a stronger (and usually slower) model that is asked only when the game is stuck. The player counts decisions that brought no progress: no experience, no quest change, no new place, no new item, no line of a conversation heard for the first time. After `stuck.after_steps` of them in a row (15 by default) that model gets the situation with a longer history and is asked to name the obstacle and propose a different approach. Its advice replaces the strategist's, both models keep seeing it until something moves, and it gets as many decisions again before the question is repeated. Without an `escalation` entry in `roles`, or with `stuck.enabled` false, nobody is asked. Unlike the two regular roles, this question does not wait for ever: when the stronger model cannot be reached for `stuck.patience_seconds` (300), the game goes on with the usual strategist.
 
 ```console
 $ ./switch-model.sh                          # who plays what, and the models to choose from
@@ -310,7 +310,7 @@ A model entry needs `model`, `api` and `base_url`. `api` is `openai` for any end
 | `human_play` | While a person has taken the game over: `advice` (the strategist advises the person), `advice_every_s`, `advice_min_gap_s`. |
 | `hud` | The side panel: `enabled`, `width_percent` (of the game picture), `font_size` (1 to 5). |
 | `saves` | Saved games: `slots` (the game's slots used in turn, counted from 0, so `[7, 8, 9]` are the game's slots 8 to 10), `min_gap_steps` (a milestone is saved only when the last save is this many decisions old), `risky_gap_steps` (the same before a doubtful fight or a theft), `every_steps` (save anyway after this many), `model_min_gap_steps` (the pilot's own `save_game` is not repeated sooner), `fight_below` (a fight with a lower chance of winning counts as doubtful), `min_hp_share` (no milestone save when hurt worse). |
-| `stuck` | `enabled`, and `after_steps`: decisions without progress before the `escalation` model is asked. |
+| `stuck` | `enabled`; `after_steps`: decisions without progress before the `escalation` model is asked; `patience_seconds`: how long failed tries to reach it go on before the game continues without it. |
 | `strategist_every` | Ask the strategist when its advice is this many actions old. |
 | `history_length` | How many recent actions the models are shown. |
 | `combat.played_by` | `code` or `model`. |

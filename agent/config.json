@@ -121,7 +121,8 @@
   "stuck": {
     "enabled": true,
     "after_steps": 15,
-    "comment": "When after_steps decisions in a row bring no progress (no experience, quest change, new place, new item or new line of a conversation), the model in the 'escalation' role is asked once for a different approach; then the new advice gets as long again. ./switch-model.sh eskalacja <model> changes who that is."
+    "patience_seconds": 300,
+    "comment": "When after_steps decisions in a row bring no progress (no experience, quest change, new place, new item or new line of a conversation), the model in the 'escalation' role is asked once for a different approach; then the new advice gets as long again. ./switch-model.sh eskalacja <model> changes who that is. patience_seconds: when that model cannot be reached (errors, a connection cut), the tries end after this long and the game goes on with the usual strategist; a slow answer that does arrive is not cut short."
   },
   "road": {
     "enabled": true,

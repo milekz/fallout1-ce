@@ -659,7 +659,10 @@ class Run:
         system = STRATEGIST_SYSTEM.replace("LANGUAGE", self.language)
         user = (self.context_text(obs, for_pilot=False, history=25 if role == "escalation" else None) + "\n\nWhy you are asked now: " + reason
                 + "\n\nAnswer with the JSON object only; write its texts in %s." % self.language)
-        reply = self.ask(role, system, user, json_mode=True, images=self.frame("strategist"))
+        # The game can do without the stronger model: when it cannot be
+        # reached, the wait for it has an end and the usual strategist goes on.
+        limits = {"patience": float((self.cfg.get("stuck") or {}).get("patience_seconds", 300))} if role == "escalation" else {}
+        reply = self.ask(role, system, user, json_mode=True, images=self.frame("strategist"), **limits)
         model = self.pool.get(role).model
         data = llm.extract_json(reply.text) or {}
         advice = str(data.get("advice") or reply.text.strip()[:600] or "").strip()
@@ -668,7 +671,7 @@ class Run:
             # once more, briefly; failing that, the previous advice stands.
             self.log("%s (%s, %.1fs): pusta odpowiedz (zakonczenie: %s, %d tokenow) - pytam ponownie" % (
                 name, model, reply.seconds, reply.finish, reply.tokens_out), "cyan")
-            reply = self.ask(role, system, user + "\nBe brief: decide quickly and keep every text short.", json_mode=True)
+            reply = self.ask(role, system, user + "\nBe brief: decide quickly and keep every text short.", json_mode=True, **limits)
             data = llm.extract_json(reply.text) or {}
             advice = str(data.get("advice") or reply.text.strip()[:600] or "").strip()
         if not advice:

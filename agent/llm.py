@@ -101,12 +101,15 @@ class Model:
 
     # ----- public
 
-    def chat(self, system, user, tools=None, force_tool=False, json_mode=False, images=None):
-        """One request. `user` is text; `images` is a list of PNG bytes."""
+    def chat(self, system, user, tools=None, force_tool=False, json_mode=False, images=None, patience=None):
+        """One request. `user` is text; `images` is a list of PNG bytes.
+        `patience`: give up after this many seconds of failed tries, for a
+        question the game can do without (default: the model's own setting,
+        which is to wait for as long as it takes)."""
         self.check_budget()
         started = time.time()
         last_error = None
-        patience = float(self.cfg.get("patience_seconds", PATIENCE_SECONDS))
+        patience = float(patience if patience is not None else self.cfg.get("patience_seconds", PATIENCE_SECONDS))
         attempt = 0
         while True:
             attempt += 1
