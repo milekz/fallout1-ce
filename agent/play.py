@@ -242,6 +242,7 @@ class Run:
         # Getting somewhere is counted from here; a run from before this was
         # counted starts with a clean sheet.
         self.state.setdefault("progress_step", self.state["step"])
+        self.state.setdefault("gain_step", self.state["step"])
         self.state["seen_maps"] = sorted(set(place_key(*entry.rsplit("/", 1)) for entry in self.state.get("seen_maps", []) if "/" in entry))
         self.state.setdefault("seen_lines", [])
         self.state.setdefault("areas_seen", {})   # place -> areas entered in this game
@@ -791,13 +792,41 @@ class Run:
             return 0
         step = self.state["step"]
         idle = step - self.state["progress_step"]
+        # Busy, but with nothing to show for it: no experience, no quest, no
+        # new place for a long time. The plan itself is what is stuck.
+        barren = step - self.state.get("gain_step", step)
+        long = int(settings.get("no_gain_steps", 80))
+        if long > 0 and barren >= long and step - self.state.get("escalated_step", -10 ** 6) >= long:
+            self.stuck_kind = "barren"
+            return barren
         # After a consultation the new advice gets as long again to work.
         if step - max(self.state["progress_step"], self.state.get("escalated_step", -10 ** 6)) < int(settings.get("after_steps", 15)):
             return 0
+        self.stuck_kind = "idle"
         return idle
 
     def escalate(self, obs, idle):
         """One question to the stronger model about how to get moving again."""
+        if getattr(self, "stuck_kind", "idle") == "barren":
+            self.log("UTKNIECIE: %d decyzji bez doswiadczenia, zadania ani nowego miejsca - pytam mocniejszy model o sam plan (%s)" % (
+                idle, self.pool.roles.get("escalation")), "magenta")
+            reason = ("THE TEAM IS BUSY BUT GOING NOWHERE: %d actions without any experience, any quest taken or finished, or any new place. It walks, talks and "
+                      "looks into shops, and has nothing to show for it. You are a stronger model called in to judge the PLAN, not the next step. "
+                      "In the assessment name what the team is fixed on (look at the plan, the notes and RECENT ACTIONS) and say honestly whether it can "
+                      "be had here at all: TRADERS SEEN shows what is for sale and at what price, and the caps in hand show what can be afforded. "
+                      "Then give a new plan built on what does pay in this game: a job or a quest somebody here offers, an open quest elsewhere, a place "
+                      "with easy fights, or simply the next step of the main quest in another town. If the thing looked for cannot be had here, say so "
+                      "and drop it. Write the lasting conclusions into notes, replacing the ones that kept the team circling." % idle)
+            self.state["escalated_step"] = self.state["step"]
+            try:
+                answered = self.ask_strategist(obs, reason, role="escalation")
+            except llm.ModelError as exc:
+                self.log("ESKALACJA: brak odpowiedzi (%s) - gra toczy sie dalej ze zwyklym strategiem" % str(exc)[:160], "red")
+                return False
+            if answered:
+                self.state["escalation"] = {"step": self.state["step"], "advice": self.state["advice"], "model": self.pool.get("escalation").model}
+                self.journal.record({"type": "escalation", "kind": "barren", "step": self.state["step"], "idle": idle, "model": self.pool.get("escalation").model, "advice": self.state["advice"]})
+            return answered
         self.log("UTKNIECIE: %d decyzji bez postepu - pytam mocniejszy model (%s)" % (idle, self.pool.roles.get("escalation")), "magenta")
         reason = ("THE TEAM IS STUCK: %d actions in a row have brought no progress (no experience, no quest change, no new place, no new item, "
                   "no new line of a conversation). You are a stronger model called in for one piece of advice, because the usual strategist "
@@ -1105,7 +1134,14 @@ class Run:
                 line = "%s/%s/%s" % (obs["map"]["file"], obs["dialog"].get("npc", "?"), obs["dialog"].get("node", "?"))
                 if line not in self.state["seen_lines"]:
                     self.state["seen_lines"] = (self.state["seen_lines"] + [line])[-600:]
-                    progress.append("new line")
+                    # A line not heard before keeps a conversation from
+                    # looking stuck, but only for a little while: a town full
+                    # of small talk is not progress.
+                    if self.state["step"] - self.state.get("gain_step", 0) < int((self.cfg.get("stuck") or {}).get("talk_counts_for", 25)):
+                        progress.append("new line")
+        # Something to show for the time: experience, a quest, a new place.
+        if any(effect.startswith(("XP +", "LEVEL UP", "NEW QUEST", "QUEST DONE")) for effect in effects) or "new place" in progress or not obs.get("in_game"):
+            self.state["gain_step"] = self.state["step"]
         if progress or not obs.get("in_game"):
             self.state["progress_step"] = self.state["step"]
             self.state["escalation"] = None
@@ -1494,6 +1530,18 @@ class Run:
             self.log("  (decyzja przerwana: sterowanie przejal czlowiek)", "dim")
             self.prev_obs = obs
             return
+
+        # Somebody who will not talk is not asked a third time.
+        if call["name"] == "talk" and not outcome.ok and "did not start" in outcome.text and obs.get("in_game"):
+            person = next((critter for critter in obs.get("critters", []) if critter["id"] == call["args"].get("id")), None)
+            if person is not None:
+                key = "%s|%s" % (place_key(obs["map"]["file"], obs["map"].get("level", 0)).split("/")[0], person["name"])
+                silent = self.state.setdefault("silent", {})
+                silent[key] = silent.get(key, 0) + 1
+                if silent[key] >= 2:
+                    if key not in self.state["talked"]:
+                        self.state["talked"] = (self.state["talked"] + [key])[-600:]
+                    outcome.text += " %s has now refused twice: they have nothing to say and nothing to sell. Cross them off." % person["name"]
 
         # A thing no path leads to is not offered for the taking again.
         if not outcome.ok and call["name"] in ("search", "pick_up", "go_to", "use_skill") and obs.get("in_game") and ("no path" in outcome.text or "could not get to" in outcome.text):

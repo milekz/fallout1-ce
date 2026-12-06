@@ -123,7 +123,9 @@
     "enabled": true,
     "after_steps": 15,
     "patience_seconds": 300,
-    "comment": "When after_steps decisions in a row bring no progress (no experience, quest change, new place, new item or new line of a conversation), the model in the 'escalation' role is asked once for a different approach; then the new advice gets as long again. ./switch-model.sh eskalacja <model> changes who that is. patience_seconds: when that model cannot be reached (errors, a connection cut), the tries end after this long and the game goes on with the usual strategist; a slow answer that does arrive is not cut short."
+    "no_gain_steps": 80,
+    "talk_counts_for": 25,
+    "comment": "When after_steps decisions in a row bring no progress (no experience, quest change, new place, new item or new line of a conversation), the model in the 'escalation' role is asked once for a different approach; then the new advice gets as long again. ./switch-model.sh eskalacja <model> changes who that is. patience_seconds: when that model cannot be reached (errors, a connection cut), the tries end after this long and the game goes on with the usual strategist; a slow answer that does arrive is not cut short. no_gain_steps: after this many decisions with no experience, no quest taken or finished and no new place, the same model is asked to judge the plan itself (0 switches this off). talk_counts_for: lines of conversation not heard before count as progress only this long after the last real gain."
   },
   "deaths": {
     "stop_after_same_place": 3,
