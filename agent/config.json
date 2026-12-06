@@ -99,6 +99,8 @@
     "advice_min_gap_s": 8,
     "comment": "When a person takes the game over (F9): advice=true - the strategist keeps watching and advises the person (side panel, or the game's message window, and the log); on a change of scene not more often than every advice_min_gap_s, otherwise every advice_every_s. Also: --advice on|off and ./control.sh advice on|off during a game."
   },
+  "say_items": true,
+  "say_items_comment": "A line in the game's own message window (bottom left) for everything that goes into the bag: 'Taken: 1x Knife' for what was picked up or found, 'Received: ...' for what a trade, a conversation or a theft brought. Code takes things without the game's loot screen, so the picture alone would not show it.",
   "hud": {
     "enabled": true,
     "width_percent": 30,

@@ -101,14 +101,14 @@ WORDS = {
         "thinks": {"strategist": "the strategist is thinking...", "pilot": "the pilot is thinking...", "escalation": "stuck: a stronger model is thinking..."},
         "waits": "no answer from the model for %d s - waiting", "keys": "F8 panel, F11 letter size, F9 take over",
         "human": "A person is playing. F9 gives the game back to the models.", "code": "code", "turn": "combat turn %d", "healing": "healing",
-        "note_strategist": "[STRATEGIST] ", "note_pilot": "[PILOT] ",
+        "note_strategist": "[STRATEGIST] ", "note_pilot": "[PILOT] ", "taken": "Taken: %s", "received": "Received: %s",
     },
     "Polish": {
         "strategist": "STRATEG", "pilot": "POSTAĆ", "escalation": "MOCNIEJSZY MODEL", "person": "człowiek", "step": "krok", "plan": "Plan:",
         "thinks": {"strategist": "strateg myśli...", "pilot": "postać myśli...", "escalation": "utknięcie: myśli mocniejszy model..."},
         "waits": "model nie odpowiada od %d s - czekam", "keys": "F8 panel, F11 wielkość liter, F9 przejęcie gry",
         "human": "Gra człowiek. F9 oddaje grę modelom.", "code": "kod", "turn": "tura walki %d", "healing": "leczenie",
-        "note_strategist": "[STRATEG] ", "note_pilot": "[POSTAC] ",
+        "note_strategist": "[STRATEG] ", "note_pilot": "[POSTAC] ", "taken": "Zabrano: %s", "received": "Otrzymano: %s",
     },
 }
 
@@ -1181,6 +1181,15 @@ class Run:
             elif event.get("type") == "hud":
                 self.hud_changed(event)
         self.people.observe(self.prev_obs, obs, effects, inbox["events"])
+        # What went into the bag is said in the game's own message window:
+        # code takes things without the game's loot screen, so the picture
+        # alone does not show it. (Not after loading a save: the bag just is
+        # different then.)
+        got = [effect[len("gained "):] for effect in effects if effect.startswith("gained ")]
+        loaded = self.pending is not None and str(self.pending.get("action", "")).startswith("load_game")
+        if got and obs.get("in_game") and self.prev_obs and not loaded and self.cfg.get("say_items", True):
+            found = self.prev_obs.get("mode") in ("map", "combat")
+            self.bridge.call("note", text=ascii_only(self.words("taken" if found else "received") % ", ".join(got))[:240])
         # The game's own word about a save made by code belongs to no action.
         messages = [message for message in inbox["messages"] if not message.startswith("Quick save game")]
         # "Hands off" often comes a moment after the deed: it is about the
