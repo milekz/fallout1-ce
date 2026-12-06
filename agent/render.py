@@ -170,8 +170,14 @@ def _critter_line(critter, area_alias, combat, detail=False):
     return text
 
 
+# Heavier than this an "item" is furniture: nobody carries it away.
+FURNITURE_LBS = 300
+
+
 def _object_line(obj, area_alias):
     kind = obj["kind"]
+    if kind == "item" and obj.get("weight", 0) >= FURNITURE_LBS:
+        return "#%d %s (furniture: it cannot be picked up, searched or used), %d hexes %s%s" % (obj["id"], obj["name"], obj["dist"], obj["dir"], area_alias(obj.get("area")))
     text = "#%d %s (%s" % (obj["id"], obj["name"], kind.replace("_", " "))
     if kind == "door":
         text += ", open" if obj.get("open") else ", closed"

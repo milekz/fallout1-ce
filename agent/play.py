@@ -1412,6 +1412,12 @@ class Run:
                                            "town with them. Leave it for good and go on with something else." % (aimed[1]["id"], aimed[1]["name"]))
         elif crime is not None:
             outcome = tools.Outcome(False, crime)
+        elif (aimed is not None and call["name"] in ("pick_up", "search") and aimed[1].get("kind") == "item"
+              and aimed[1].get("weight", 0) > obs["player"].get("carry_max", 10 ** 6) - obs["player"].get("carry_weight", 0)):
+            # Known before trying: the game would only say "maximum weight".
+            heavy = aimed[1]["weight"]
+            outcome = tools.Outcome(False, "REFUSED BY CODE: #%d %s weighs %d lbs%s. It cannot be picked up; there is nothing to take from it either. Go on with something else." % (
+                aimed[1]["id"], aimed[1]["name"], heavy, " - it is furniture, not loot" if heavy >= render.FURNITURE_LBS else ", more than the character has free"))
         elif aimed is not None and call["name"] in ("pick_up", "search") and aimed[0] in self.state["out_of_reach"]:
             outcome = tools.Outcome(False, "REFUSED BY CODE: #%d %s cannot be had (too heavy to carry, or no way to it): that was found out before. "
                                            "Leave it and go on with something else." % (aimed[1]["id"], aimed[1]["name"]))
