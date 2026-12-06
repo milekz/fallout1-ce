@@ -25,16 +25,29 @@ def _said_enough(messages):
     return any(word in text for word in ("too tired", "strain might kill", "taxed", "wait a while", "cannot use", "can't use"))
 
 
+class _Gone(Exception):
+    """The character is no longer there to be treated: it died of poison
+    while time passed, or the game left the map."""
+
+
 def care(bridge, obs, cfg, state, log):
     """One round of care for the character and its companions. `state` is a
     dict kept by the caller between rounds. Returns what was done, as text."""
+    done = []
+    try:
+        _care(bridge, obs, cfg, state, log, done)
+    except _Gone:
+        log("    leki: przerwane - postaci nie ma juz na mapie (smierc albo zmiana ekranu)")
+    return done
+
+
+def _care(bridge, obs, cfg, state, log, done):
     settings = cfg.get("medic") or {}
     if not settings.get("enabled", True):
-        return []
+        return
     if not obs.get("in_game") or obs.get("mode") != "map" or (obs.get("combat") or {}).get("active"):
-        return []
+        return
 
-    done = []
     player = obs["player"]
     hour_ticks = obs["time"]["ticks"]
 
@@ -46,7 +59,10 @@ def care(bridge, obs, cfg, state, log):
         return answer
 
     def fresh():
-        return bridge.observe(map=False)
+        now = bridge.observe(map=False)
+        if not now.get("in_game") or "player" not in now:
+            raise _Gone()
+        return now
 
     # 1. Poison and radiation: one medicine each, nothing to weigh.
     if player.get("poison", 0) > int(settings.get("antidote_above", 10)):
@@ -128,8 +144,6 @@ def care(bridge, obs, cfg, state, log):
                 if item is not None and act("use_item_on", item=item["pid"], obj=friend["id"]).get("ok"):
                     after = next((c for c in fresh().get("critters", []) if c["id"] == friend["id"]), now)
                     done.append("gave %s a %s (%d -> %d HP)" % (friend["name"], item["name"], now["hp"], after["hp"]))
-
-    return done
 
 
 # Books that teach: reading one raises its skill for good by a tenth of what

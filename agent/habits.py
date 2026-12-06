@@ -44,7 +44,9 @@ def rearm(bridge, obs, cfg, log):
     player = obs["player"]
     holding = (player.get("attack") or {}).get("with", "unarmed")
     # The next fight most likely starts at a distance.
-    options = combat.scored_weapons(player, True, float((cfg.get("combat") or {}).get("ranged_bias", 1.6)))
+    # (Never a grenade: what explodes is taken in hand for one throw, by the
+    # combat code, when the enemy is far enough.)
+    options = combat.scored_weapons(player, True, float((cfg.get("combat") or {}).get("ranged_bias", 1.6)), nearest=0)
     best = max(options, key=lambda option: option["score"])
     if best["pid"] is not None and best["name"] != holding:
         answer = bridge.call("equip", item=best["pid"])

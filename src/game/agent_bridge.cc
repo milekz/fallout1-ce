@@ -1336,6 +1336,18 @@ void write_weapon(JsonWriter& w, Object* item)
     }
     w.kint("min_st", data.minStrength);
     w.kbool("two_handed", item_w_is_2handed(item) != 0);
+    // An explosion hurts everybody near where it lands, the one who caused
+    // it included: 2 hexes around for what is thrown (grenades), 3 for the
+    // rest (rockets). See compute_explosion_on_extras.
+    {
+        int damageType = item_w_damage_type(item);
+        bool thrown = item_w_anim_weap(item, HIT_MODE_RIGHT_WEAPON_PRIMARY) == ANIM_THROW_ANIM;
+        if (thrown && (damageType == DAMAGE_TYPE_EXPLOSION || damageType == DAMAGE_TYPE_PLASMA || damageType == DAMAGE_TYPE_EMP)) {
+            w.kint("blast", 2);
+        } else if (damageType == DAMAGE_TYPE_EXPLOSION) {
+            w.kint("blast", 3);
+        }
+    }
     int skill = item_w_skill(item, HIT_MODE_RIGHT_WEAPON_PRIMARY);
     if (skill >= 0 && skill < SKILL_COUNT) {
         w.kstr("skill", kSkillIds[skill]);

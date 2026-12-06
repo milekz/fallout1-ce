@@ -69,7 +69,7 @@ def weapon_options(player):
             usable = False
         options.append({"pid": item["pid"], "name": item["name"], "ranged": ranged, "range": weapon.get("range", 1),
                         "ap": max(1, weapon.get("ap", 3)), "dmg": (weapon.get("dmg_min", 0) + dmg_max) / 2.0,
-                        "skill": weapon.get("skill_level", 0), "usable": usable, "equipped": item.get("equipped"),
+                        "skill": weapon.get("skill_level", 0), "usable": usable, "equipped": item.get("equipped"), "blast": weapon.get("blast", 0),
                         "burst": weapon.get("burst_rounds", 0) if weapon.get("ammo", 0) > 0 else 0,
                         "burst_ap": max(1, weapon.get("ap2" if weapon.get("burst_mode") == "secondary" else "ap", 6))})
     for option in options:
@@ -82,16 +82,22 @@ def weapon_options(player):
     return options
 
 
-def scored_weapons(player, enemies_far, ranged_bias=1.6):
-    """The usable ways to attack, each with a score for the situation."""
+def scored_weapons(player, enemies_far, ranged_bias=1.6, nearest=None):
+    """The usable ways to attack, each with a score for the situation.
+    `nearest` is the distance to the nearest enemy: what explodes is left out
+    when that enemy stands inside the blast or a hex from its edge (a throw
+    that misses lands somewhere near), because the blast does not tell the
+    thrower from the target."""
     options = [option for option in weapon_options(player) if option["usable"]]
+    if nearest is not None:
+        options = [option for option in options if not option.get("blast") or nearest > option["blast"] + 1]
     for option in options:
         option["score"] = option["rating"] * (ranged_bias if option["ranged"] and enemies_far else 1.0)
     return options
 
 
-def best_weapon(player, enemies_far, ranged_bias=1.6):
-    return max(scored_weapons(player, enemies_far, ranged_bias), key=lambda option: option["score"])
+def best_weapon(player, enemies_far, ranged_bias=1.6, nearest=None):
+    return max(scored_weapons(player, enemies_far, ranged_bias, nearest), key=lambda option: option["score"])
 
 
 def easy_fights(obs, cfg, limit=6):
@@ -298,9 +304,11 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
     friends = companions(obs)
     far = any(critter["dist"] > 2 for critter in opponents)
     if melee_only:
-        weapon = max((option for option in scored_weapons(player, False) if not option["ranged"]), key=lambda option: option["score"])
+        weapon = max((option for option in scored_weapons(player, False, nearest=0) if not option["ranged"]), key=lambda option: option["score"])
     else:
-        weapon = best_weapon(player, far)
+        # Weighed without what explodes: a grenade is one throw, not one a
+        # turn, and the enemy does not keep its distance.
+        weapon = best_weapon(player, far, nearest=0)
     ap = player.get("ap_max", 6)
     stimpaks = sum(item["qty"] for item in player.get("inventory", []) if item["pid"] in STIMPAK_PIDS)
 
@@ -522,7 +530,7 @@ def play_turn(bridge, cfg, log):
         # and not back and forth: an enemy stepping away or closing in is no
         # reason to swap a knife for a pistol and back every turn.
         far = all(critter["dist"] > 2 for critter in hostiles)
-        options = scored_weapons(player, far, float(cfg.get("ranged_bias", 1.6)))
+        options = scored_weapons(player, far, float(cfg.get("ranged_bias", 1.6)), nearest=min(critter["dist"] for critter in hostiles))
         if _fight["melee_only"]:
             options = [option for option in options if not option["ranged"]] or options
         weapon = max(options, key=lambda option: option["score"])
@@ -553,6 +561,16 @@ def play_turn(bridge, cfg, log):
             _fight["sidesteps"] += 1
             if act("move_dir", dir=side, dist=1).get("ok"):
                 continue
+
+        # What explodes is not set off with the target inside the blast,
+        # whatever it took to get it into the hand.
+        held = next((option for option in weapon_options(player) if option["name"] == holding), None)
+        if held and held.get("blast") and min(critter["dist"] for critter in hostiles) <= held["blast"] + 1:
+            answer = act("unequip") if ap >= 2 else None
+            if answer is not None and answer.get("ok"):
+                continue
+            act("end_turn")
+            break
 
         # 7. Attack when the shot is good enough: plain, aimed at a body
         # part, or a burst, whichever promises the most damage this turn.

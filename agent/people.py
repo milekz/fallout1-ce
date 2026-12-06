@@ -16,6 +16,7 @@ happened after it is forgotten here too.
 """
 
 import os
+import re
 
 DEFAULTS = {
     "enabled": True,
@@ -24,6 +25,10 @@ DEFAULTS = {
     "friends_shown": 14,
     "enemies_shown": 10,
 }
+
+# Maps of random encounters in the wilderness: whoever attacks there is gone
+# for good once the character has left, so nobody there is kept as an enemy.
+NOWHERE = re.compile(r"^((DESERT|MOUNTN|COAST|CITY)\d+|COLATRUK|FSAUSER|TARDIS|TALKCOW|USEDCAR)$")
 
 # Effects of a line said in a conversation that make the other side a friend.
 GAINS = (("NEW QUEST", "gave you a task"), ("QUEST DONE", "rewarded a finished task"), ("XP +", "experience"), ("gained ", "a gift"))
@@ -135,7 +140,7 @@ class People:
             then = self.snap                      # the same map, or no map at all (the death screen, a menu)
             here = _place(obs)["place"] if (obs and obs.get("in_game") and obs.get("map")) else None
             left = then is not None and here is not None and here != then["place"]
-        if then is None or not then.get("town"):
+        if then is None or not then.get("town") or NOWHERE.match(then["map"]):
             return
         if not (died or left or fled):
             return
