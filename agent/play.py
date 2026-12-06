@@ -122,8 +122,14 @@ class Run:
         if not api_key:
             raise SystemExit("Brak klucza API: ustaw VERDA_INFERENCE_API_KEY albo zapisz klucz w agent/.verda-key")
 
-        self.strategist = llm.Model("strategist", self.cfg["strategist"], api_key)
-        self.pilot = llm.Model("pilot", self.cfg["pilot"], api_key)
+        # Who plays which role is kept in a small file next to the code, so
+        # that it can be changed while a game is running (see switch.py).
+        self.roles_path = os.path.join(HERE, "roles.json")
+        chosen = dict((role, choice) for role, choice in (("strategist", args.strategist_model), ("pilot", args.pilot_model)) if choice)
+        if chosen:
+            import switch
+            switch.write_roles(self.roles_path, chosen)
+        self.pool = llm.Pool(args.config, self.roles_path, api_key)
         self.language = self.cfg.get("language", "Polish")
 
         knowledge_dir = os.path.join(HERE, "knowledge")
@@ -151,8 +157,7 @@ class Run:
         if args.resume and os.path.exists(self.state_path):
             with open(self.state_path) as stream:
                 self.state = merge(self.state, json.load(stream))
-            self.strategist.restore(self.state["usage"].get("strategist", {}))
-            self.pilot.restore(self.state["usage"].get("pilot", {}))
+            self.pool.restore(self.state["usage"])
 
         self.bridge = bridge_module.Bridge(args.port)
         self.process = None
@@ -161,6 +166,25 @@ class Run:
         self.need_strategy = "start"
         self.was_fighting = False
         self.stop_reason = None
+
+    # ----- the models (whoever plays the role at this moment)
+
+    @property
+    def strategist(self):
+        return self.pool.get("strategist")
+
+    @property
+    def pilot(self):
+        return self.pool.get("pilot")
+
+    def check_models(self):
+        """Picks up a change of models made while the game is running."""
+        notes = self.pool.refresh()
+        for note in notes:
+            self.log("ZMIANA MODELU: " + note, "magenta")
+        if notes:
+            self.log("  teraz graja: " + self.pool.describe(), "magenta")
+            self.journal.record({"type": "models", "step": self.state["step"], "changes": notes, "roles": dict(self.pool.roles)})
 
     # ----- output
 
@@ -172,13 +196,13 @@ class Run:
 
     def cost_line(self):
         parts = []
-        for label, model in (("strateg", self.strategist), ("postac", self.pilot)):
-            usage = model.usage()
-            parts.append("%s %s: %d wywolan, %dk+%dk tok, $%.3f" % (label, usage["model"], usage["calls"], usage["tokens_in"] // 1000, usage["tokens_out"] // 1000, usage["usd"]))
-        return " | ".join(parts)
+        labels = {"strategist": "strateg", "pilot": "postac"}
+        for key, usage in sorted(self.pool.usage().items(), key=lambda pair: (pair[0].split("/")[0] != "strategist", pair[0])):
+            parts.append("%s %s: %d wywolan, %dk+%dk tok, $%.3f" % (labels.get(key.split("/")[0], key), usage["model"], usage["calls"], usage["tokens_in"] // 1000, usage["tokens_out"] // 1000, usage["usd"]))
+        return " | ".join(parts) or "brak wywolan"
 
     def save_state(self):
-        self.state["usage"] = {"strategist": self.strategist.usage(), "pilot": self.pilot.usage()}
+        self.state["usage"] = self.pool.usage()
         tmp = self.state_path + ".tmp"
         with open(tmp, "w") as stream:
             json.dump(self.state, stream, indent=1, ensure_ascii=False)
@@ -197,6 +221,8 @@ class Run:
             self.log("Stala sciezka do najnowszego logu: %s" % self.latest_link, "bold")
         self.bridge.connect(90)
         self.log("Polaczono z gra (port %d). Katalog rozgrywki: %s" % (self.args.port, self.run_dir), "dim")
+        self.log("MODELE: " + self.pool.describe(), "bold")
+        self.log("Zmiana modelu w trakcie gry: %s  (np. strateg deepseek)" % os.path.join(ROOT, "switch-model.sh"), "dim")
         perks = (self.cfg.get("perk_plan") or [])
         if perks:
             self.bridge.call("perk_plan", names=",".join(perks))
@@ -291,6 +317,7 @@ class Run:
     # ----- the two models
 
     def ask_strategist(self, obs, reason):
+        self.check_models()
         system = STRATEGIST_SYSTEM.replace("LANGUAGE", self.language)
         user = (self.context_text(obs, for_pilot=False) + "\n\nWhy you are asked now: " + reason
                 + "\n\nAnswer with the JSON object only; write its texts in %s." % self.language)
@@ -307,7 +334,7 @@ class Run:
             advice = str(data.get("advice") or reply.text.strip()[:600] or "").strip()
         if not advice:
             self.log("STRATEG: znowu brak odpowiedzi - zostaje poprzednia rada", "cyan")
-            self.journal.record({"type": "strategist", "step": self.state["step"], "reason": reason, "failed": True, "advice": self.state["advice"],
+            self.journal.record({"type": "strategist", "step": self.state["step"], "model": self.strategist.model, "reason": reason, "failed": True, "advice": self.state["advice"],
                                  "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out, "seconds": round(reply.seconds, 2)})
             return
         if isinstance(data.get("plan"), list):
@@ -323,12 +350,13 @@ class Run:
         self.log("  rada:  " + advice)
         for line in self.state["plan"]:
             self.log("  plan:  - " + line, "dim")
-        self.journal.record({"type": "strategist", "step": self.state["step"], "reason": reason, "assessment": data.get("assessment"), "advice": advice,
+        self.journal.record({"type": "strategist", "step": self.state["step"], "model": self.strategist.model, "reason": reason, "assessment": data.get("assessment"), "advice": advice,
                              "plan": self.state["plan"], "notes": self.state["notes"], "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out, "seconds": round(reply.seconds, 2)})
         if obs.get("in_game") and advice:
             self.bridge.call("note", text=ascii_only("[STRATEG] " + advice)[:200])
 
     def ask_pilot(self, obs):
+        self.check_models()
         system = PILOT_SYSTEM.replace("LANGUAGE", self.language)
         user = self.context_text(obs, for_pilot=True)
         tool_list = tools.tools_for(obs, self.cfg["combat"]["played_by"] == "model")
@@ -552,7 +580,7 @@ class Run:
         self.pending = entry
         self.journal.record({"type": "decision", "step": self.state["step"], "mode": obs["mode"], "thought": thought, "tool": call["name"], "args": call["args"],
                              "ok": outcome.ok, "result": outcome.text, "advice": self.state["advice"], "tokens_in": reply.tokens_in,
-                             "tokens_out": reply.tokens_out, "seconds": round(reply.seconds, 2), "cost": {"strategist": self.strategist.usage(), "pilot": self.pilot.usage()}})
+                             "tokens_out": reply.tokens_out, "seconds": round(reply.seconds, 2), "model": self.pilot.model, "cost": self.pool.usage()})
 
         # Loop guard: the same thing failing again and again.
         key = action_text
@@ -604,7 +632,7 @@ class Run:
                 self.log("Zapis gry na koniec: %s" % ("ok" if answer.get("ok") else answer.get("error")), "dim")
         except Exception:
             pass
-        self.journal.record({"type": "end", "reason": self.stop_reason, "cost": {"strategist": self.strategist.usage(), "pilot": self.pilot.usage()}})
+        self.journal.record({"type": "end", "reason": self.stop_reason, "cost": self.pool.usage()})
         self.save_state()
         self.log("Dziennik decyzji: %s" % os.path.join(self.run_dir, "decisions.log"))
         self.bridge.close()
@@ -628,6 +656,8 @@ def main():
     parser.add_argument("--combat", choices=["code", "model"], help="who plays combat turns (default from config: code)")
     parser.add_argument("--strategist", choices=["on", "off"], default="on", help="off = the pilot plays alone")
     parser.add_argument("--strategist-every", type=int, help="ask the strategist at least every N actions")
+    parser.add_argument("--strategist-model", metavar="NAME", help="model for the strategist: a name from \"models\" in the config, optionally NAME:effort")
+    parser.add_argument("--pilot-model", metavar="NAME", help="model for the pilot (both can also be changed during the game with switch-model.sh)")
     args = parser.parse_args()
 
     run = Run(args)

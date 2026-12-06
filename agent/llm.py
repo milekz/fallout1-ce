@@ -9,6 +9,7 @@ the Anthropic format. Every call is accounted against the model's budget.
 """
 
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -36,6 +37,7 @@ class Reply:
 class Model:
     def __init__(self, role, cfg, api_key):
         self.role = role
+        self.cfg = dict(cfg)
         self.model = cfg["model"]
         self.api = cfg.get("api", "openai")
         self.base_url = cfg.get("base_url", "https://inference.verda.com/v1").rstrip("/")
@@ -213,6 +215,174 @@ class Model:
         reply.tokens_out = usage.get("output_tokens", 0)
         reply.finish = data.get("stop_reason")
         return reply
+
+
+ROLES = ("strategist", "pilot")
+EFFORTS = ("none", "low", "medium", "high", "max")
+
+
+def split_choice(choice):
+    """'deepseek:low' -> ('deepseek', 'low'); 'glm' -> ('glm', None)."""
+    name, _, effort = str(choice).partition(":")
+    return name.strip(), (effort.strip().lower() or None)
+
+
+class Pool:
+    """Every model the game can be played with, and which of them plays which
+    role right now. Both live in files that are read again whenever they
+    change, so the models can be swapped while a game is running:
+
+      config file   "models": {name: settings}, "roles": {role: name} (defaults)
+      roles file    {role: name} or {role: "name:effort"} - the live choice
+    """
+
+    def __init__(self, config_path, roles_path, api_key):
+        self.config_path = config_path
+        self.roles_path = roles_path
+        self.api_key = api_key
+        self.catalog = {}
+        self.roles = {}
+        self.models = {}  # (role, name) -> Model
+        self.saved = {}   # "role/name" -> counters carried over from an earlier run
+        self._stamp = None
+        problems = self.refresh()
+        missing = [role for role in ROLES if role not in self.roles]
+        if missing:
+            raise ModelError("no model for %s: %s" % (", ".join(missing), "; ".join(problems) or "check \"models\" and \"roles\" in the config"))
+
+    # ----- files
+
+    @staticmethod
+    def _mtime(path):
+        try:
+            return os.stat(path).st_mtime_ns
+        except OSError:
+            return None
+
+    def _read(self):
+        with open(self.config_path) as stream:
+            cfg = json.load(stream)
+        catalog = cfg.get("models")
+        roles = dict(cfg.get("roles") or {})
+        if not isinstance(catalog, dict) or not catalog:
+            # Older configs: one section per role instead of a catalog.
+            catalog = dict((role, cfg[role]) for role in ROLES if isinstance(cfg.get(role), dict))
+            roles = dict((role, role) for role in catalog)
+        if os.path.exists(self.roles_path):
+            with open(self.roles_path) as stream:
+                live = json.load(stream)
+            roles.update((role, choice) for role, choice in live.items() if role in ROLES and choice)
+        return catalog, roles
+
+    def settings(self, catalog, choice):
+        """Settings of a choice such as 'kimi' or 'kimi:high', or None."""
+        name, effort = split_choice(choice)
+        if name not in catalog or "model" not in catalog[name]:
+            return None
+        cfg = dict(catalog[name])
+        if effort:
+            cfg["reasoning_effort"] = None if effort == "none" else effort
+        return cfg
+
+    def refresh(self):
+        """Reads the files again when they have changed. Returns what is
+        different now, as lines of text (empty when nothing changed)."""
+        stamp = (self._mtime(self.config_path), self._mtime(self.roles_path))
+        if stamp == self._stamp:
+            return []
+        self._stamp = stamp
+        try:
+            catalog, roles = self._read()
+        except (OSError, ValueError) as exc:
+            return ["cannot read the model settings (%s); nothing changes" % exc]
+
+        notes = []
+        for role in ROLES:
+            choice = roles.get(role)
+            if choice is None or self.settings(catalog, choice) is None:
+                if role in self.roles:
+                    notes.append("%s: unknown model %r, staying with %s (known: %s)" % (role, choice, self.roles[role], ", ".join(sorted(catalog))))
+                    roles[role] = self.roles[role]
+                else:
+                    notes.append("%s: unknown model %r (known: %s)" % (role, choice, ", ".join(sorted(catalog))))
+                    roles.pop(role, None)
+        # The old catalog entry stays usable for a role that could not move.
+        for role in ROLES:
+            name = split_choice(roles.get(role, ""))[0]
+            if name and name not in catalog and name in self.catalog:
+                catalog[name] = self.catalog[name]
+
+        before = dict(self.roles)
+        self.catalog, self.roles = catalog, dict((role, roles[role]) for role in ROLES if role in roles)
+
+        for role in ROLES:
+            if role not in self.roles:
+                continue
+            old, new = before.get(role), self.roles[role]
+            model = self.get(role)  # also picks up changed settings
+            if old is not None and old != new:
+                notes.append("%s: %s -> %s (%s)" % (role, old, new, model.model))
+        return notes
+
+    # ----- models
+
+    def get(self, role):
+        """The model that plays `role` now."""
+        choice = self.roles[role]
+        name = split_choice(choice)[0]
+        cfg = self.settings(self.catalog, choice)
+        model = self.models.get((role, name))
+        if model is None or model.cfg != cfg:
+            fresh = Model(role, cfg, self._key(cfg))
+            fresh.restore(model.usage() if model is not None else self.saved.pop("%s/%s" % (role, name), {}))
+            model = self.models[(role, name)] = fresh
+        return model
+
+    def _key(self, cfg):
+        """A model may have a key of its own (a file or an environment variable)."""
+        if cfg.get("api_key_env") and os.environ.get(cfg["api_key_env"]):
+            return os.environ[cfg["api_key_env"]].strip()
+        if cfg.get("api_key_file"):
+            path = os.path.expanduser(cfg["api_key_file"])
+            if os.path.exists(path):
+                with open(path) as stream:
+                    return stream.read().strip()
+        return self.api_key
+
+    def describe(self):
+        """One line: who plays what."""
+        parts = []
+        for role in ROLES:
+            model = self.get(role)
+            effort = ", effort %s" % model.reasoning_effort if model.reasoning_effort else ""
+            parts.append("%s = %s (%s%s)" % (role, self.roles[role], model.model, effort))
+        return " | ".join(parts)
+
+    # ----- accounting
+
+    def usage(self):
+        """Counters of every model that has been used, keyed 'role/name'."""
+        out = dict(self.saved)
+        for (role, name), model in sorted(self.models.items()):
+            if model.calls:
+                out["%s/%s" % (role, name)] = model.usage()
+        return out
+
+    def restore(self, usage):
+        """Counters from an earlier run (also in the older per-role layout)."""
+        for key, counters in (usage or {}).items():
+            if not isinstance(counters, dict):
+                continue
+            if "/" not in key:
+                name = next((name for name, cfg in self.catalog.items() if cfg.get("model") == counters.get("model")), None)
+                if name is None or key not in ROLES:
+                    continue
+                key = "%s/%s" % (key, name)
+            role, name = key.split("/", 1)
+            if (role, name) in self.models:
+                self.models[(role, name)].restore(counters)
+            else:
+                self.saved[key] = counters
 
 
 def extract_json(text):

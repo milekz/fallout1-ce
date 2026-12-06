@@ -1,26 +1,46 @@
 {
   "language": "Polish",
-  "strategist": {
-    "model": "glm-5-4",
-    "api": "openai",
-    "base_url": "https://inference.verda.com/v1",
-    "max_tokens": 16384,
-    "forced_tools": false,
-    "usd_per_mtok_in": 0.0,
-    "usd_per_mtok_out": 0.0,
-    "budget_usd": null,
-    "budget_tokens": null
+  "models_comment": "Pula modeli. Kto gra ktora role: 'roles' ponizej to ustawienie domyslne, a biezacy wybor zmienia ./switch-model.sh (takze w trakcie gry). Nowy model: dopisz wpis tutaj. Wlasny klucz modelu: api_key_file albo api_key_env.",
+  "models": {
+    "glm": {
+      "model": "glm-5-4",
+      "api": "openai",
+      "base_url": "https://inference.verda.com/v1",
+      "max_tokens": 16384,
+      "forced_tools": false,
+      "note": "mysli zawsze dlugo (15-60 s), najmocniejszy w planowaniu",
+      "usd_per_mtok_in": 0.0,
+      "usd_per_mtok_out": 0.0,
+      "budget_usd": null,
+      "budget_tokens": null
+    },
+    "kimi": {
+      "model": "kimi-k3-1-pro",
+      "api": "openai",
+      "base_url": "https://inference.verda.com/v1",
+      "max_tokens": 16384,
+      "reasoning_effort": "low",
+      "note": "szybki (2-3 s przy low); poziomy: low, high, max",
+      "usd_per_mtok_in": 0.0,
+      "usd_per_mtok_out": 0.0,
+      "budget_usd": null,
+      "budget_tokens": null
+    },
+    "deepseek": {
+      "model": "deepseek-4-1-flash-1017",
+      "api": "openai",
+      "base_url": "https://inference.verda.com/v1",
+      "max_tokens": 32768,
+      "note": "najszybszy (1-5 s bez myslenia); poziomy: none, low, high, max",
+      "usd_per_mtok_in": 0.0,
+      "usd_per_mtok_out": 0.0,
+      "budget_usd": null,
+      "budget_tokens": null
+    }
   },
-  "pilot": {
-    "model": "kimi-k3-1-pro",
-    "api": "openai",
-    "base_url": "https://inference.verda.com/v1",
-    "max_tokens": 4096,
-    "reasoning_effort": "low",
-    "usd_per_mtok_in": 0.0,
-    "usd_per_mtok_out": 0.0,
-    "budget_usd": null,
-    "budget_tokens": null
+  "roles": {
+    "strategist": "glm",
+    "pilot": "kimi"
   },
   "strategist_every": 4,
   "history_length": 10,
