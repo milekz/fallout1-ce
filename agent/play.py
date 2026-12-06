@@ -29,6 +29,7 @@ import habits  # noqa: E402
 import llm  # noqa: E402
 import medic  # noqa: E402
 import memory  # noqa: E402
+import people as people_module  # noqa: E402
 import render  # noqa: E402
 import saves as saves_module  # noqa: E402
 import tools  # noqa: E402
@@ -57,6 +58,7 @@ How the game is run for you:
 - LESSONS are your own conclusions from earlier fights and earlier games; they are shown to you and to the pilot every time. Follow them. After a fight you get a FIGHT REPORT: say in "lessons" what should be done differently next time (which enemy to avoid until when, what weapon or tactic worked, what was wasted). Add a lesson at any other time too when you learn something that will still be true in a new game, such as a door that never opens or a trader worth visiting.
 - go_to opens unlocked doors on the way by itself; locked doors need use_skill lockpick or a key.
 - Saving is done by code, the way a careful person does it: at a place seen for the first time, after a quest or a new level, before a doubtful fight or a theft, and every now and then. A few saves are kept (SAVED GAMES). Do not ask the pilot to save as a routine. After a disaster advise load_game; when the latest save leads straight back into the same trouble, load_game with back=1 takes an older one.
+- PEOPLE is a list code keeps for the whole game. ENEMIES are people who attacked the character and were left alive: in this game they attack on sight on every later visit, so plan around their map (the way in is refused once; the same order given again is carried out). FRIENDS are the companions and the people who gave a task, a reward, a gift or healing: go back to them, never have them attacked or robbed.
 - When many actions in a row bring no progress, a stronger model is consulted once. Its advice then appears as A STRONGER MODEL WAS CONSULTED: build on it instead of returning to what was failing.
 - Getting stronger: experience comes from quests and from fights that cost nothing, and a weak character dies on the road. EASY FIGHTS HERE lists opponents on this map that the safety check rates as all but riskless, with the experience they give: take every one of them with request_fight before leaving the map (code fights weak enemies hand to hand to save ammunition, and searches the bodies). An older lesson that says to avoid such creatures was written without these numbers: the list wins. Never start a fight the check doubts just for the experience. In every town take every quest you can find and finish each one that is possible at your level before moving on; ask people for work and follow their leads. Explore a town fully: every map of it, every area, every person with a name, every container that is not somebody's shop stock (TOWN CHECKLIST shows what is left). Leave something undone only when it is too dangerous for now or truly out of reach, and put it in notes to come back to. Do not start a long journey while that list is long.
 - Loot: what belongs to nobody is yours, and everything has a use or a price. THINGS TO TAKE HERE lists what this map still holds: containers with something inside, things lying on the ground, bodies not searched. Take all of it before leaving the map, in caves and ruins as much as in towns: search for containers and bodies, pick_up for things on the ground. Locks are picked only where nobody lives (a cave, a ruin, an abandoned vault): in a town a locked door or box belongs to somebody, picking it is a crime, and the guards who answer it kill in one shot. Code refuses a lockpick with townspeople near and leaves locked things in towns off the list. If anybody tells the character to keep its hands off something, that thing is never touched again. Keep weapons, ammunition, stimpaks, armor, books, tools and anything a quest may want; sell the rest to a trader. A container in somebody's home or shop may have an owner. The sign: a search takes nothing although things are inside, or somebody says to leave their things alone. Such a container is never touched again, whatever it holds and whether or not the place is a shop: a second try makes the owner attack, and the whole town with them. Code drops it from the list and refuses further tries. Mind the weight carried.
@@ -86,6 +88,7 @@ Rules:
 - EASY FIGHTS HERE are free experience: take them with request_fight unless the strategist says otherwise.
 - In a town work through TOWN CHECKLIST (open quests, people not spoken to, places not entered) rather than leaving early: quests are where experience comes from.
 - Act on the LESSONS listed in the state: they are conclusions from earlier fights and games.
+- PEOPLE lists ENEMIES (they attack on sight: keep out of their map, and when you find yourself on it leave at once) and FRIENDS (never attack or rob them).
 - At the start of a new game you may take a ready-made character or build your own with create_character; follow the strategist's advice on which.
 - Before the tool call write one short sentence in LANGUAGE saying what you do and why."""
 
@@ -255,6 +258,10 @@ class Run:
 
         self.bridge = bridge_module.Bridge(args.port)
         self.saves = saves_module.Saves(self.cfg, self.state, self.bridge, lambda text: self.log(text, "green"), self.journal.record)
+        # Friends and enemies made in this game; an older save loaded takes
+        # back what happened after it.
+        self.people = people_module.People(self.cfg, self.state, lambda text: self.log(text, "magenta"), self.journal.record)
+        self.saves.after_load = lambda entry: self.people.forget_after(entry["step"])
         self.milestones = []       # reasons for a save found by the last look at the game
         self.hud_state = {"enabled": False, "size": 2, "percent": 25}
         self.hud_path = os.path.join(HERE, "hud.json")
@@ -520,6 +527,10 @@ class Run:
             self.dialogs.annotate(obs["dialog"], self.knowledge)
         parts = [render.render(obs, self.world, opts)]
 
+        who = self.people.text(obs)
+        if who:
+            parts.append(who)
+
         names = [critter["name"] for critter in obs.get("critters", []) if not critter.get("dead")]
         known = self.bestiary.render(names)
         if known:
@@ -654,6 +665,8 @@ class Run:
         inside, things on the ground, bodies not searched."""
         if not obs.get("in_game") or obs["mode"] != "map" or not (self.cfg.get("loot_list") or {}).get("enabled", True):
             return None
+        if self.people.enemies_here(obs):
+            return None  # nothing is worth staying for on a map whose people attack on sight
         place = place_key(obs["map"]["file"], obs["map"].get("level", 0))
         gone = self.state["out_of_reach"] + self.state["owned"]
         lived_in = tools.settlement(obs)
@@ -710,6 +723,8 @@ class Run:
     def town_checklist(self, obs):
         """What is left to do and see in the town the character is in."""
         if not obs.get("in_game") or obs["mode"] != "map" or not (self.cfg.get("town_checklist") or {}).get("enabled", True):
+            return None
+        if self.people.enemies_here(obs):
             return None
         game_map = obs["map"]
         town = game_map.get("town")
@@ -1165,6 +1180,7 @@ class Run:
                 effects.append("YOU DIED")
             elif event.get("type") == "hud":
                 self.hud_changed(event)
+        self.people.observe(self.prev_obs, obs, effects, inbox["events"])
         # The game's own word about a save made by code belongs to no action.
         messages = [message for message in inbox["messages"] if not message.startswith("Quick save game")]
         # "Hands off" often comes a moment after the deed: it is about the
@@ -1371,7 +1387,7 @@ class Run:
     def search_body(self, body_id):
         """Walks up to a body and takes what it carries: (ok, text)."""
         ctx = {"bridge": self.bridge, "obs": self.bridge.observe(), "cfg": merge(self.cfg, self.cfg["combat"]), "world": self.world,
-               "log": lambda text: self.log(text, "red"), "saves": self.saves, "state": self.state}
+               "log": lambda text: self.log(text, "red"), "saves": self.saves, "state": self.state, "people": self.people}
         try:
             outcome = tools.execute("search", {"id": body_id}, ctx)
         except bridge_module.BridgeError:
@@ -1403,6 +1419,9 @@ class Run:
         obs = self.observe()
         self.last_obs = obs
         effects = self.settle(obs)
+        if "YOU DIED" in effects:
+            # Whoever did it is still there, and will do it again.
+            self.people.fight_over(obs, died=True, asked=bool(self.was_fighting and combat._fight.get("asked_for")))
         if "YOU DIED" in effects and self.note_death(obs):
             # Dying again and again in one place is no accident: it is looked
             # into before the game goes on.
@@ -1422,6 +1441,8 @@ class Run:
             self.fight_seen(obs)
         if not fighting and self.was_fighting:
             self.log("WALKA: koniec, HP %d/%d" % (obs["player"]["hp"], obs["player"]["max_hp"]) if obs.get("in_game") else "WALKA: koniec", "red")
+            # Those who attacked and were left alive behind are enemies now.
+            self.people.fight_over(obs, died=not obs.get("in_game"), fled=bool(combat._fight.get("flee")), asked=bool(combat._fight.get("asked_for")))
             # The strategist is asked only about fights that cost something.
             if self.fight_ended(obs, effects):
                 self.need_strategy = "combat is over: draw conclusions"
@@ -1540,7 +1561,7 @@ class Run:
                 self.state["talk"].append("You: " + chosen["text"].lstrip("* ").strip())
 
         ctx = {"bridge": self.bridge, "obs": obs, "cfg": merge(self.cfg, self.cfg["combat"]), "world": self.world, "log": lambda text: self.log(text, "red"),
-               "saves": self.saves, "state": self.state}
+               "saves": self.saves, "state": self.state, "people": self.people}
         guarded = self.owned_container(call, obs)
         aimed = self.aimed_at(call, obs)
         crime = self.crime(call, obs)

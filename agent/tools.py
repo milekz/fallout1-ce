@@ -246,6 +246,20 @@ def execute(name, args, ctx):
         if args.get("tile") is not None and need_int("tile") is not None:
             tile = need_int("tile")
             area_id = next((area["id"] for area in obs.get("areas", []) for exit_info in area.get("exits", []) if exit_info["tile"] == tile), None)
+            # A way out that leads to people who attack on sight is not taken
+            # without a word.
+            # (The way out is a row of hexes of which the state names one:
+            # a hex close to it is on the same way.)
+            ways = [exit_info for area in obs.get("areas", []) for exit_info in area.get("exits", []) if exit_info.get("to_map") is not None]
+            leads = next((exit_info for exit_info in ways if exit_info["tile"] == tile), None)
+            if leads is None:
+                leads = next((exit_info for exit_info in ways
+                              if abs(exit_info["tile"] % 200 - tile % 200) <= 12 and abs(exit_info["tile"] // 200 - tile // 200) <= 12
+                              and ctx.get("people") is not None and ctx["people"].enemies_at(exit_info.get("to_map"))), None)
+            if leads is not None and ctx.get("people") is not None:
+                danger = ctx["people"].way_in(map_index=leads.get("to_map"))
+                if danger:
+                    return Outcome(False, danger)
             return walk(ctx, {"tile": tile}, area_id)
         if args.get("area"):
             wanted = str(args["area"]).strip().upper()
@@ -439,6 +453,11 @@ def execute(name, args, ctx):
         return call("enter")
 
     if name == "choose_entrance":
+        chosen = next((entrance for entrance in (obs.get("townmap") or {}).get("entrances", []) if entrance.get("n") == (need_int("n") or 0)), None)
+        if chosen is not None and ctx.get("people") is not None:
+            danger = ctx["people"].way_in(map_base=chosen.get("map"))
+            if danger:
+                return Outcome(False, danger)
         return call("choose_entrance", n=need_int("n") or 0)
 
     if name == "back_to_world_map":

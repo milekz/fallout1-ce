@@ -142,6 +142,14 @@
     "max_loss_share": 0.15,
     "comment": "A trader gives no change: what is handed over beyond the price of what is taken is lost. Code refuses an exchange that loses more than max_loss caps of value and more than max_loss_share of the price."
   },
+  "people": {
+    "enabled": true,
+    "warn_again_after": 12,
+    "on_sight_within": 3,
+    "friends_shown": 14,
+    "enemies_shown": 10,
+    "comment": "Two lists kept for the whole game and shown to both models as PEOPLE. ENEMIES: people of a place who attacked the character or a companion and were left alive (the character died, ran, or left the map); they attack on sight ever after, so the way to their map is refused once (the same order within warn_again_after decisions goes through) and they are struck off only when none of them is alive. FRIENDS: the companions, and whoever a conversation brought a task, a reward, experience, a gift or healing from. Loading an older save takes back what happened after it, except enemies who attacked unprovoked within on_sight_within decisions of the character's arrival on their map (they attack on sight in any case) and enemies who turn up again after having been taken back."
+  },
   "road": {
     "enabled": true,
     "min_stimpaks": 2,

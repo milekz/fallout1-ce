@@ -40,6 +40,7 @@ class Saves:
         self.bridge = bridge
         self.log = log
         self.record = record
+        self.after_load = None  # called with the save's entry when a game has been loaded
 
         # A run made before the slots were used in turn kept one save and
         # only noted that it exists.
@@ -171,6 +172,8 @@ class Saves:
             return False, "FAILED: could not load: %s" % answer.get("error", "?")
         self.log("WCZYTANIE GRY (slot %d): zapis z kroku %d, %s" % (entry["slot"] + 1, entry["step"], entry.get("where", "?")))
         self.record({"type": "load", "step": self.state["step"], "slot": entry["slot"], "back": back, "saved_at_step": entry["step"]})
+        if self.after_load is not None:
+            self.after_load(entry)
         older = len(saves) - 1 - back
         hint = " If this one leads straight back into the same trouble, load_game with back=%d takes an older save." % (back + 1) if older > 0 else ""
         return True, "loaded the save made %d action(s) ago at %s.%s" % (self.state["step"] - entry["step"], entry.get("where", "?"), hint)
