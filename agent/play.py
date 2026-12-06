@@ -59,6 +59,7 @@ How the game is run for you:
 - Saving is done by code, the way a careful person does it: at a place seen for the first time, after a quest or a new level, before a doubtful fight or a theft, and every now and then. A few saves are kept (SAVED GAMES). Do not ask the pilot to save as a routine. After a disaster advise load_game; when the latest save leads straight back into the same trouble, load_game with back=1 takes an older one.
 - When many actions in a row bring no progress, a stronger model is consulted once. Its advice then appears as A STRONGER MODEL WAS CONSULTED: build on it instead of returning to what was failing.
 - Getting stronger: experience comes from quests and from fights that cost nothing, and a weak character dies on the road. EASY FIGHTS HERE lists opponents on this map that the safety check rates as all but riskless, with the experience they give: take every one of them with request_fight before leaving the map (code fights weak enemies hand to hand to save ammunition, and searches the bodies). An older lesson that says to avoid such creatures was written without these numbers: the list wins. Never start a fight the check doubts just for the experience. In every town take every quest you can find and finish each one that is possible at your level before moving on; ask people for work and follow their leads. Explore a town fully: every map of it, every area, every person with a name, every container that is not somebody's shop stock (TOWN CHECKLIST shows what is left). Leave something undone only when it is too dangerous for now or truly out of reach, and put it in notes to come back to. Do not start a long journey while that list is long.
+- Loot: what belongs to nobody is yours, and everything has a use or a price. THINGS TO TAKE HERE lists what this map still holds: containers with something inside, things lying on the ground, bodies not searched. Take all of it before leaving the map, in caves and ruins as much as in towns: search for containers and bodies, pick_up for things on the ground, use_skill lockpick on a locked container first. Keep weapons, ammunition, stimpaks, armor, books, tools and anything a quest may want; sell the rest to a trader. Leave alone what is a shop's stock, and stop taking from a place when its owner protests or guards react. Mind the weight carried.
 - The road: random encounters cannot be refused and the safety check does not apply to them. NOT FIT FOR THE ROAD lists what is missing (stimpaks, ammunition, health); fix it in town before travelling. travel_to refuses once when the character is not fit; asking again accepts the risk. In a fight that is going badly code runs for the nearest way off the map on its own.
 - Game time matters: healing and travel cost hours and days, and the water deadline is counted in days.
 - Some towns do not allow drawn weapons: have the pilot holster the weapon before entering or talking to guards.
@@ -79,6 +80,7 @@ Rules:
 - On the pickpocket screen take one kind of item per call and close the screen when done.
 - If an action failed, do not repeat it unchanged.
 - Do not save as a routine: code saves at sensible moments (see SAVED GAMES). save_game is for a moment you judge special.
+- Take what THINGS TO TAKE HERE lists (search, pick_up) when nothing more urgent is at hand, and before leaving a map.
 - EASY FIGHTS HERE are free experience: take them with request_fight unless the strategist says otherwise.
 - In a town work through TOWN CHECKLIST (open quests, people not spoken to, places not entered) rather than leaving early: quests are where experience comes from.
 - Act on the LESSONS listed in the state: they are conclusions from earlier fights and games.
@@ -238,6 +240,7 @@ class Run:
         self.state.setdefault("seen_lines", [])
         self.state.setdefault("areas_seen", {})   # place -> areas entered in this game
         self.state.setdefault("talked", [])       # "MAP|name" of people spoken to in this game
+        self.state.setdefault("out_of_reach", [])  # "place|tile" of things no path led to
         if args.advice:
             self.state["human_advice"] = args.advice == "on"
 
@@ -506,6 +509,10 @@ class Run:
                         fight["id"], fight["name"], " and %d more nearby (%s)" % (fight["count"] - 1, ", ".join(fight["names"])) if fight["count"] > 1 else "",
                         fight["dist"], fight["dir"], round(fight["win"] * 100), round(fight["death"] * 100), fight["xp"]) for fight in easy))
 
+        takings = self.loot_list(obs)
+        if takings:
+            parts.append(takings)
+
         checklist = self.town_checklist(obs)
         if checklist:
             parts.append(checklist)
@@ -532,6 +539,39 @@ class Run:
         elif self.state["fail_count"] >= 2:
             parts.append("Note: the last %d attempts of the same action failed. Try another way." % self.state["fail_count"])
         return "\n\n".join(parts)
+
+    def loot_list(self, obs):
+        """What this map still holds for the taking: containers with something
+        inside, things on the ground, bodies not searched."""
+        if not obs.get("in_game") or obs["mode"] != "map" or not (self.cfg.get("loot_list") or {}).get("enabled", True):
+            return None
+        place = place_key(obs["map"]["file"], obs["map"].get("level", 0))
+        gone = self.state["out_of_reach"]
+        found = []
+        for obj in obs.get("objects", []):
+            if "%s|%s" % (place, obj.get("tile")) in gone:
+                continue
+            where = "%d hexes %s" % (obj["dist"], obj.get("dir", "?"))
+            if obj.get("kind") == "container" and obj.get("items"):
+                if obj.get("locked"):
+                    found.append((obj["dist"], "#%d %s, LOCKED, %d item(s) inside: use_skill lockpick, then search (%s)" % (obj["id"], obj["name"], obj["items"], where)))
+                else:
+                    found.append((obj["dist"], "#%d %s, %d item(s) inside: search (%s)" % (obj["id"], obj["name"], obj["items"], where)))
+            elif obj.get("kind") == "item":
+                found.append((obj["dist"], "#%d %s on the ground: pick_up (%s)" % (obj["id"], obj["name"], where)))
+        for critter in obs.get("critters", []):
+            if critter.get("dead") and critter.get("items") and "%s|%s" % (place, critter.get("tile")) not in gone:
+                found.append((critter["dist"], "#%d body of %s, %d item(s): search (%d hexes %s)" % (critter["id"], critter["name"], critter["items"], critter["dist"], critter.get("dir", "?"))))
+        if not found:
+            return None
+        found.sort()
+        limit = int((self.cfg.get("loot_list") or {}).get("shown", 12))
+        lines = ["  " + text for _dist, text in found[:limit]]
+        if len(found) > limit:
+            lines.append("  ... and %d more further away" % (len(found) - limit))
+        player = obs["player"]
+        return ("THINGS TO TAKE HERE (nobody's: take them all before leaving this map; you carry %s of %s lbs; one that no path leads to is dropped from this list):\n%s"
+                % (player.get("carry_weight", "?"), player.get("carry_max", "?"), "\n".join(lines)))
 
     def town_checklist(self, obs):
         """What is left to do and see in the town the character is in."""
@@ -584,10 +624,6 @@ class Run:
                                and "%s|%s" % (base, critter["name"]) not in self.state["talked"]))
         if strangers:
             lines.append("people here not spoken to yet: " + ", ".join(strangers[:14]))
-
-        loot = [obj for obj in obs.get("objects", []) if obj.get("kind") == "container" and obj.get("items") and not obj.get("locked")]
-        if loot:
-            lines.append("containers with something inside: " + ", ".join("#%d %s" % (obj["id"], obj["name"]) for obj in loot[:8]))
 
         if not lines:
             return None
@@ -1230,6 +1266,15 @@ class Run:
             self.log("  (decyzja przerwana: sterowanie przejal czlowiek)", "dim")
             self.prev_obs = obs
             return
+
+        # A thing no path leads to is not offered for the taking again.
+        if not outcome.ok and call["name"] in ("search", "pick_up", "go_to", "use_skill") and obs.get("in_game") and ("no path" in outcome.text or "could not get to" in outcome.text):
+            wanted = call["args"].get("id")
+            thing = next((item for item in obs.get("objects", []) + obs.get("critters", []) if item["id"] == wanted), None)
+            if thing is not None:
+                key = "%s|%s" % (place_key(obs["map"]["file"], obs["map"].get("level", 0)), thing.get("tile"))
+                if key not in self.state["out_of_reach"]:
+                    self.state["out_of_reach"] = (self.state["out_of_reach"] + [key])[-300:]
 
         if outcome.note:
             self.state["notes"] = (self.state["notes"] + [outcome.note])[-12:]

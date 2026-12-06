@@ -139,6 +139,11 @@
     "enabled": true,
     "comment": "Shows the models the fights on the current map that cost next to nothing, with the experience they give."
   },
+  "loot_list": {
+    "enabled": true,
+    "shown": 12,
+    "comment": "Shows the models what the current map still holds for the taking: containers with something inside (locked ones too), things on the ground, bodies not searched. A thing no path led to is left out from then on."
+  },
   "strategist_every": 4,
   "history_length": 10,
   "combat": {
