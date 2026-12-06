@@ -582,6 +582,10 @@ class Run:
                 else:
                     found.append((obj["dist"], "#%d %s, %d item(s) inside: search (%s)" % (obj["id"], obj["name"], obj["items"], where)))
             elif obj.get("kind") == "item":
+                player = obs["player"]
+                free = player.get("carry_max", 10 ** 6) - player.get("carry_weight", 0)
+                if obj.get("weight", 0) > free:
+                    continue  # furniture, or more than the bag can take now
                 found.append((obj["dist"], "#%d %s on the ground: pick_up (%s)" % (obj["id"], obj["name"], where)))
         for critter in obs.get("critters", []):
             if critter.get("dead") and critter.get("items") and "%s|%s" % (place, critter.get("tile")) not in gone:
@@ -1408,6 +1412,9 @@ class Run:
                                            "town with them. Leave it for good and go on with something else." % (aimed[1]["id"], aimed[1]["name"]))
         elif crime is not None:
             outcome = tools.Outcome(False, crime)
+        elif aimed is not None and call["name"] in ("pick_up", "search") and aimed[0] in self.state["out_of_reach"]:
+            outcome = tools.Outcome(False, "REFUSED BY CODE: #%d %s cannot be had (too heavy to carry, or no way to it): that was found out before. "
+                                           "Leave it and go on with something else." % (aimed[1]["id"], aimed[1]["name"]))
         else:
             try:
                 outcome = tools.execute(call["name"], call["args"], ctx)
@@ -1422,6 +1429,13 @@ class Run:
                     self.hands_off(guarded[0], guarded[1], outcome.text)
                     outcome.text += (" NOTHING WAS TAKEN: this container has an owner who will not allow it. Leave it alone for good - "
                                      "another try makes them attack, and the whole town with them.")
+            if aimed is not None and "cannot pick up that item" in outcome.text:
+                # Too heavy: as a rule furniture that only counts as an item.
+                free = obs["player"].get("carry_max", 0) - obs["player"].get("carry_weight", 0)
+                if aimed[0] not in self.state["out_of_reach"]:
+                    self.state["out_of_reach"] = (self.state["out_of_reach"] + [aimed[0]])[-300:]
+                outcome = tools.Outcome(False, "FAILED: #%d %s cannot be picked up: it weighs more than the %d lbs the character has free (most likely furniture). "
+                                               "It is struck off the list; do not try it again." % (aimed[1]["id"], aimed[1]["name"], free))
             if aimed is not None and any(phrase in outcome.text.lower() for phrase in HANDS_OFF):
                 self.hands_off(aimed[0], aimed[1], outcome.text)
                 outcome.text += " SOMEBODY SAID HANDS OFF: never touch #%d %s again - the next try makes them attack." % (aimed[1]["id"], aimed[1]["name"])

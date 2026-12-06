@@ -2166,6 +2166,10 @@ void write_world(JsonWriter& w, const Request& request)
                 w.vstr(area_label(*it));
             }
             w.endArray();
+        } else if (things[index].kind == "item") {
+            // Some furniture counts as an item and weighs far more than
+            // anybody can carry.
+            w.kint("weight", item_weight(obj));
         } else if (things[index].kind == "container") {
             w.kbool("locked", obj_is_locked(obj));
             w.kint("items", obj->data.inventory.length);
