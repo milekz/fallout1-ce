@@ -525,6 +525,13 @@ class Run:
         if problems:
             parts.append("NOT FIT FOR THE ROAD: %s. Fights on the road come uninvited; fix this in town first (sell loot, buy, rest)." % "; ".join(problems))
 
+        died = dict((place, steps) for place, steps in (self.state.get("deaths") or {}).items() if steps)
+        if died:
+            limit = int((self.cfg.get("deaths") or {}).get("stop_after_same_place", 3))
+            parts.append("YOU HAVE DIED IN THIS GAME: %s. Do not do again what killed you there%s." % (
+                "; ".join("%d time(s) at %s" % (len(steps), place) for place, steps in sorted(died.items())),
+                " (the game is stopped after %d deaths in one place)" % limit if limit > 0 else ""))
+
         saved = self.saves.describe()
         if saved:
             parts.append("SAVED GAMES (made by code at sensible moments): " + saved)
@@ -1032,6 +1039,7 @@ class Run:
         self.milestones = [effect for effect in effects if effect.startswith(("QUEST DONE", "LEVEL UP"))]
         if obs.get("in_game"):
             place = place_key(obs["map"]["file"], obs["map"].get("level", 0))
+            self.state["last_place"] = [place, obs["map"].get("name") or obs["map"]["file"]]
             if place not in self.state["seen_maps"]:
                 self.state["seen_maps"].append(place)
                 progress.append("new place")
@@ -1166,10 +1174,29 @@ class Run:
         self.log("  (#%d %s ma wlasciciela - skreslone, kolejne proby beda odrzucane)" % (thing["id"], thing["name"]), "dim")
         self.journal.record({"type": "owned", "step": self.state["step"], "thing": thing.get("name"), "said": text[:200]})
 
-    def death_report(self, obs):
+    def note_death(self, obs):
+        """Counts the death by place and writes its report. One death can be
+        bad luck; after several in the same place the run stops. Returns
+        True when it does."""
+        place, name = (self.state.get("last_place") or ["?", "?"])[:2]
+        here = self.state.setdefault("deaths", {}).setdefault(place, [])
+        here.append(self.state["step"])
+        limit = int((self.cfg.get("deaths") or {}).get("stop_after_same_place", 3))
+        report = self.death_report(obs, name, here)
+        self.journal.record({"type": "death", "step": self.state["step"], "place": place, "count_here": len(here), "report": report})
+        stop = limit > 0 and len(here) >= limit
+        self.log("\nSMIERC POSTACI: %d. raz w miejscu %s (%s). Raport: %s" % (len(here), name, place, report or "(nie zapisano)"), "red")
+        if stop:
+            self.log("  to juz %d smierci w tym samym miejscu - gra zatrzymana do analizy" % len(here), "red")
+            self.stop_reason = "%d smierci w tym samym miejscu (%s) - zatrzymano do analizy; wznowienie wczyta ostatni zapis" % (len(here), name)
+        return stop
+
+    def death_report(self, obs, place_name="?", deaths_here=()):
         """Everything needed to see why the character died, in one file."""
         path = os.path.join(self.run_dir, "death-step-%d.txt" % self.state["step"])
-        lines = ["THE CHARACTER DIED at decision %d." % self.state["step"], ""]
+        lines = ["THE CHARACTER DIED at decision %d, at %s. Death number %d in this place%s." % (
+            self.state["step"], place_name, len(deaths_here),
+            " (earlier ones at decisions %s: see their death-step files)" % ", ".join(str(step) for step in deaths_here[:-1]) if len(deaths_here) > 1 else ""), ""]
         newest = self.saves.newest()
         if newest:
             lines.append("Latest save: decision %d (%d before the death), %s, made because: %s" % (
@@ -1224,14 +1251,11 @@ class Run:
         obs = self.observe()
         self.last_obs = obs
         effects = self.settle(obs)
-        if "YOU DIED" in effects and self.cfg.get("stop_on_death", True):
-            # A death is looked into before anything else happens.
-            report = self.death_report(obs)
-            self.log("\nSMIERC POSTACI - gra zatrzymana do analizy. Raport: %s" % (report or "(nie zapisano)"), "red")
-            self.journal.record({"type": "death", "step": self.state["step"], "report": report})
+        if "YOU DIED" in effects and self.note_death(obs):
+            # Dying again and again in one place is no accident: it is looked
+            # into before the game goes on.
             self.was_fighting = False
             self.fight = None
-            self.stop_reason = "smierc postaci - zatrzymano do analizy (wznowienie wczyta ostatni zapis)"
             self.prev_obs = obs
             return
         self.spend_skill_points(obs)

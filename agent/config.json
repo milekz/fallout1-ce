@@ -125,8 +125,10 @@
     "patience_seconds": 300,
     "comment": "When after_steps decisions in a row bring no progress (no experience, quest change, new place, new item or new line of a conversation), the model in the 'escalation' role is asked once for a different approach; then the new advice gets as long again. ./switch-model.sh eskalacja <model> changes who that is. patience_seconds: when that model cannot be reached (errors, a connection cut), the tries end after this long and the game goes on with the usual strategist; a slow answer that does arrive is not cut short."
   },
-  "stop_on_death": true,
-  "stop_on_death_comment": "true: when the character dies the run stops, so that the death can be looked into; a report is written to death-step-N.txt in the run folder. Resuming the run loads the latest save. false: the models load a save themselves and play on.",
+  "deaths": {
+    "stop_after_same_place": 3,
+    "comment": "One death can be bad luck: the models load a save and play on. After this many deaths on the same map the run stops, so that the cause can be looked into; 0 never stops. Every death writes death-step-N.txt in the run folder."
+  },
   "crime_guard": {
     "enabled": true,
     "radius": 14,
