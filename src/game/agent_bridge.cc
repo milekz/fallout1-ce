@@ -1287,11 +1287,49 @@ std::string exit_destination(int map, int destElevation)
     }
 
     if (map >= 0 && map < MAP_COUNT) {
+        // Several maps of one town share a short name ("Hub" for every
+        // district), so the file is named too.
         char* name = map_get_short_name(map);
-        return name != NULL ? std::string(name) : ("map " + std::to_string(map));
+        std::string text = name != NULL ? std::string(name) : ("map " + std::to_string(map));
+        char file[1024]; // as long as a line of a message file can be
+        if (map_get_name_idx(file, map) == 0) {
+            char* dot = strchr(file, '.');
+            if (dot != NULL) {
+                *dot = '\0';
+            }
+            text += " (" + std::string(file) + ")";
+        }
+        if (destElevation > 0) {
+            text += " level " + std::to_string(destElevation + 1);
+        }
+        return text;
     }
 
     return "map " + std::to_string(map);
+}
+
+// A script is loaded the first time something is asked of it, and that first
+// time the game runs only its opening code, which is trusted to pass the
+// request on. Not every script does: the elevator shaft of Vault 15 with a
+// rope in it (an object made while the game runs, so nothing has been asked
+// of it before) passes "use" on to the wrong procedure, and the first use
+// does nothing but name the thing; the second goes down. A person clicks
+// again. Here the script is loaded with a plain start first, so that the one
+// use that follows is the real one.
+void wake_script(Object* target)
+{
+    int sid;
+    Script* script;
+    if (target == NULL || obj_sid(target, &sid) == -1 || scr_ptr(sid, &script) == -1) {
+        return;
+    }
+
+    if ((script->scr_flags & SCRIPT_FLAG_0x01) != 0) {
+        return;
+    }
+
+    scr_set_objs(sid, obj_dude, target);
+    exec_script_proc(sid, SCRIPT_PROC_START);
 }
 
 // ---------------------------------------------------------------------------
@@ -2359,8 +2397,13 @@ void write_world(JsonWriter& w, const Request& request)
             int destMap = obj->data.scenery.stairs.destinationMap;
             w.kstr("leads_to", destMap > 0 && destMap != map_get_index_number() ? exit_destination(destMap, builtTileGetElevation(builtTile)) : ("this map, level " + std::to_string(builtTileGetElevation(builtTile) + 1)));
         } else if (things[index].kind == "ladder_up" || things[index].kind == "ladder_down") {
-            int builtTile = obj->data.scenery.ladder.destinationBuiltTile;
-            w.kstr("leads_to", "this map, level " + std::to_string(builtTileGetElevation(builtTile) + 1));
+            // A ladder to another map is moved by its script, and its own
+            // data then names the level it stands on, or one that does not
+            // exist: that is no destination.
+            int destElevation = builtTileGetElevation(obj->data.scenery.ladder.destinationBuiltTile);
+            if (destElevation >= 0 && destElevation < ELEVATION_COUNT && destElevation != obj->elevation) {
+                w.kstr("leads_to", "this map, level " + std::to_string(destElevation + 1));
+            }
         }
         w.endObject();
         written++;
@@ -3903,6 +3946,10 @@ void execute_world(const Request& request)
 
     int rc = 0;
     int type = FID_TYPE(target->fid);
+
+    if ((cmd == "use" || cmd == "use_item_on" || cmd == "use_skill") && (type == OBJ_TYPE_SCENERY || type == OBJ_TYPE_ITEM)) {
+        wake_script(target);
+    }
 
     if (cmd == "talk") {
         if (type != OBJ_TYPE_CRITTER || !obj_action_can_talk_to(target)) {

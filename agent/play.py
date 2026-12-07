@@ -55,7 +55,7 @@ How the game is run for you:
 - Health between fights is looked after by code: it uses the First Aid and Doctor skills (free, a little game time), takes an antidote when poisoned and RadAway when irradiated, and patches up companions. Stimpaks outside a fight, resting, and Rad-X before a radioactive place are your call.
 - A new game starts with a character: take one of the three ready-made ones, or have the pilot build your own with create_character (seven stats adding up to 40, three tag skills, up to two traits). Build for the whole game: enough Intelligence for dialog and skill points, Agility for action points.
 - Orders for companions: order_companion(id, order) with leave, stay_close, medium_distance, keep_distance, draw_best_weapon, put_weapons_away. They cannot be told to wait.
-- LESSONS are your own conclusions from earlier fights and earlier games; they are shown to you and to the pilot every time. Follow them. After a fight you get a FIGHT REPORT: say in "lessons" what should be done differently next time (which enemy to avoid until when, what weapon or tactic worked, what was wasted). Add a lesson at any other time too when you learn something that will still be true in a new game, such as a door that never opens or a trader worth visiting.
+- LESSONS are your own conclusions from earlier fights and earlier games; they are shown to you and to the pilot every time. Follow them. After a fight you get a FIGHT REPORT: say in "lessons" what should be done differently next time (which enemy to avoid until when, what weapon or tactic worked, what was wasted). Add a lesson at any other time too when you learn something that will still be true in a new game, such as a door that never opens or a trader worth visiting. In a lesson name a thing by what it is and where it stands (the map, the tile), never by its number (#12): the numbers change from game to game.
 - go_to opens unlocked doors on the way by itself; locked doors need use_skill lockpick or a key.
 - Saving is done by code, the way a careful person does it: at a place seen for the first time, after a quest or a new level, before a doubtful fight or a theft, and every now and then. A few saves are kept (SAVED GAMES). Do not ask the pilot to save as a routine. After a disaster advise load_game; when the latest save leads straight back into the same trouble, load_game with back=1 takes an older one.
 - PEOPLE is a list code keeps for the whole game. ENEMIES are people who attacked the character and were left alive: in this game they attack on sight on every later visit, so plan around their map (the way in is refused once; the same order given again is carried out). FRIENDS are the companions and the people who gave a task, a reward, a gift or healing: go back to them, never have them attacked or robbed.
@@ -1275,6 +1275,7 @@ class Run:
                 dialog, option = entry["dialog_choice"]
                 reply = (obs.get("dialog") or {}).get("reply", "") if obs["mode"] == "dialog" else "(conversation ended)"
                 self.dialogs.record(dialog, option, effects, reply)
+            self.learn_way(entry, obs, messages)
             if entry["effects"]:
                 self.log("  effects: " + "; ".join(entry["effects"]), "green")
                 self.pilot_show(more="+ " + "; ".join(entry["effects"][:6])[:400])
@@ -1306,6 +1307,45 @@ class Run:
         elif self.state["talk"] and obs["mode"] in ("map", "worldmap", "main_menu"):
             self.state["talk"] = []
         return effects
+
+    def learn_way(self, entry, obs, messages):
+        """Remembers what the thing just used turned out to be: a way to
+        another map or level, or a thing that stayed put and said why.
+        Nothing in the game's data tells where a ladder moved by a script
+        leads, so the first use is the only way to know, and it is not to be
+        found out twice."""
+        aimed = getattr(self, "last_aimed", None)
+        before = self.prev_obs
+        if (aimed is None or not before or not before.get("in_game") or not obs.get("in_game")
+                or not str(entry.get("action", "")).startswith(("use(", "use_item_on("))):
+            return
+        thing = aimed[1]
+        if thing.get("kind") not in ("scenery",) + render.PASSAGES or thing.get("tile") is None:
+            return
+        was = before["map"]
+        now = obs["map"]
+        if place_key(was["file"], was.get("level", 0)) != place_key(now["file"], now.get("level", 0)):
+            self.world.learn_way(was["file"], was.get("level", 0), thing["tile"], thing["name"], now["file"], now.get("level", 0), now.get("name"))
+            self.log("  (remembered: %s at tile %d of %s leads to %s)" % (
+                thing["name"], thing["tile"], place_key(was["file"], was.get("level", 0)), place_key(now["file"], now.get("level", 0))), "dim")
+            return
+        said = [message for message in messages if not message.startswith("You see:")]
+        if said:
+            self.world.learn_said(was["file"], was.get("level", 0), thing["tile"], thing["name"], said[-1])
+
+    def arrived(self, prev, obs):
+        """Where the character is now and how it got there, in so many
+        words. A model asked right after a change of map tends to go on
+        about the map it has just left."""
+        game_map = obs["map"]
+        now = "%s (%s), level %s" % (game_map.get("name") or "?", os.path.splitext(game_map["file"])[0], game_map.get("level", "?"))
+        last = self.state["history"][-1]["action"] if self.state["history"] else None
+        came = ""
+        if prev and prev.get("in_game") and prev["mode"] in ("map", "combat") and "map" in prev:
+            old = prev["map"]
+            came = " You came from %s (%s), level %s%s." % (old.get("name") or "?", os.path.splitext(old["file"])[0], old.get("level", "?"),
+                                                            ", by %s" % last if last else "")
+        return ("you are NOW on %s.%s Speak of this map only: object numbers, exits and people of the map you left do not exist here." % (now, came))
 
     def refusal(self, entry, messages):
         """A conversation did not start. At night, or when the person spoke
@@ -1340,9 +1380,10 @@ class Run:
         # A fight handing the screen back to the map is not news by itself:
         # `fight_ended` has already decided whether the fight is worth a word.
         if prev["mode"] != obs["mode"] and not (prev["mode"] == "combat" and obs["mode"] == "map"):
-            return "screen changed to " + obs["mode"]
-        if obs.get("in_game") and prev.get("in_game") and prev["map"]["file"] != obs["map"]["file"]:
-            return "new map"
+            return "screen changed to " + obs["mode"] + (": " + self.arrived(prev, obs) if obs.get("in_game") and obs["mode"] == "map" else "")
+        if obs.get("in_game") and prev.get("in_game") and (
+                place_key(prev["map"]["file"], prev["map"].get("level", 0)) != place_key(obs["map"]["file"], obs["map"].get("level", 0))):
+            return "new map: " + self.arrived(prev, obs)
         if obs["mode"] == "dialog" and (prev.get("dialog") or {}).get("node") != (obs.get("dialog") or {}).get("node"):
             return "new line in the conversation"
         if self.state["history"] and not self.state["history"][-1].get("ok", True):
@@ -1358,7 +1399,7 @@ class Run:
     def aimed_at(self, call, obs):
         """The thing (not a person) an action has its hands on: (key, object),
         the key being what the thing is remembered by. Otherwise None."""
-        if call["name"] not in ("search", "use", "use_skill", "pick_up") or not obs.get("in_game") or obs["mode"] != "map":
+        if call["name"] not in ("search", "use", "use_skill", "use_item_on", "pick_up") or not obs.get("in_game") or obs["mode"] != "map":
             return None
         try:
             wanted = int(call["args"].get("id"))

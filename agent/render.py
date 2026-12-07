@@ -228,11 +228,16 @@ def _critter_line(critter, area_alias, combat, detail=False):
 FURNITURE_LBS = 300
 
 
-def _object_line(obj, area_alias):
+PASSAGES = ("stairs", "ladder_up", "ladder_down", "elevator")
+
+
+def _object_line(obj, area_alias, learned=None):
     kind = obj["kind"]
     if kind == "item" and obj.get("weight", 0) >= FURNITURE_LBS:
         return "#%d %s (furniture: it cannot be picked up, searched or used), %d hexes %s%s" % (obj["id"], obj["name"], obj["dist"], obj["dir"], area_alias(obj.get("area")))
-    text = "#%d %s (%s" % (obj["id"], obj["name"], kind.replace("_", " "))
+    # A ladder is named by the way it goes: "ladder up" was read as a way
+    # down more than once.
+    text = "#%d %s (%s" % (obj["id"], obj["name"], {"ladder_up": "goes UP, not down", "ladder_down": "goes DOWN, not up"}.get(kind, kind.replace("_", " ")))
     if kind == "door":
         text += ", open" if obj.get("open") else ", closed"
         if obj.get("locked"):
@@ -242,8 +247,15 @@ def _object_line(obj, area_alias):
         text += ", %d items inside" % obj.get("items", 0)
         if obj.get("script") and obj.get("watchers"):
             text += ", WATCHED by %s: somebody's, do not touch" % obj.get("watcher_name", "its owner")
-    if obj.get("leads_to"):
+    # Where a way leads: what using it showed counts for more than what its
+    # data says, and a ladder that has told nothing yet is said to be unknown.
+    known = learned(obj) if learned else None
+    if known:
+        text += ", " + known
+    elif obj.get("leads_to"):
         text += ", leads to " + obj["leads_to"]
+    elif kind in PASSAGES:
+        text += ", where it leads is not known until it is used"
     text += "), %d hexes %s%s" % (obj["dist"], obj["dir"], area_alias(obj.get("area")))
     return text
 
@@ -258,6 +270,11 @@ def render(obs, world=None, opts=None):
         if not area_id or world is None or "map" not in obs:
             return ""
         return ", area " + world.alias(obs["map"]["file"], obs["map"]["level"], area_id)
+
+    def learned(obj):
+        if world is None or "map" not in obs or obj.get("tile") is None:
+            return None
+        return world.way_text(obs["map"]["file"], obs["map"]["level"], obj["tile"])
 
     if obs.get("in_game"):
         game_map = obs["map"]
@@ -315,7 +332,7 @@ def render(obs, world=None, opts=None):
         limit = int(opts.get("max_objects", 24))
         if objects:
             lines.append("OBJECTS (nearest first, %d in total):" % len(objects))
-            lines += ["  " + _object_line(o, area_alias) for o in objects[:limit]]
+            lines += ["  " + _object_line(o, area_alias, learned) for o in objects[:limit]]
 
         opened = obs.get("open") or {}
         if opened:

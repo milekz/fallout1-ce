@@ -98,8 +98,10 @@ class World:
             if obj["kind"] == "door":
                 sides = [self.alias(game_map["file"], game_map["level"], side) for side in obj.get("connects", []) if side]
                 doors.append({"name": obj["name"], "between": sides, "locked": bool(obj.get("locked"))})
-            elif obj["kind"] in ("stairs", "ladder_up", "ladder_down", "elevator"):
-                exits.append({"to": obj.get("leads_to", obj["kind"]), "area": self.alias(game_map["file"], game_map["level"], obj.get("area")) if obj.get("area") else "?", "tile": obj["tile"], "via": obj["name"]})
+            elif obj["kind"] in ("stairs", "ladder_up", "ladder_down", "elevator") and obj.get("leads_to"):
+                # (A way whose end the game's data does not tell is known
+                # only once it has been used: see `learn_way`.)
+                exits.append({"to": obj["leads_to"], "area": self.alias(game_map["file"], game_map["level"], obj.get("area")) if obj.get("area") else "?", "tile": obj["tile"], "via": obj["name"]})
         level["exits"] = exits
         level["doors"] = doors
         people = set(level.get("people", []))
@@ -107,6 +109,51 @@ class World:
             if not critter.get("dead") and critter.get("can_talk"):
                 people.add(critter["name"])
         level["people"] = sorted(people)[:40]
+
+    # ----- ways found by using them
+
+    def _ways(self, map_file):
+        entry = self.data["maps"].setdefault(map_key(map_file), {"name": "", "town": "", "levels": {}})
+        return entry.setdefault("ways", {})
+
+    def learn_way(self, map_file, level, tile, via, to_file, to_level, to_name):
+        """The thing at this spot, when used, took the character to another
+        map or level. Kept by the spot, not by the thing's number: numbers
+        change from game to game and even within one."""
+        known = self._ways(map_file).setdefault("%s|%s" % (level, tile), {})
+        known.update({"via": via, "to": map_key(to_file), "to_level": to_level, "to_name": to_name or ""})
+        known.pop("said", None)
+
+    def learn_said(self, map_file, level, tile, via, text):
+        """The thing at this spot, when used or when something was used on
+        it, took the character nowhere, and the game said something about
+        it. The latest word replaces the one before."""
+        known = self._ways(map_file).setdefault("%s|%s" % (level, tile), {})
+        known["via"] = via
+        known["said"] = str(text)[:160]
+
+    def way(self, map_file, level, tile):
+        entry = self.data["maps"].get(map_key(map_file)) or {}
+        return (entry.get("ways") or {}).get("%s|%s" % (level, tile))
+
+    @staticmethod
+    def _way_target(here_file, known):
+        if known["to"] == map_key(here_file):
+            return "level %s of this map" % known["to_level"]
+        base = os.path.splitext(known["to"])[0]
+        return "%s level %s" % ("%s (%s)" % (known["to_name"], base) if known.get("to_name") else base, known["to_level"])
+
+    def way_text(self, map_file, level, tile):
+        """What is known of the thing at this spot, for the list of objects."""
+        known = self.way(map_file, level, tile)
+        if not known:
+            return None
+        parts = []
+        if known.get("to"):
+            parts.append("LEADS TO %s (you went this way before)" % self._way_target(map_file, known))
+        if known.get("said"):
+            parts.append("last time the game said of it: \"%s\"" % known["said"])
+        return "; ".join(parts) or None
 
     def note_visit(self, obs):
         if obs.get("in_game"):
@@ -124,6 +171,10 @@ class World:
                 targets = sorted(set(exit_info["to"] for exit_info in level.get("exits", [])))
                 if targets:
                     text += "; leads to: " + ", ".join(targets)
+                ways = ["%s -> %s" % (known.get("via", "?"), self._way_target(map_file, known))
+                        for spot, known in sorted((entry.get("ways") or {}).items()) if spot.split("|")[0] == level_name and known.get("to")]
+                if ways:
+                    text += "; ways you have used: " + ", ".join(ways)
                 locked = [door["name"] for door in level.get("doors", []) if door.get("locked")]
                 if locked:
                     text += "; locked doors: " + ", ".join(sorted(set(locked)))
