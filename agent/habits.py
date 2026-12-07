@@ -31,7 +31,7 @@ def dress(bridge, obs, cfg, log):
         return []
     before = obs["player"].get("ac", 0)
     answer = bridge.call("equip", item=best["pid"])
-    log("    nawyki: equip item=%d%s" % (best["pid"], "" if answer.get("ok") else " (nieudane: %s)" % answer.get("error")))
+    log("    habits: equip item=%d%s" % (best["pid"], "" if answer.get("ok") else " (failed: %s)" % answer.get("error")))
     if not answer.get("ok"):
         return []
     after = bridge.observe(map=False)
@@ -50,7 +50,7 @@ def rearm(bridge, obs, cfg, log):
     best = max(options, key=lambda option: option["score"])
     if best["pid"] is not None and best["name"] != holding:
         answer = bridge.call("equip", item=best["pid"])
-        log("    nawyki: equip item=%d%s" % (best["pid"], "" if answer.get("ok") else " (nieudane: %s)" % answer.get("error")))
+        log("    habits: equip item=%d%s" % (best["pid"], "" if answer.get("ok") else " (failed: %s)" % answer.get("error")))
         if answer.get("ok"):
             done.append("%s back in hand" % best["name"])
             player = bridge.observe(map=False)["player"]
@@ -62,7 +62,7 @@ def rearm(bridge, obs, cfg, log):
         spare = any(item.get("type") == "ammo" and item.get("caliber") == weapon.get("caliber") for item in player["inventory"])
         if weapon.get("ammo", 0) < weapon["ammo_max"] and spare:
             answer = bridge.call("reload")
-            log("    nawyki: reload%s" % ("" if answer.get("ok") else " (nieudane: %s)" % answer.get("error")))
+            log("    habits: reload%s" % ("" if answer.get("ok") else " (failed: %s)" % answer.get("error")))
             if answer.get("ok"):
                 loaded = next((item["weapon"].get("ammo", 0) for item in bridge.observe(map=False)["player"]["inventory"]
                                if item["name"] == holding and item.get("weapon")), weapon.get("ammo", 0))
@@ -81,7 +81,7 @@ def search_bodies(bridge, obs, cfg, search, log):
     done = []
     for body in bodies[:int(settings.get("loot_bodies", 6))]:
         ok, text = search(body["id"])
-        log("    nawyki: search #%d %s -> %s" % (body["id"], body["name"], text[:160]))
+        log("    habits: search #%d %s -> %s" % (body["id"], body["name"], text[:160]))
         if ok and "take:" in text:
             done.append("searched %s: took %s" % (body["name"], text.split("take:", 1)[1].strip().rstrip(".")[:120]))
         if not _quiet(bridge.observe(map=False)):

@@ -408,7 +408,7 @@ def play_turn(bridge, cfg, log):
             answer = bridge.call(cmd, **args)
             text = cmd + (" " + " ".join("%s=%s" % pair for pair in sorted(args.items())) if args else "")
             done.append(text + (" -> " + "; ".join(answer.get("messages", [])) if answer.get("messages") else "") + ("" if answer.get("ok") else " (FAILED: %s)" % answer.get("error")))
-            log("    walka: " + done[-1])
+            log("    combat: " + done[-1])
             return answer
 
         if not hostiles:
@@ -448,23 +448,23 @@ def play_turn(bridge, cfg, log):
             if townsfolk and not _fight.get("asked_for") and cfg.get("flee_from_towns", True) and not _fight["flee"]:
                 _fight["flee"] = True
                 _fight["good_turns"] = -10 ** 6  # never turn back in this one
-                log("    walka: mieszkancy miasta atakuja - nie walcze, ucieczka do wyjscia z mapy")
+                log("    combat: the people of the town attack - not fighting them, running for the way off the map")
                 done.append("the people of the town attacked: not fighting them, running for the way off the map")
             if not _fight["odds_said"]:
                 _fight["odds_said"] = True
-                log("    walka: ocena szans: wygrana %d%%, smierc %d%% (wrogow: %d%s)" % (
-                    round(win * 100), round(death * 100), len(hostiles), ", dolaczy zapewne %d" % len(joining) if joining else ""))
+                log("    combat: the odds: win %d%%, death %d%% (enemies: %d%s)" % (
+                    round(win * 100), round(death * 100), len(hostiles), ", %d more likely to join" % len(joining) if joining else ""))
                 # Weak enemies are not worth ammunition: when the fight is as
                 # good as won hand to hand, the gun stays out of it.
                 if cfg.get("save_ammo", True) and any(option["ranged"] for option in weapon_options(player) if option["usable"] and option["pid"] is not None):
                     hand_win, hand_death, hand_weapon = estimate(obs, hostiles + joining, trials=150, melee_only=True)
                     if hand_win >= float(cfg.get("save_ammo_win", 0.95)) and hand_death <= float(cfg.get("save_ammo_death", 0.02)):
                         _fight["melee_only"] = True
-                        log("    walka: slaby przeciwnik - bez strzelania, %s wystarczy (wygrana %d%%, smierc %d%%)" % (
+                        log("    combat: a weak opponent - no shooting, %s is enough (win %d%%, death %d%%)" % (
                             hand_weapon["name"], round(hand_win * 100), round(hand_death * 100)))
             elif _fight["melee_only"] and player["hp"] < player["max_hp"] * 0.6:
                 _fight["melee_only"] = False
-                log("    walka: robi sie groznie - bron palna wraca do gry")
+                log("    combat: it is getting dangerous - the gun is back in use")
             if _fight["flee"]:
                 # Once running, turn round only for a clearly better fight,
                 # and one that looks so two turns in a row: who is counted
@@ -473,11 +473,11 @@ def play_turn(bridge, cfg, log):
                 _fight["good_turns"] = _fight["good_turns"] + 1 if good else 0
                 if _fight["good_turns"] >= 2:
                     _fight["flee"] = False
-                    log("    walka: szanse sie poprawily (wygrana %d%%, smierc %d%%) - koniec ucieczki" % (round(win * 100), round(death * 100)))
+                    log("    combat: the odds got better (win %d%%, death %d%%) - no more running" % (round(win * 100), round(death * 100)))
             elif death > win and death >= float(cfg.get("flee_death_chance", 0.5)):
                 _fight["flee"] = True
                 _fight["good_turns"] = 0
-                log("    walka: ucieczka do wyjscia z mapy (wygrana %d%%, smierc %d%%)" % (round(win * 100), round(death * 100)))
+                log("    combat: running for the way off the map (win %d%%, death %d%%)" % (round(win * 100), round(death * 100)))
                 done.append("the odds were bad (win %d%%, death %d%%): running for the way off the map" % (round(win * 100), round(death * 100)))
 
         if _fight["flee"] and steps_left > 0 and not cornered:
@@ -594,7 +594,7 @@ def play_turn(bridge, cfg, log):
                     if _fight["dropped"] >= 2 and not _fight["flee"]:
                         _fight["flee"] = True
                         _fight["good_turns"] = -10 ** 6  # never turn back in this one
-                        log("    walka: gra nie wykonuje atakow - ucieczka do wyjscia z mapy")
+                        log("    combat: the game does not carry out the attacks - running for the way off the map")
                         done.append("the game does not carry out the attacks: running for the way off the map")
                         continue
                 act("end_turn")

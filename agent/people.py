@@ -163,7 +163,7 @@ class People:
             # Whoever fights the character is no friend any more.
             for friend in [friend for friend in self.friends if friend["name"] == name and friend.get("map") == then["map"] and friend.get("kind") != "companion"]:
                 self.friends.remove(friend)
-            self.log("WROG: %s%s (%s) - od teraz atakuje na widok" % (name, " x%d" % count if count > 1 else "", then["where"]))
+            self.log("ENEMY: %s%s (%s) - attacks on sight from now on" % (name, " x%d" % count if count > 1 else "", then["where"]))
             self.record({"type": "enemy", "step": self.state["step"], "name": name, "team": team, "count": count, "place": then["place"], "where": then["where"]})
 
     def _strike_off_the_dead(self, obs):
@@ -176,7 +176,7 @@ class People:
                 entry["count"] = alive
             else:
                 self.enemies.remove(entry)
-                self.log("WROG POKONANY: %s (%s) - nikt z nich nie zyje, skreslony z listy" % (entry["name"], entry["where"]))
+                self.log("ENEMY BEATEN: %s (%s) - none of them is alive, crossed off the list" % (entry["name"], entry["where"]))
                 self.record({"type": "enemy_gone", "step": self.state["step"], "name": entry["name"], "place": here})
 
     def enemies_here(self, obs):
@@ -221,7 +221,7 @@ class People:
             entry.update({"name": name, "kind": kind, "step": self.state["step"], "why": []})
             self.friends.append(entry)
             del self.friends[:-60]
-            self.log("PRZYJACIEL: %s (%s) - %s" % (name, spot["where"], why))
+            self.log("FRIEND: %s (%s) - %s" % (name, spot["where"], why))
             self.record({"type": "friend", "step": self.state["step"], "name": name, "kind": kind, "place": spot["place"], "where": spot["where"], "why": why})
         if kind == "companion":
             entry["kind"] = "companion"
@@ -263,7 +263,7 @@ class People:
                     entry["seen"] = [where, self.state["step"]]
                 elif entry["name"] in lying and entry["name"] not in standing:
                     if entry.get("status") != "dead":
-                        self.log("PRZYJACIEL NIE ZYJE: %s (%s)" % (entry["name"], where))
+                        self.log("FRIEND IS DEAD: %s (%s)" % (entry["name"], where))
                         self.record({"type": "friend_dead", "step": self.state["step"], "name": entry["name"], "where": where})
                         entry["seen"] = [where, self.state["step"]]
                     entry["status"] = "dead"
@@ -277,14 +277,14 @@ class People:
     def forget_after(self, step):
         """An older save was loaded: what happened after it did not happen."""
         book = self.state["people"]
-        for kind, word in (("friends", "przyjaciol"), ("enemies", "wrogow")):
+        for kind, word in (("friends", "friends"), ("enemies", "enemies")):
             gone = [entry for entry in book[kind] if entry["step"] > step and not entry.get("sticky")]
             for entry in gone:
                 book[kind].remove(entry)
                 if kind == "enemies":
                     book["dropped"] = (book["dropped"] + [[entry["place"], entry["name"]]])[-40:]
             if gone:
-                self.log("LISTA OSOB: wczytano zapis z kroku %d - skreslam %s: %s" % (step, word, ", ".join(entry["name"] for entry in gone)))
+                self.log("LIST OF PEOPLE: the save of step %d was loaded - crossing off %s: %s" % (step, word, ", ".join(entry["name"] for entry in gone)))
         for entry in book["friends"]:
             entry["why"] = [reason for reason in entry.get("why", []) if reason[1] <= step]
             # What was seen of a companion after the save is not known any more.

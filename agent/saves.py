@@ -101,7 +101,7 @@ class Saves:
         saves = [old for old in self.state["saves"] if old["slot"] != slot]
         self.state["saves"] = ([entry] + saves)[:max(len(self.slots), 1)]
         self.state["saved"] = True
-        self.log("ZAPIS GRY (slot %d): %s" % (slot + 1, why))
+        self.log("GAME SAVED (slot %d): %s" % (slot + 1, why))
         self.record({"type": "save", "step": self.state["step"], "slot": slot, "why": why, "where": entry["where"]})
         return True, "game saved (%s)" % why
 
@@ -170,7 +170,7 @@ class Saves:
         answer = self.bridge.call("load", slot=entry["slot"])
         if not answer.get("ok"):
             return False, "FAILED: could not load: %s" % answer.get("error", "?")
-        self.log("WCZYTANIE GRY (slot %d): zapis z kroku %d, %s" % (entry["slot"] + 1, entry["step"], entry.get("where", "?")))
+        self.log("GAME LOADED (slot %d): the save of step %d, %s" % (entry["slot"] + 1, entry["step"], entry.get("where", "?")))
         self.record({"type": "load", "step": self.state["step"], "slot": entry["slot"], "back": back, "saved_at_step": entry["step"]})
         if self.after_load is not None:
             self.after_load(entry)

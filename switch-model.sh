@@ -1,8 +1,8 @@
 #!/bin/sh
-# Pokazuje i zmienia, ktory model gra ktora role - takze w trakcie rozgrywki.
-#   ./switch-model.sh                     kto gra i jakie sa modele
-#   ./switch-model.sh strateg deepseek    zmiana stratega
-#   ./switch-model.sh postac kimi:high    zmiana postaci (z poziomem myslenia)
-#   ./switch-model.sh zamien              zamiana rol
+# Shows and changes which model plays which role - also while a game is running.
+#   ./switch-model.sh                         who plays, and the models to choose from
+#   ./switch-model.sh strategist deepseek     another strategist
+#   ./switch-model.sh pilot kimi:high         another pilot (with its reasoning effort)
+#   ./switch-model.sh swap                    the two swap places
 cd "$(dirname "$0")"
 exec python3 agent/switch.py "$@"

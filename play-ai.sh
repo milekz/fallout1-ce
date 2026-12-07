@@ -1,10 +1,10 @@
 #!/bin/sh
-# Dwa modele graja w Fallouta: strateg (GLM) doradza, postac (Kimi) wykonuje.
-# Przyklady:
-#   ./play-ai.sh                     graj bez limitu
-#   ./play-ai.sh --steps 50          zatrzymaj po 50 decyzjach
-#   ./play-ai.sh --screenshots both  pokaz modelom takze obraz ekranu
-#   ./play-ai.sh --resume agent/runs/<katalog>   kontynuuj wczesniejsza gre
+# Two language models play Fallout: the strategist advises, the pilot acts.
+# Examples:
+#   ./play-ai.sh                     play with no limit
+#   ./play-ai.sh --steps 50          stop after 50 decisions
+#   ./play-ai.sh --screenshots both  show the models the picture of the screen too
+#   ./play-ai.sh --resume agent/runs/<folder>    go on with an earlier game
 set -e
 cd "$(dirname "$0")"
 exec python3 agent/play.py "$@"

@@ -36,25 +36,25 @@ def main(argv):
     words = [word.lower() for word in argv]
     if len(words) == 2 and words[0] in ("advice", "rady", "podpowiedzi") and words[1] in ON_OFF:
         leave_note({"advice": ON_OFF[words[1]]})
-        print("Zapisane: podpowiedzi stratega dla czlowieka %s." % ("wlaczone" if ON_OFF[words[1]] else "wylaczone"))
+        print("Saved: the strategist's advice for the person is %s." % ("on" if ON_OFF[words[1]] else "off"))
         return 0
     if len(words) == 2 and words[0] in ("hud", "panel") and words[1] in ON_OFF:
         leave_note({"hud": ON_OFF[words[1]]})
-        print("Zapisane: panel obok obrazu gry %s." % ("wlaczony" if ON_OFF[words[1]] else "wylaczony"))
+        print("Saved: the panel beside the game picture is %s." % ("on" if ON_OFF[words[1]] else "off"))
         return 0
     if len(words) == 2 and words[0] in ("hud", "panel") and words[1] in ("+", "-", "plus", "minus"):
         bigger = words[1] in ("+", "plus")
         leave_note({"hud_size": 1 if bigger else -1})
-        print("Zapisane: %s litery w panelu." % ("wieksze" if bigger else "mniejsze"))
+        print("Saved: %s letters in the panel." % ("bigger" if bigger else "smaller"))
         return 0
     who = WORDS.get(words[0]) if len(words) == 1 else None
     if who is None:
-        print("Uzycie: control.sh human  (sterujesz Ty)  |  control.sh llm  (steruja modele)  |  control.sh advice on|off  (podpowiedzi stratega, gdy grasz)")
-        print("        control.sh hud on|off  (panel obok obrazu gry)  |  control.sh hud + albo -  (wielkosc liter)")
-        print("Od reki dzialaja tez klawisze w oknie gry: F9 przejecie gry, F8 panel, F11 wielkosc liter.")
+        print("Usage: control.sh human  (you play)  |  control.sh llm  (the models play)  |  control.sh advice on|off  (the strategist's advice while you play)")
+        print("       control.sh hud on|off  (the panel beside the game picture)  |  control.sh hud + or -  (letter size)")
+        print("The keys in the game window do the same at once: F9 takes the game over, F8 the panel, F11 the letter size.")
         return 0 if not argv else 1
     leave_note({"who": who})
-    print("Zapisane: %s. Dzialajaca rozgrywka przelaczy sie za chwile." % ("steruje czlowiek" if who == "human" else "steruja modele"))
+    print("Saved: %s. A running game switches in a moment." % ("a person plays" if who == "human" else "the models play"))
     return 0
 
 

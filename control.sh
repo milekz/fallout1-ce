@@ -1,6 +1,6 @@
 #!/bin/sh
-# Oddaje dzialajaca gre czlowiekowi albo z powrotem modelom (to samo robi F9 w oknie gry).
-#   ./control.sh human    sterujesz Ty, modele czekaja
-#   ./control.sh llm      steruja znowu modele
+# Hands the running game to a person, or back to the models (F9 in the game window does the same).
+#   ./control.sh human    you play, the models wait
+#   ./control.sh llm      the models play again
 cd "$(dirname "$0")"
 exec python3 agent/control.py "$@"

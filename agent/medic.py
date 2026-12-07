@@ -37,7 +37,7 @@ def care(bridge, obs, cfg, state, log):
     try:
         _care(bridge, obs, cfg, state, log, done)
     except _Gone:
-        log("    leki: przerwane - postaci nie ma juz na mapie (smierc albo zmiana ekranu)")
+        log("    healing: broken off - the character is no longer on the map (death or another screen)")
     return done
 
 
@@ -55,7 +55,7 @@ def _care(bridge, obs, cfg, state, log, done):
         answer = bridge.call(cmd, **args)
         said = "; ".join(answer.get("messages") or [])
         text = cmd + " " + " ".join("%s=%s" % pair for pair in sorted(args.items()))
-        log("    leki: %s%s%s" % (text, " -> " + said if said else "", "" if answer.get("ok") else " (nieudane: %s)" % answer.get("error")))
+        log("    healing: %s%s%s" % (text, " -> " + said if said else "", "" if answer.get("ok") else " (failed: %s)" % answer.get("error")))
         return answer
 
     def fresh():
@@ -179,7 +179,7 @@ def study(bridge, obs, cfg, log):
                 return done
             gained = after["player"]["skills"].get(skill, level) - level
             said = "; ".join(answer.get("messages") or [])
-            log("    ksiazki: use_item item=%d%s%s" % (item["pid"], " -> " + said if said else "", "" if answer.get("ok") else " (nieudane: %s)" % answer.get("error")))
+            log("    books: use_item item=%d%s%s" % (item["pid"], " -> " + said if said else "", "" if answer.get("ok") else " (failed: %s)" % answer.get("error")))
             player = after["player"]
             if not answer.get("ok") or gained <= 0:
                 break

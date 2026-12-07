@@ -94,7 +94,7 @@ Rules:
 
 
 # What the game window shows about the two models, in the language of the
-# game ("language" in the configuration). The log stays as it is.
+# game ("language" in the configuration). The log is always in English.
 WORDS = {
     "English": {
         "strategist": "STRATEGIST", "pilot": "PILOT", "escalation": "STRONGER MODEL", "person": "a person", "step": "step", "plan": "Plan:",
@@ -195,7 +195,7 @@ class Run:
         key_path = os.path.join(HERE, ".verda-key")
         api_key = os.environ.get("VERDA_INFERENCE_API_KEY") or (open(key_path).read().strip() if os.path.exists(key_path) else "")
         if not api_key:
-            raise SystemExit("Brak klucza API: ustaw VERDA_INFERENCE_API_KEY albo zapisz klucz w agent/.verda-key")
+            raise SystemExit("No API key: set VERDA_INFERENCE_API_KEY or put the key in agent/.verda-key")
 
         # Who plays which role is kept in a small file next to the code, so
         # that it can be changed while a game is running (see switch.py).
@@ -304,10 +304,10 @@ class Run:
         every = 60 if waited < 600 else 600
         if self.wait_logged is None or waited < self.wait_logged or waited - self.wait_logged >= every:
             self.wait_logged = waited
-            self.log("CZEKAM NA MODEL %s (juz %.0f s): %s" % (model.model, waited, str(error)[:160]), "red")
+            self.log("WAITING FOR MODEL %s (%.0f s so far): %s" % (model.model, waited, str(error)[:160]), "red")
             self.panel(status=self.status_text(self.words("waits") % waited))
             if waited >= 60:
-                self.log("  gra stoi w miejscu; mozna przelaczyc model: %s" % os.path.join(ROOT, "switch-model.sh"), "dim")
+                self.log("  the game stands still; the model can be switched: %s" % os.path.join(ROOT, "switch-model.sh"), "dim")
         self.check_models()
         return self.pool.get(model.role) is not model
 
@@ -330,9 +330,9 @@ class Run:
         """Picks up a change of models made while the game is running."""
         notes = self.pool.refresh()
         for note in notes:
-            self.log("ZMIANA MODELU: " + note, "magenta")
+            self.log("MODEL CHANGE: " + note, "magenta")
         if notes:
-            self.log("  teraz graja: " + self.pool.describe(), "magenta")
+            self.log("  now playing: " + self.pool.describe(), "magenta")
             self.journal.record({"type": "models", "step": self.state["step"], "changes": notes, "roles": dict(self.pool.roles)})
             self.panel(**self.panel_titles())
 
@@ -395,10 +395,10 @@ class Run:
         answer = self.panel(enabled=self.hud_state["enabled"], size=self.hud_state["size"], percent=self.hud_state["percent"],
                             strategist=self.advice_text(), pilot="", status=self.status_text(), **self.panel_titles())
         if self.hud_state["enabled"]:
-            self.log("Panel obok obrazu gry: wlaczony (%s px, litery %d). W oknie gry: F8 wlacza/wylacza, F11 albo przyciski [-] [+] zmieniaja litery." % (
+            self.log("Panel beside the game picture: on (%s px, letter size %d). In the game window: F8 switches it on and off, F11 or the buttons [-] [+] change the letter size." % (
                 answer.get("width", "?"), self.hud_state["size"]), "dim")
         else:
-            self.log("Panel obok obrazu gry: wylaczony (F8 w oknie gry albo: %s hud on)" % os.path.join(ROOT, "control.sh"), "dim")
+            self.log("Panel beside the game picture: off (F8 in the game window, or: %s hud on)" % os.path.join(ROOT, "control.sh"), "dim")
 
     def hud_changed(self, event):
         """The person changed the panel in the game window: remember it."""
@@ -412,7 +412,7 @@ class Run:
                 stream.write("\n")
         except OSError:
             pass
-        self.log("PANEL: %s, litery %d" % ("wlaczony" if fresh["enabled"] else "wylaczony", fresh["size"]), "dim")
+        self.log("PANEL: %s, letter size %d" % ("on" if fresh["enabled"] else "off", fresh["size"]), "dim")
 
     # ----- output
 
@@ -424,11 +424,10 @@ class Run:
 
     def cost_line(self):
         parts = []
-        labels = {"strategist": "strateg", "pilot": "postac", "escalation": "eskalacja"}
         order = {"strategist": 0, "pilot": 1, "escalation": 2}
         for key, usage in sorted(self.pool.usage().items(), key=lambda pair: (order.get(pair[0].split("/")[0], 3), pair[0])):
-            parts.append("%s %s: %d wywolan, %dk+%dk tok, $%.3f" % (labels.get(key.split("/")[0], key), usage["model"], usage["calls"], usage["tokens_in"] // 1000, usage["tokens_out"] // 1000, usage["usd"]))
-        return " | ".join(parts) or "brak wywolan"
+            parts.append("%s %s: %d calls, %dk+%dk tok, $%.3f" % (key.split("/")[0], usage["model"], usage["calls"], usage["tokens_in"] // 1000, usage["tokens_out"] // 1000, usage["usd"]))
+        return " | ".join(parts) or "no calls"
 
     def save_state(self):
         self.state["usage"] = self.pool.usage()
@@ -446,24 +445,24 @@ class Run:
     def start_game(self):
         if not self.args.attach:
             self.process = bridge_module.launch_game(ROOT, self.args.port, os.path.join(self.run_dir, "game.log"))
-        self.log("LOG NA ZYWO (pelna sciezka): %s" % self.live_log, "bold")
+        self.log("LIVE LOG (full path): %s" % self.live_log, "bold")
         if self.latest_link:
-            self.log("Stala sciezka do najnowszego logu: %s" % self.latest_link, "bold")
+            self.log("Fixed path to the newest log: %s" % self.latest_link, "bold")
         self.bridge.connect(90)
-        self.log("Polaczono z gra (port %d). Katalog rozgrywki: %s" % (self.args.port, self.run_dir), "dim")
-        self.log("MODELE: " + self.pool.describe(), "bold")
-        self.log("PAMIEC MIEDZY ROZGRYWKAMI: %s (%d wnioskow, %d znanych stworzen)" % (
-            "wlaczona" if self.shared_memory else "wylaczona - ta gra uczy sie od zera", len(self.lessons.items), len(self.bestiary.data)), "bold")
-        self.log("Zmiana modelu w trakcie gry: %s  (np. strateg deepseek)" % os.path.join(ROOT, "switch-model.sh"), "dim")
-        self.log("Przejecie sterowania przez czlowieka: klawisz F9 w oknie gry (drugi raz F9 oddaje gre modelom)", "dim")
-        self.log("JEZYK GRY (teksty modeli i panel w oknie gry): %s" % self.language, "dim")
+        self.log("Connected to the game (port %d). Run folder: %s" % (self.args.port, self.run_dir), "dim")
+        self.log("MODELS: " + self.pool.describe(), "bold")
+        self.log("MEMORY BETWEEN GAMES: %s (%d lessons, %d known creatures)" % (
+            "on" if self.shared_memory else "off - this game learns from scratch", len(self.lessons.items), len(self.bestiary.data)), "bold")
+        self.log("Changing a model during the game: %s  (e.g. strategist deepseek)" % os.path.join(ROOT, "switch-model.sh"), "dim")
+        self.log("Taking the game over yourself: the F9 key in the game window (F9 again gives the game back to the models)", "dim")
+        self.log("LANGUAGE (the models' texts and the panel in the game window): %s" % self.language, "dim")
         self.hud_start()
         perks = (self.cfg.get("perk_plan") or [])
         if perks:
             self.bridge.call("perk_plan", names=",".join(perks))
         if self.args.resume and self.saves.newest():
             ok, text = self.saves.load(0)
-            self.log("Wczytuje zapis z poprzedniego uruchomienia: %s" % ("ok" if ok else text), "dim")
+            self.log("Loading the save of the previous run: %s" % ("ok" if ok else text), "dim")
 
     def observe(self):
         obs = self.bridge.observe()
@@ -820,7 +819,7 @@ class Run:
         model that is called in when the game is stuck. Returns True when
         there is new advice."""
         self.check_models()
-        name = "ESKALACJA" if role == "escalation" else "STRATEG"
+        name = "ESCALATION" if role == "escalation" else "STRATEGIST"
         system = STRATEGIST_SYSTEM.replace("LANGUAGE", self.language)
         user = (self.context_text(obs, for_pilot=False, history=25 if role == "escalation" else None) + "\n\nWhy you are asked now: " + reason
                 + "\n\nAnswer with the JSON object only; write its texts in %s." % self.language)
@@ -834,13 +833,13 @@ class Run:
         if not advice:
             # Thinking can eat the whole answer budget and leave nothing. Ask
             # once more, briefly; failing that, the previous advice stands.
-            self.log("%s (%s, %.1fs): pusta odpowiedz (zakonczenie: %s, %d tokenow) - pytam ponownie" % (
+            self.log("%s (%s, %.1fs): empty answer (finish: %s, %d tokens) - asking again" % (
                 name, model, reply.seconds, reply.finish, reply.tokens_out), "cyan")
             reply = self.ask(role, system, user + "\nBe brief: decide quickly and keep every text short.", json_mode=True, **limits)
             data = llm.extract_json(reply.text) or {}
             advice = str(data.get("advice") or reply.text.strip()[:600] or "").strip()
         if not advice:
-            self.log("%s: znowu brak odpowiedzi - zostaje poprzednia rada" % name, "cyan")
+            self.log("%s: no answer again - the previous advice stands" % name, "cyan")
             self.journal.record({"type": "strategist", "step": self.state["step"], "role": role, "model": model, "reason": reason, "failed": True, "advice": self.state["advice"],
                                  "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out, "seconds": round(reply.seconds, 2)})
             return False
@@ -857,16 +856,16 @@ class Run:
         self.panel(strategist=self.advice_text(), **self.panel_titles(human=for_human))
 
         if for_human:
-            self.log("STRATEG DLA CZLOWIEKA (%s, %.1fs)" % (model, reply.seconds), "cyan")
+            self.log("STRATEGIST FOR THE PERSON (%s, %.1fs)" % (model, reply.seconds), "cyan")
         elif role == "escalation":
-            self.log("ESKALACJA - MOCNIEJSZY MODEL (%s, %.1fs)" % (model, reply.seconds), "magenta")
+            self.log("ESCALATION - STRONGER MODEL (%s, %.1fs)" % (model, reply.seconds), "magenta")
         else:
-            self.log("STRATEG (%s, %.1fs) [%s]" % (model, reply.seconds, reason), "cyan")
+            self.log("STRATEGIST (%s, %.1fs) [%s]" % (model, reply.seconds, reason), "cyan")
         if data.get("assessment"):
-            self.log("  ocena: " + str(data["assessment"]))
-        self.log("  rada:  " + advice)
+            self.log("  assessment: " + str(data["assessment"]))
+        self.log("  advice: " + advice)
         for line in self.state["plan"]:
-            self.log("  plan:  - " + line, "dim")
+            self.log("  plan: - " + line, "dim")
         self.learn(data.get("lessons"), obs)
         self.journal.record({"type": "strategist", "step": self.state["step"], "role": role, "model": model, "reason": reason, "assessment": data.get("assessment"), "advice": advice,
                              "plan": self.state["plan"], "notes": self.state["notes"], "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out, "seconds": round(reply.seconds, 2)})
@@ -903,7 +902,7 @@ class Run:
     def escalate(self, obs, idle):
         """One question to the stronger model about how to get moving again."""
         if getattr(self, "stuck_kind", "idle") == "barren":
-            self.log("UTKNIECIE: %d decyzji bez doswiadczenia, zadania ani nowego miejsca - pytam mocniejszy model o sam plan (%s)" % (
+            self.log("STUCK: %d decisions without experience, a quest or a new place - asking the stronger model for a plan only (%s)" % (
                 idle, self.pool.roles.get("escalation")), "magenta")
             reason = ("THE TEAM IS BUSY BUT GOING NOWHERE: %d actions without any experience, any quest taken or finished, or any new place. It walks, talks and "
                       "looks into shops, and has nothing to show for it. You are a stronger model called in to judge the PLAN, not the next step. "
@@ -916,13 +915,13 @@ class Run:
             try:
                 answered = self.ask_strategist(obs, reason, role="escalation")
             except llm.ModelError as exc:
-                self.log("ESKALACJA: brak odpowiedzi (%s) - gra toczy sie dalej ze zwyklym strategiem" % str(exc)[:160], "red")
+                self.log("ESCALATION: no answer (%s) - the game goes on with the usual strategist" % str(exc)[:160], "red")
                 return False
             if answered:
                 self.state["escalation"] = {"step": self.state["step"], "advice": self.state["advice"], "model": self.pool.get("escalation").model}
                 self.journal.record({"type": "escalation", "kind": "barren", "step": self.state["step"], "idle": idle, "model": self.pool.get("escalation").model, "advice": self.state["advice"]})
             return answered
-        self.log("UTKNIECIE: %d decyzji bez postepu - pytam mocniejszy model (%s)" % (idle, self.pool.roles.get("escalation")), "magenta")
+        self.log("STUCK: %d decisions without progress - asking the stronger model (%s)" % (idle, self.pool.roles.get("escalation")), "magenta")
         reason = ("THE TEAM IS STUCK: %d actions in a row have brought no progress (no experience, no quest change, no new place, no new item, "
                   "no new line of a conversation). You are a stronger model called in for one piece of advice, because the usual strategist "
                   "could not get out of this. Read RECENT ACTIONS, name the real obstacle in the assessment, and give a DIFFERENT approach from "
@@ -932,7 +931,7 @@ class Run:
         try:
             answered = self.ask_strategist(obs, reason, role="escalation")
         except llm.ModelError as exc:
-            self.log("ESKALACJA: brak odpowiedzi (%s) - gra toczy sie dalej ze zwyklym strategiem" % str(exc)[:160], "red")
+            self.log("ESCALATION: no answer (%s) - the game goes on with the usual strategist" % str(exc)[:160], "red")
             return False
         if answered:
             self.state["escalation"] = {"step": self.state["step"], "advice": self.state["advice"], "model": self.pool.get("escalation").model}
@@ -951,7 +950,7 @@ class Run:
             return
         if isinstance(note.get("advice"), bool):
             self.state["human_advice"] = note["advice"]
-            self.log("PODPOWIEDZI STRATEGA DLA CZLOWIEKA: %s" % ("wlaczone" if note["advice"] else "wylaczone"), "bold")
+            self.log("STRATEGIST'S ADVICE FOR THE PERSON: %s" % ("on" if note["advice"] else "off"), "bold")
         if isinstance(note.get("hud"), bool) or isinstance(note.get("hud_size"), int):
             fields = {}
             if isinstance(note.get("hud"), bool):
@@ -971,7 +970,7 @@ class Run:
         if not self.bridge.call("ping").get("human"):
             return False
         started = time.time()
-        self.log("\nSTERUJE CZLOWIEK - modele czekaja. Sterowanie oddaje F9 w oknie gry albo: %s llm" % os.path.join(ROOT, "control.sh"), "bold")
+        self.log("\nA PERSON IS PLAYING - the models wait. F9 in the game window gives the game back, or: %s llm" % os.path.join(ROOT, "control.sh"), "bold")
         self.journal.record({"type": "control", "step": self.state["step"], "human": True})
         self.pilot_show([self.words("human")])
         self.panel(status=self.status_text(), **self.panel_titles(human=True))
@@ -1002,7 +1001,7 @@ class Run:
                 self.coach(obs)
                 asked_at = time.time()
         minutes = (time.time() - started) / 60.0
-        self.log("STEROWANIE WRACA DO MODELI (czlowiek gral %.1f min)" % minutes, "bold")
+        self.log("THE MODELS PLAY AGAIN (the person played for %.1f min)" % minutes, "bold")
         self.pilot_show([])
         self.panel(**self.panel_titles())
         self.journal.record({"type": "control", "step": self.state["step"], "human": False, "minutes": round(minutes, 1)})
@@ -1026,7 +1025,7 @@ class Run:
         try:
             self.ask_strategist(obs, reason, for_human=True)
         except llm.ModelError as exc:
-            self.log("STRATEG DLA CZLOWIEKA: brak odpowiedzi (%s)" % str(exc)[:120], "red")
+            self.log("STRATEGIST FOR THE PERSON: no answer (%s)" % str(exc)[:120], "red")
 
     def learn(self, texts, obs):
         """Keeps the strategist's conclusions for later fights and games."""
@@ -1048,7 +1047,7 @@ class Run:
         enemies = [topic for topic in (self.fight_report_topics or []) if topic != "fight"]
         fresh = self.lessons.add(texts[:3], topics, os.path.basename(self.run_dir), time.strftime("%Y-%m-%d"), creatures=enemies)
         for text in fresh:
-            self.log("WNIOSEK NA PRZYSZLOSC: " + text, "magenta")
+            self.log("LESSON FOR LATER: " + text, "magenta")
         if fresh:
             self.journal.record({"type": "lessons", "step": self.state["step"], "lessons": fresh, "topics": sorted(set(t for t in topics if t))})
         self.fight_report_topics = None
@@ -1181,7 +1180,7 @@ class Run:
                 spent.append("%s +%d (now %d%%)" % (skill, answer["spent"], answer["level"]))
         if spent:
             text = "Level %d: skill points spent by the development plan: %s" % (player["level"], ", ".join(spent))
-            self.log("AWANS: " + text, "magenta")
+            self.log("LEVEL-UP: " + text, "magenta")
             self.state["history"].append({"step": self.state["step"], "mode": obs["mode"], "action": "(code) level-up plan", "result": text, "effects": []})
             self.journal.record({"type": "level_up", "step": self.state["step"], "spent": spent})
 
@@ -1266,7 +1265,7 @@ class Run:
                 reply = (obs.get("dialog") or {}).get("reply", "") if obs["mode"] == "dialog" else "(conversation ended)"
                 self.dialogs.record(dialog, option, effects, reply)
             if entry["effects"]:
-                self.log("  skutki: " + "; ".join(entry["effects"]), "green")
+                self.log("  effects: " + "; ".join(entry["effects"]), "green")
                 self.pilot_show(more="+ " + "; ".join(entry["effects"][:6])[:400])
             # Doing the very same thing again with nothing to show for it is a
             # failure too, even when the game accepted the action.
@@ -1276,7 +1275,7 @@ class Run:
                 self.state["fail_key"] = entry["action"]
                 warn_after = int(self.cfg["loop_guard"]["warn_after"])
                 if self.state["fail_count"] > warn_after:
-                    self.stop_reason = "bezpiecznik zapetlenia: %d razy ta sama akcja bez zadnego skutku (%s)" % (self.state["fail_count"], entry["action"])
+                    self.stop_reason = "loop guard: %d times the same action with no effect at all (%s)" % (self.state["fail_count"], entry["action"])
             self.journal.record({"type": "result", "step": entry["step"], "action": entry["action"], "ok": entry["ok"], "result": entry["result"],
                                  "effects": entry["effects"], "messages": messages})
             self.pending = None
@@ -1310,7 +1309,7 @@ class Run:
             self.state.setdefault("after_hours", {})[key] = {"name": name, "hour": render.clock(hour), "step": self.state["step"]}
             entry["result"] += " %s is not to be had at this hour (it is %s%s). That is no refusal for good: come back by day; shops keep daytime hours." % (
                 name, render.clock(hour), "; they said: " + said[0][:120] if said else "")
-            self.log("  (%s: zla pora, %s - to nie odmowa na stale, wroc w dzien)" % (name, render.clock(hour)), "dim")
+            self.log("  (%s: the wrong hour, %s - no refusal for good, come back by day)" % (name, render.clock(hour)), "dim")
             return
         silent = self.state.setdefault("silent", {})
         silent[key] = silent.get(key, 0) + 1
@@ -1318,7 +1317,7 @@ class Run:
             if key not in self.state["talked"]:
                 self.state["talked"] = (self.state["talked"] + [key])[-600:]
             entry["result"] += " %s has now refused twice by day: they have nothing to say and nothing to sell. Cross them off." % name
-            self.log("  (%s: druga odmowa w dzien - skreslony z listy osob do rozmowy)" % name, "dim")
+            self.log("  (%s: a second refusal by day - crossed off the list of people to talk to)" % name, "dim")
 
     def strategy_reason(self, obs, effects):
         if self.need_strategy:
@@ -1402,7 +1401,7 @@ class Run:
         if key in self.state["owned"]:
             return
         self.state["owned"] = (self.state["owned"] + [key])[-300:]
-        self.log("  (#%d %s ma wlasciciela - skreslone, kolejne proby beda odrzucane)" % (thing["id"], thing["name"]), "dim")
+        self.log("  (#%d %s has an owner - crossed off, further tries will be refused)" % (thing["id"], thing["name"]), "dim")
         self.journal.record({"type": "owned", "step": self.state["step"], "thing": thing.get("name"), "said": text[:200]})
 
     def note_death(self, obs):
@@ -1416,10 +1415,10 @@ class Run:
         report = self.death_report(obs, name, here)
         self.journal.record({"type": "death", "step": self.state["step"], "place": place, "count_here": len(here), "report": report})
         stop = limit > 0 and len(here) >= limit
-        self.log("\nSMIERC POSTACI: %d. raz w miejscu %s (%s). Raport: %s" % (len(here), name, place, report or "(nie zapisano)"), "red")
+        self.log("\nTHE CHARACTER DIED: death number %d at %s (%s). Report: %s" % (len(here), name, place, report or "(not written)"), "red")
         if stop:
-            self.log("  to juz %d smierci w tym samym miejscu - gra zatrzymana do analizy" % len(here), "red")
-            self.stop_reason = "%d smierci w tym samym miejscu (%s) - zatrzymano do analizy; wznowienie wczyta ostatni zapis" % (len(here), name)
+            self.log("  that makes %d deaths in the same place - the game is stopped for analysis" % len(here), "red")
+            self.stop_reason = "%d deaths in the same place (%s) - stopped for analysis; a resume loads the latest save" % (len(here), name)
         return stop
 
     def death_report(self, obs, place_name="?", deaths_here=()):
@@ -1465,7 +1464,7 @@ class Run:
         if not done:
             return obs
         text = "; ".join(done)
-        self.log("NAWYKI (%s): %s" % (what, text), "green")
+        self.log("HABITS (%s): %s" % (what, text), "green")
         self.state["history"].append({"step": self.state["step"], "mode": "map", "action": "(code) %s" % what, "result": text[:500], "effects": [], "ok": True})
         self.state["history"] = self.state["history"][-90:]
         self.journal.record({"type": "habits", "step": self.state["step"], "what": what, "done": done})
@@ -1499,18 +1498,18 @@ class Run:
             combat.new_fight()
             names = self.fight_started(obs)
             self.bestiary.record_fight(names)
-            self.log("WALKA: zaczyna sie (%s)" % (", ".join(sorted(set(names))) or "?"), "red")
+            self.log("COMBAT: starts (%s)" % (", ".join(sorted(set(names))) or "?"), "red")
         if fighting:
             self.fight_seen(obs)
         if not fighting and self.was_fighting:
-            self.log("WALKA: koniec, HP %d/%d" % (obs["player"]["hp"], obs["player"]["max_hp"]) if obs.get("in_game") else "WALKA: koniec", "red")
+            self.log("COMBAT: over, HP %d/%d" % (obs["player"]["hp"], obs["player"]["max_hp"]) if obs.get("in_game") else "COMBAT: over", "red")
             # Those who attacked and were left alive behind are enemies now.
             self.people.fight_over(obs, died=not obs.get("in_game"), fled=bool(combat._fight.get("flee")), asked=bool(combat._fight.get("asked_for")))
             # The strategist is asked only about fights that cost something.
             if self.fight_ended(obs, effects):
                 self.need_strategy = "combat is over: draw conclusions"
             else:
-                self.log("  (walka bez strat - strateg nie jest pytany)", "dim")
+                self.log("  (a fight without losses - the strategist is not asked)", "dim")
             # What a player does next without thinking: weapon, bodies.
             obs = self.housekeeping(obs, "after the fight", habits.after_fight(
                 self.bridge, obs, self.cfg, self.search_body, lambda text: self.log(text, "green")))
@@ -1521,7 +1520,7 @@ class Run:
             cared = medic.care(self.bridge, obs, self.cfg, self.state.setdefault("medic", {}), lambda text: self.log(text, "green"))
             if cared:
                 text = "; ".join(cared)
-                self.log("LEKI: " + text, "green")
+                self.log("HEALING: " + text, "green")
                 self.state["history"].append({"step": self.state["step"], "mode": "map", "action": "(code) healing", "result": text[:500], "effects": [], "ok": True})
                 self.journal.record({"type": "medic", "step": self.state["step"], "done": cared})
                 self.pilot_show(["(%s) %s:" % (self.words("code"), self.words("healing"))] + cared)
@@ -1538,7 +1537,7 @@ class Run:
             read = medic.study(self.bridge, obs, self.cfg, lambda text: self.log(text, "green"))
             if read:
                 text = "; ".join(read)
-                self.log("KSIAZKI: " + text, "green")
+                self.log("BOOKS: " + text, "green")
                 self.state["history"].append({"step": self.state["step"], "mode": "map", "action": "(code) reading skill books", "result": text[:500], "effects": [], "ok": True})
                 self.journal.record({"type": "books", "step": self.state["step"], "read": read})
                 self.pilot_show(["(%s) %s" % (self.words("code"), line) for line in read])
@@ -1557,7 +1556,7 @@ class Run:
         if obs["mode"] == "character_select" and isinstance(design, dict) and not self.state.get("character_tried"):
             self.state["character_tried"] = True
             outcome = tools.create_character({"bridge": self.bridge, "obs": obs, "cfg": self.cfg}, design)
-            self.log("POSTAC Z KONFIGURACJI: " + outcome.text, "magenta")
+            self.log("CHARACTER FROM THE CONFIGURATION: " + outcome.text, "magenta")
             self.state["history"].append({"step": self.state["step"], "mode": "character_select", "action": "(code) character from the configuration",
                                           "result": outcome.text[:500], "effects": [], "ok": outcome.ok})
             self.journal.record({"type": "character", "step": self.state["step"], "ok": outcome.ok, "result": outcome.text})
@@ -1586,7 +1585,7 @@ class Run:
         if obs.get("in_game"):
             when = " | %s (%s) | HP %d/%d | %s %s" % (obs["map"].get("name", "?"), obs["map"]["file"], obs["player"]["hp"], obs["player"]["max_hp"],
                                                        obs["time"]["date"], render.clock(obs["time"]["hour"]))
-        self.log("\n== krok %d | ekran: %s%s" % (self.state["step"] + 1, obs["mode"], when), "bold")
+        self.log("\n== step %d | screen: %s%s" % (self.state["step"] + 1, obs["mode"], when), "bold")
 
         reason = self.strategy_reason(obs, effects)
         idle = self.stuck(obs)
@@ -1610,8 +1609,8 @@ class Run:
             if remaining > 0:
                 time.sleep(min(remaining, 10.0))
         action_text = "%s(%s)" % (call["name"], ", ".join("%s=%s" % (key, json.dumps(value, ensure_ascii=False)) for key, value in sorted(call["args"].items())))
-        self.log("POSTAC (%s, %.1fs): %s" % (self.pilot.model, reply.seconds, thought or "-"), "yellow")
-        self.log("  akcja: " + action_text, "yellow")
+        self.log("PILOT (%s, %.1fs): %s" % (self.pilot.model, reply.seconds, thought or "-"), "yellow")
+        self.log("  action: " + action_text, "yellow")
         self.pilot_show([thought, "> " + action_text])
         if obs.get("in_game") and not self.hud_state["enabled"]:
             self.bridge.call("note", text=ascii_only(self.words("note_pilot") + action_text)[:200])
@@ -1668,13 +1667,13 @@ class Run:
             if aimed is not None and any(phrase in outcome.text.lower() for phrase in HANDS_OFF):
                 self.hands_off(aimed[0], aimed[1], outcome.text)
                 outcome.text += " SOMEBODY SAID HANDS OFF: never touch #%d %s again - the next try makes them attack." % (aimed[1]["id"], aimed[1]["name"])
-        self.log("  wynik: " + outcome.text, None if outcome.ok else "red")
+        self.log("  result: " + outcome.text, None if outcome.ok else "red")
         self.pilot_show(more="= " + outcome.text[:400])
 
         if not outcome.ok and self.bridge.call("ping").get("human"):
             # The person took the game over in the middle of this step: it
             # is not the pilot's failure, and nothing is recorded for it.
-            self.log("  (decyzja przerwana: sterowanie przejal czlowiek)", "dim")
+            self.log("  (decision interrupted: a person took the game over)", "dim")
             self.prev_obs = obs
             return
 
@@ -1727,13 +1726,13 @@ class Run:
             self.state["fail_key"] = None
         warn_after = int(self.cfg["loop_guard"]["warn_after"])
         if self.state["fail_count"] == warn_after:
-            self.log("BEZPIECZNIK: ta sama akcja nie powiodla sie %d razy z rzedu - nastepna porazka konczy gre." % warn_after, "red")
+            self.log("LOOP GUARD: the same action has failed %d times in a row - the next failure ends the game." % warn_after, "red")
         elif self.state["fail_count"] > warn_after:
-            self.stop_reason = "bezpiecznik zapetlenia: %d nieudanych prob tej samej akcji (%s)" % (self.state["fail_count"], key)
+            self.stop_reason = "loop guard: %d failed tries of the same action (%s)" % (self.state["fail_count"], key)
 
         self.prev_obs = obs
         if self.state["step"] % 5 == 0:
-            self.log("  koszt: " + self.cost_line(), "dim")
+            self.log("  cost: " + self.cost_line(), "dim")
         self.save_state()
 
     # ----- main loop
@@ -1744,37 +1743,37 @@ class Run:
         try:
             while self.stop_reason is None:
                 if self.args.steps and self.state["step"] >= self.args.steps_until:
-                    self.stop_reason = "limit krokow (%d)" % self.args.steps
+                    self.stop_reason = "step limit (%d)" % self.args.steps
                     break
                 self.step()
         except KeyboardInterrupt:
-            self.stop_reason = "przerwane przez uzytkownika"
+            self.stop_reason = "stopped by the user"
         except llm.BudgetExceeded as exc:
-            self.stop_reason = "budzet: %s" % exc
+            self.stop_reason = "budget: %s" % exc
         except (llm.ModelError, bridge_module.BridgeError) as exc:
-            self.stop_reason = "blad: %s" % exc
+            self.stop_reason = "error: %s" % exc
         finally:
             self.finish()
 
     def finish(self):
-        self.log("\nKONIEC: %s" % self.stop_reason, "bold")
-        self.log("Koszt: " + self.cost_line())
+        self.log("\nEND: %s" % self.stop_reason, "bold")
+        self.log("Cost: " + self.cost_line())
         try:
             obs = self.bridge.observe(map=False)
             if obs.get("in_game") and obs["mode"] == "map" and not obs["combat"].get("active"):
                 ok, text = self.saves.write("end of the run", obs)
-                self.log("Zapis gry na koniec: %s" % ("ok" if ok else text), "dim")
+                self.log("Save at the end: %s" % ("ok" if ok else text), "dim")
         except Exception:
             pass
         try:
             if self.bridge.call("ping").get("human"):
                 self.args.keep_game = True
-                self.log("Gra zostaje otwarta, bo steruje czlowiek. Powrot modeli: %s --attach --resume %s" % (os.path.join(ROOT, "play-ai.sh"), self.run_dir), "bold")
+                self.log("The game stays open because a person is playing. To bring the models back: %s --attach --resume %s" % (os.path.join(ROOT, "play-ai.sh"), self.run_dir), "bold")
         except Exception:
             pass
         self.journal.record({"type": "end", "reason": self.stop_reason, "cost": self.pool.usage()})
         self.save_state()
-        self.log("Dziennik decyzji: %s" % os.path.join(self.run_dir, "decisions.log"))
+        self.log("Decision log: %s" % os.path.join(self.run_dir, "decisions.log"))
         self.bridge.close()
         if self.process is not None and not self.args.keep_game:
             self.process.terminate()

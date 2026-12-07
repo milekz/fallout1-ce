@@ -2,10 +2,10 @@
 """Shows and changes which model plays which role - also while a game is running.
 
     switch.py                         who plays what, and the models to choose from
-    switch.py strateg deepseek        the strategist becomes DeepSeek
-    switch.py postac kimi:high        the pilot becomes Kimi with reasoning effort "high"
-    switch.py strateg=glm postac=deepseek
-    switch.py zamien                  the two swap places
+    switch.py strategist deepseek     the strategist becomes DeepSeek
+    switch.py pilot kimi:high         the pilot becomes Kimi with reasoning effort "high"
+    switch.py strategist=glm pilot=deepseek
+    switch.py swap                    the two swap places
 
 A running game picks the change up before its next question to a model.
 The choice is kept in roles.json next to this file; the models themselves are
@@ -24,7 +24,6 @@ import llm  # noqa: E402
 ROLE_NAMES = {"strategist": "strategist", "strateg": "strategist", "s": "strategist",
               "pilot": "pilot", "postac": "pilot", "postać": "pilot", "p": "pilot",
               "escalation": "escalation", "eskalacja": "escalation", "ratunek": "escalation", "rescue": "escalation", "e": "escalation"}
-LABELS = {"strategist": "strateg", "pilot": "postac", "escalation": "eskalacja"}
 
 
 def read_json(path, default):
@@ -66,30 +65,30 @@ def resolve(catalog, wanted):
     if not matches:
         matches = [key for key in catalog if key.lower().startswith(lowered) or str(catalog[key].get("model", "")).lower().startswith(lowered)]
     if len(matches) != 1:
-        raise ValueError("nieznany model %r; do wyboru: %s" % (name, ", ".join(sorted(catalog))))
+        raise ValueError("unknown model %r; to choose from: %s" % (name, ", ".join(sorted(catalog))))
     if effort and effort not in llm.EFFORTS:
-        raise ValueError("nieznany poziom myslenia %r; do wyboru: %s" % (effort, ", ".join(llm.EFFORTS)))
+        raise ValueError("unknown reasoning effort %r; to choose from: %s" % (effort, ", ".join(llm.EFFORTS)))
     return matches[0] + (":" + effort if effort else "")
 
 
 def show(catalog, roles):
-    print("Kto gra:")
+    print("Who plays:")
     for role in llm.ALL_ROLES:
         if role not in roles:
             if role in llm.OPTIONAL_ROLES:
-                print("  %-9s (brak - gdy gra utknie, nikt mocniejszy nie zostanie zapytany)" % LABELS[role])
+                print("  %-10s (none - when the game is stuck, no stronger model is asked)" % role)
                 continue
         choice = roles.get(role, "?")
         name, effort = llm.split_choice(choice)
         settings = catalog.get(name, {})
         effort = effort or settings.get("reasoning_effort")
-        note = "  <- pytany raz, gdy gra utknie" if role == "escalation" else ""
-        print("  %-9s %s (%s%s)%s" % (LABELS[role], name, settings.get("model", "?"), ", myslenie: %s" % effort if effort else "", note))
-    print("Modele do wyboru:")
+        note = "  <- asked once when the game is stuck" if role == "escalation" else ""
+        print("  %-10s %s (%s%s)%s" % (role, name, settings.get("model", "?"), ", effort: %s" % effort if effort else "", note))
+    print("Models to choose from:")
     for name in sorted(catalog):
         settings = catalog[name]
         print("  %-10s %s%s" % (name, settings.get("model", "?"), "  - " + settings["note"] if settings.get("note") else ""))
-    print("Zmiana: switch-model.sh strateg <model>   |   switch-model.sh postac <model>[:none|low|high|max]   |   switch-model.sh eskalacja <model>   |   switch-model.sh zamien")
+    print("Change: switch-model.sh strategist <model>   |   switch-model.sh pilot <model>[:none|low|high|max]   |   switch-model.sh escalation <model>   |   switch-model.sh swap")
 
 
 def main(argv):
@@ -102,7 +101,7 @@ def main(argv):
 
     catalog, roles = catalog_of(config_path)
     if not catalog:
-        print("Brak sekcji \"models\" w %s" % config_path)
+        print("No \"models\" section in %s" % config_path)
         return 1
     roles.update((role, choice) for role, choice in read_json(roles_path, {}).items() if role in llm.ALL_ROLES)
 
@@ -119,21 +118,21 @@ def main(argv):
             for word in argv:
                 words += word.split("=", 1) if "=" in word else [word]
             if len(words) % 2:
-                raise ValueError("podaj pary: rola model (np. strateg deepseek)")
+                raise ValueError("give pairs: role model (e.g. strategist deepseek)")
             for role_word, wanted in zip(words[::2], words[1::2]):
                 role = ROLE_NAMES.get(role_word.lower())
                 if role is None:
-                    raise ValueError("nieznana rola %r; uzyj: strateg, postac albo eskalacja" % role_word)
+                    raise ValueError("unknown role %r; use: strategist, pilot or escalation" % role_word)
                 changes[role] = resolve(catalog, wanted)
     except (ValueError, KeyError) as exc:
-        print("Blad: %s" % exc)
+        print("Error: %s" % exc)
         return 1
 
     roles = write_roles(roles_path, changes)
     full = dict(catalog_of(config_path)[1])
     full.update(roles)
     show(catalog, full)
-    print("Zapisane. Trwajaca rozgrywka przelaczy sie przed nastepnym pytaniem do modelu.")
+    print("Saved. A running game switches before its next question to a model.")
     return 0
 
 

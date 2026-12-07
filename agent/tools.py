@@ -939,7 +939,7 @@ def request_fight(target_id, reason, ctx):
     friends = combat.companions(obs)
     if friends:
         odds += ", with %s at your side" % ", ".join(c["name"] for c in friends)
-    log("    bramka walki: " + odds)
+    log("    fight check: " + odds)
 
     if win <= death or win < float(cfg.get("min_win_chance", 0.5)):
         return Outcome(False, "FIGHT DENIED by the safety check: " + odds + ". Get stronger, heal, find a better weapon, or avoid it.")
@@ -954,7 +954,7 @@ def request_fight(target_id, reason, ctx):
     if cfg.get("save_ammo", True) and weapon.get("ranged"):
         hand_win, hand_death, hand_weapon = combat.estimate(obs, opponents, trials=200, melee_only=True)
         if hand_win >= float(cfg.get("save_ammo_win", 0.95)) and hand_death <= float(cfg.get("save_ammo_death", 0.02)):
-            log("    bramka walki: slaby przeciwnik - bez strzelania, %s wystarczy (wygrana %d%%)" % (hand_weapon["name"], round(hand_win * 100)))
+            log("    fight check: a weak opponent - no shooting, %s is enough (win %d%%)" % (hand_weapon["name"], round(hand_win * 100)))
             weapon = hand_weapon
 
     # Free before the fight starts: the right weapon in hand.
