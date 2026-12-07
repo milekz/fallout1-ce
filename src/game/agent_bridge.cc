@@ -728,6 +728,22 @@ int current_mode()
     return g_modes.empty() ? AGENT_MODE_NONE : g_modes.back();
 }
 
+// The town a map belongs to, or -1. The engine's own table has no "none":
+// the maps of random encounters and of other places in the wilderness are
+// filed there under Vault 15 or Vault 13. Only the maps that really are those
+// two vaults are reported as theirs.
+int map_town(int mapIndex)
+{
+    int town = xlate_mapidx_to_town(mapIndex);
+    if (town == TOWN_VAULT_15 && mapIndex != MAP_VAULTENT && mapIndex != MAP_VAULTBUR) {
+        return -1;
+    }
+    if (town == TOWN_VAULT_13 && mapIndex != MAP_VAULT13 && mapIndex != MAP_V13ENT) {
+        return -1;
+    }
+    return town;
+}
+
 bool mode_in_stack(int mode)
 {
     return std::find(g_modes.begin(), g_modes.end(), mode) != g_modes.end();
@@ -1714,9 +1730,50 @@ void write_quests(JsonWriter& w)
     }
     w.endArray();
 
-    if (num_game_global_vars > GVAR_VAULT_WATER) {
+    // The countdown stops for good once the Water Chip is back in the Vault.
+    if (num_game_global_vars > GVAR_VAULT_WATER && num_game_global_vars > GVAR_FIND_WATER_CHIP
+        && game_global_vars[GVAR_FIND_WATER_CHIP] != 2) {
         w.kint("vault_water_days_left", game_global_vars[GVAR_VAULT_WATER]);
     }
+}
+
+// How long the walk to every town takes from where the party stands on the
+// world map, and how long from that town on to Vault 13. Known on every
+// screen of the game, so that a trip can be weighed before it is started.
+void write_travel(JsonWriter& w)
+{
+    int x;
+    int y;
+    worldmap_agent_position(&x, &y);
+
+    int known = worldmap_agent_known_towns();
+    int stepsPerDay = 0;
+    worldmap_travel_ticks(x, y, x, y, &stepsPerDay);
+
+    const int homeX = kTownGrid[TOWN_VAULT_13][0] * 50 + 25;
+    const int homeY = kTownGrid[TOWN_VAULT_13][1] * 50 + 25;
+
+    w.key("travel");
+    w.beginObject();
+    w.kint("x", x);
+    w.kint("y", y);
+    w.kint("steps_per_day", stepsPerDay);
+    w.key("towns");
+    w.beginArray();
+    for (int town = 0; town < TOWN_COUNT; town++) {
+        int townX = kTownGrid[town][0] * 50 + 25;
+        int townY = kTownGrid[town][1] * 50 + 25;
+        w.beginObject();
+        w.kint("index", town);
+        w.kstr("name", kTownNames[town]);
+        w.kbool("known", (known & (1 << town)) != 0);
+        // 36000 ticks make an hour.
+        w.kint("hours", (worldmap_travel_ticks(x, y, townX, townY, NULL) + 18000) / 36000);
+        w.kint("hours_to_vault13", (worldmap_travel_ticks(townX, townY, homeX, homeY, NULL) + 18000) / 36000);
+        w.endObject();
+    }
+    w.endArray();
+    w.endObject();
 }
 
 void write_gvar_changes(JsonWriter& w)
@@ -2534,7 +2591,7 @@ void write_survey(JsonWriter& w)
     w.kint("index", mapIndex);
     if (mapIndex >= 0 && mapIndex < MAP_COUNT) {
         w.kstr("name", map_get_short_name(mapIndex));
-        int town = xlate_mapidx_to_town(mapIndex);
+        int town = map_town(mapIndex);
         if (town >= 0 && town < TOWN_COUNT) {
             w.kstr("town", kTownNames[town]);
         }
@@ -2790,6 +2847,7 @@ void build_observation(JsonWriter& w, const Request& request)
         write_time(w);
         write_player(w, true);
         write_quests(w);
+        write_travel(w);
         write_gvar_changes(w);
 
         int mapIndex = map_get_index_number();
@@ -2799,7 +2857,7 @@ void build_observation(JsonWriter& w, const Request& request)
         w.kint("index", mapIndex);
         if (mapIndex >= 0 && mapIndex < MAP_COUNT) {
             w.kstr("name", map_get_short_name(mapIndex));
-            int town = xlate_mapidx_to_town(mapIndex);
+            int town = map_town(mapIndex);
             if (town >= 0 && town < TOWN_COUNT) {
                 w.kstr("town", kTownNames[town]);
             }

@@ -160,6 +160,13 @@ int worldmap_script_jump(int city, int a2);
 int xlate_mapidx_to_town(int map_idx);
 int PlayCityMapMusic();
 
+// For the agent bridge: where the party stands on the world map, which towns
+// are marked on it (one bit per town), and how long a straight walk between
+// two points takes.
+void worldmap_agent_position(int* x, int* y);
+int worldmap_agent_known_towns();
+unsigned int worldmap_travel_ticks(int from_x, int from_y, int to_x, int to_y, int* steps_per_day);
+
 } // namespace fallout
 
 #endif /* FALLOUT_GAME_WORLDMAP_H_ */

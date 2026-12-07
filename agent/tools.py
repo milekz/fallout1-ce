@@ -1,6 +1,7 @@
 """The tools the pilot model can call, and what each of them does in the game."""
 
 import combat
+import render
 
 PREMADE = ["Max Stone", "Natalia", "Albert"]
 SPECIAL = ["ST", "PE", "EN", "CH", "IN", "AG", "LK"]
@@ -430,6 +431,21 @@ def execute(name, args, ctx):
         return call("say", option=option, show_ms=show_ms(cfg, "dialog_ms") or None)
 
     if name == "travel_to":
+        town = None
+        if args.get("town"):
+            wanted = str(args["town"]).strip().lower()
+            town = next((entry for entry in (obs.get("worldmap") or {}).get("towns", [])
+                         if entry["name"].lower() == wanted or wanted in entry["name"].lower()), None)
+            if town is None:
+                return Outcome(False, "FAILED: unknown town %r" % args["town"])
+        elif need_int("x") is None or need_int("y") is None:
+            return Outcome(False, "FAILED: give a town name or x and y")
+        # A walk longer than the water of Vault 13 lasts cannot be finished:
+        # the game ends on the road. Code does not start it, however often it
+        # is asked.
+        hopeless = hopeless_trip(obs, cfg, town, need_int("x"), need_int("y"))
+        if hopeless:
+            return Outcome(False, hopeless)
         # Fights on the road come uninvited. A character that is not fit for
         # one is told so once; asking again means the risk is accepted.
         state = ctx.get("state")
@@ -439,15 +455,9 @@ def execute(name, args, ctx):
             return Outcome(False, "NOT STARTED - not fit for the road: %s. Random encounters cannot be refused, and this is how characters die. "
                                   "Go back into the town (enter_location) and fix it: sell loot, buy stimpaks and ammunition, rest. "
                                   "If it cannot be fixed, call travel_to again to go anyway." % "; ".join(problems))
-        if args.get("town"):
-            wanted = str(args["town"]).strip().lower()
-            for town in (obs.get("worldmap") or {}).get("towns", []):
-                if town["name"].lower() == wanted or wanted in town["name"].lower():
-                    return call("travel", town=town["index"], max_ms=int(cfg.get("travel_leg_ms", 20000)))
-            return Outcome(False, "FAILED: unknown town %r" % args["town"])
-        if need_int("x") is not None and need_int("y") is not None:
-            return call("travel", x=need_int("x"), y=need_int("y"), max_ms=int(cfg.get("travel_leg_ms", 20000)))
-        return Outcome(False, "FAILED: give a town name or x and y")
+        if town is not None:
+            return call("travel", town=town["index"], max_ms=int(cfg.get("travel_leg_ms", 20000)))
+        return call("travel", x=need_int("x"), y=need_int("y"), max_ms=int(cfg.get("travel_leg_ms", 20000)))
 
     if name == "enter_location":
         return call("enter")
@@ -487,6 +497,24 @@ def execute(name, args, ctx):
         return call("key", key=str(args.get("key", "")))
 
     return Outcome(False, "FAILED: unknown tool %s" % name)
+
+
+def hopeless_trip(obs, cfg, town=None, x=None, y=None):
+    """Why a walk across the world map is not started, or None: it takes
+    longer than Vault 13 has water for, so the game would end on the way."""
+    if not (cfg.get("water") or {}).get("refuse_hopeless_trips", True):
+        return None
+    left = render.water_hours(obs)
+    hours = render.trip_hours(obs, town=town, x=x, y=y)
+    if left is None or hours is None or hours < left:
+        return None
+    within = ["%s (%.1f days)" % (entry["name"], entry["hours"] / 24.0) for entry in (obs.get("travel") or {}).get("towns", [])
+              if entry.get("known") and 0 < entry.get("hours", 0) < left]
+    return ("REFUSED BY CODE: the walk to %s takes %s%.1f days and Vault 13 has water for %.1f: the game would end on the road (GAME OVER, "
+            "back at the main menu), as it does at the midnight when the water is gone, wherever you are. Nothing is wrong with travel_to and "
+            "asking again changes nothing. Still within reach: %s." % (
+                town["name"] if town is not None else "x=%s y=%s" % (x, y), "" if town is not None else "at least ", hours / 24.0, left / 24.0,
+                ", ".join(within) or "no town at all"))
 
 
 def walk(ctx, target, target_area):

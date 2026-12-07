@@ -2497,6 +2497,7 @@ static int CheckEvents()
 
     if (game_global_vars[GVAR_VAULT_WATER] == 0 && game_global_vars[GVAR_FIND_WATER_CHIP] != 2) {
         debug_printf("\nWORLD MAP: Vault water time ran out (death).\n");
+        agent_bridge_on_event("game_over", "water");
         BlackOut();
         gmovie_play(MOVIE_BOIL3, GAME_MOVIE_FADE_IN | GAME_MOVIE_FADE_OUT | GAME_MOVIE_PAUSE_MUSIC);
         game_user_wants_to_quit = 1;
@@ -3802,6 +3803,138 @@ static void CalcTimeAdder()
 
     // TODO: Check, float-double-int mess.
     time_adder = (unsigned int)(time_adder * (1.0 - perk_level(PERK_PATHFINDER) * 0.25f));
+}
+
+void worldmap_agent_position(int* x, int* y)
+{
+    *x = world_xpos;
+    *y = world_ypos;
+}
+
+int worldmap_agent_known_towns()
+{
+    return first_visit_flag;
+}
+
+// Game time (in ticks, ten to a second) that a straight walk from one point of
+// the world map to another takes. It walks the same line and counts the same
+// time per terrain as the loop in `world_map` does; random encounters and
+// whatever is done on the way are not in it. `steps_per_day`, when asked for,
+// gets the number of steps across open desert that make one day.
+unsigned int worldmap_travel_ticks(int from_x, int from_y, int to_x, int to_y, int* steps_per_day)
+{
+    if (obj_dude == NULL) {
+        return 0;
+    }
+
+    // Same arithmetic as `CalcTimeAdder`, without touching its variables.
+    float outdoorsman = (float)skill_level(obj_dude, SKILL_OUTDOORSMAN);
+    if (outdoorsman > 100.0f) {
+        outdoorsman = 100.0f;
+    }
+
+    unsigned int day = (unsigned int)((outdoorsman / 100.0f) * 60.0f + 60.0f);
+    unsigned int adder = (unsigned int)(864000.0f / (float)day);
+    adder = (unsigned int)(adder * (1.0 - perk_level(PERK_PATHFINDER) * 0.25f));
+
+    if (steps_per_day != NULL) {
+        *steps_per_day = (int)day;
+    }
+
+    // Same line as `world_move_init` and `world_move_step`.
+    int x = from_x;
+    int y = from_y;
+    int delta_x = to_x - from_x;
+    int delta_y = to_y - from_y;
+    int x_inc = 1;
+    int y_inc = 1;
+    int error = 0;
+    int index = 0;
+
+    if (delta_x < 0) {
+        x_inc = -1;
+        delta_x = -delta_x;
+    }
+
+    if (delta_y < 0) {
+        y_inc = -1;
+        delta_y = -delta_y;
+    }
+
+    unsigned int ticks = 0;
+    int counter = 0;
+    bool moving = true;
+
+    for (int guard = 0; moving && guard < 20000; guard++) {
+        int row = y / 50;
+        int column = x / 50;
+        if (x < 0 || y < 0 || row >= 30 || column >= 28) {
+            break;
+        }
+
+        int steps = 0;
+        switch (WorldTerraTable[row][column]) {
+        case TERRAIN_TYPE_MOUNTAIN:
+            // A step every other turn of the loop, time on every turn.
+            counter -= 1;
+            if (counter <= 0) {
+                steps = 1;
+                counter = 2;
+            }
+            ticks += adder;
+            break;
+        case TERRAIN_TYPE_CITY:
+            // A step on every turn, and every fourth turn a second step
+            // instead of the time.
+            steps = 1;
+            counter -= 1;
+            if (counter <= 0) {
+                steps = 2;
+                counter = 4;
+            } else {
+                ticks += adder;
+            }
+            break;
+        default:
+            steps = 1;
+            counter = 0;
+            ticks += adder;
+            break;
+        }
+
+        for (int step = 0; step < steps && moving; step++) {
+            index++;
+            if (delta_x <= delta_y) {
+                if (index > delta_y) {
+                    moving = false;
+                    break;
+                }
+
+                error += delta_x;
+                if (error > 0) {
+                    error -= delta_y;
+                    x += x_inc;
+                }
+
+                y += y_inc;
+            } else {
+                if (index > delta_x) {
+                    moving = false;
+                    break;
+                }
+
+                error += delta_y;
+                if (error > delta_x) {
+                    error -= delta_x;
+                    y += y_inc;
+                }
+
+                x += x_inc;
+            }
+        }
+    }
+
+    return ticks;
 }
 
 // 0x0x4AEB4C

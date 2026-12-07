@@ -131,7 +131,11 @@
   },
   "deaths": {
     "stop_after_same_place": 3,
-    "comment": "One death can be bad luck: the models load a save and play on. After this many deaths on the same map the run stops, so that the cause can be looked into; 0 never stops. Every death writes death-step-N.txt in the run folder."
+    "comment": "One death can be bad luck: the models load a save and play on. After this many deaths on the same map the run stops, so that the cause can be looked into; 0 never stops. Every death writes death-step-N.txt in the run folder. The game's own ending when Vault 13 runs out of water (no death: the game goes back to the main menu) is counted the same way, all such endings together, and writes gameover-step-N.txt."
+  },
+  "water": {
+    "refuse_hopeless_trips": true,
+    "comment": "The models are shown how many days of walking every known town is away (TRAVEL TIME, counted by the game itself, random encounters not included) next to the days of water Vault 13 has left. With refuse_hopeless_trips, travel_to does not start a walk that takes longer than the water lasts: the game would end on the road."
   },
   "crime_guard": {
     "enabled": true,

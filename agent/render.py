@@ -30,6 +30,60 @@ def clock(hour):
     return "%02d:%02d" % (hour // 100, hour % 100)
 
 
+def water_hours(obs):
+    """Game hours until Vault 13 runs dry and the game ends with it; None
+    when no such clock is running (the Water Chip is back, or this is not
+    the game). The count drops by one at every midnight, and the midnight
+    that makes it zero is the end."""
+    days = obs.get("vault_water_days_left")
+    hour = (obs.get("time") or {}).get("hour")
+    if days is None or hour is None:
+        return None
+    return max(0.0, (days - 1) * 24 + 24 - (hour // 100 + (hour % 100) / 60.0))
+
+
+def trip_hours(obs, town=None, x=None, y=None):
+    """Game hours a walk across the world map takes from where the party
+    stands: to a town as the game itself counts it (a town of the `travel`
+    list), to a point at least this long (open desert all the way). None
+    when the game did not say."""
+    travel = obs.get("travel") or {}
+    if town is not None:
+        return next((entry.get("hours") for entry in travel.get("towns", []) if entry.get("index") == town.get("index")), None)
+    if x is None or y is None or not travel.get("steps_per_day"):
+        return None
+    return max(abs(x - travel.get("x", x)), abs(y - travel.get("y", y))) * 24.0 / travel["steps_per_day"]
+
+
+def travel_line(obs):
+    """How far every town on the map is, in days, and what the water of
+    Vault 13 has to say about going there. None when there is nothing to
+    tell."""
+    towns = [town for town in (obs.get("travel") or {}).get("towns", []) if town.get("known")]
+    if not towns:
+        return None
+    left = water_hours(obs)
+    parts = []
+    marks = set()
+    for town in towns:
+        there, home = town.get("hours", 0), town.get("hours_to_vault13", 0)
+        if there <= 0:
+            text = "%s you are here" % town["name"]
+        else:
+            text = "%s %.1f" % (town["name"], there / 24.0)
+        if home > 0:
+            text += " (%.1f)" % (home / 24.0)
+        if left is not None and there > 0 and there >= left:
+            text += " TOO FAR"
+            marks.add("TOO FAR: the water of Vault 13 ends before you get there, and the game with it.")
+        elif left is not None and home > 0 and there + home >= left:
+            text += " NO WAY BACK"
+            marks.add("NO WAY BACK: you get there, but not from there to Vault 13 before the water ends.")
+        parts.append(text)
+    return "TRAVEL TIME on foot from where you are, in days (in brackets: from that town on to Vault 13): %s%s" % (
+        " | ".join(parts), "".join(". " + mark[:-1] for mark in sorted(marks, reverse=True)))
+
+
 def _weapon_text(item, melee_damage):
     weapon = item.get("weapon") or {}
     dmg_max = weapon.get("dmg_max", 0)
@@ -212,7 +266,13 @@ def render(obs, world=None, opts=None):
             game_map.get("name", "?"), game_map["file"], game_map["level"],
             ", town: " + game_map["town"] if game_map.get("town") else "", when["date"], clock(when["hour"]), when["days_played"] + 1))
         if "vault_water_days_left" in obs:
-            lines.append("VAULT 13 WATER: %d days left" % obs["vault_water_days_left"])
+            left = water_hours(obs)
+            lines.append("VAULT 13 WATER: %d days left%s" % (
+                obs["vault_water_days_left"],
+                "" if left is None else ": the game is over at midnight %.1f days (%d hours) from now, wherever you are then" % (left / 24.0, left)))
+        distances = travel_line(obs)
+        if distances:
+            lines.append(distances)
         lines += render_player(obs["player"])
         quests = obs.get("quests") or []
         if quests:
@@ -330,8 +390,10 @@ def render(obs, world=None, opts=None):
         for town in worldmap.get("towns", []):
             dx = town["x"] - worldmap["x"]
             dy = town["y"] - worldmap["y"]
-            lines.append("  %s at x=%d y=%d (%s%d east, %s%d south)%s" % (town["name"], town["x"], town["y"], "+" if dx >= 0 else "", dx,
-                                                                         "+" if dy >= 0 else "", dy, " - marked on your map" if town["known"] else " - not on your map yet"))
+            hours = trip_hours(obs, town=town)
+            lines.append("  %s at x=%d y=%d (%s%d east, %s%d south)%s%s" % (
+                town["name"], town["x"], town["y"], "+" if dx >= 0 else "", dx, "+" if dy >= 0 else "", dy,
+                "" if hours is None else ", %.1f days on foot" % (hours / 24.0), " - marked on your map" if town["known"] else " - not on your map yet"))
 
     townmap = obs.get("townmap")
     if townmap and mode == "townmap":

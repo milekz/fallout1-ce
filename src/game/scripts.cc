@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include "game/actions.h"
+#include "game/agent_bridge.h"
 #include "game/automap.h"
 #include "game/combat.h"
 #include "game/critter.h"
@@ -355,6 +356,7 @@ int gtime_q_process(Object* obj, void* data)
 
                 if (movie == MOVIE_BOIL3) {
                     game_user_wants_to_quit = 2;
+                    agent_bridge_on_event("game_over", "water");
                 } else {
                     movie = -1;
                 }

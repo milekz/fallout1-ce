@@ -129,6 +129,8 @@ NOT_NOW = ("business hours", "closed", "come back", "tomorrow", "in the morning"
 
 # Effects that count as getting somewhere (see Run.settle).
 PROGRESS_MARKS = ("XP +", "LEVEL UP", "NEW QUEST", "QUEST DONE", "gained ", "game flag ")
+# The game's own ending when the time limit is up: no death, the main menu.
+GAME_OVER_WATER = "GAME OVER: VAULT 13 RAN OUT OF WATER (the time limit of the game; nobody died, the game is back at the main menu)"
 
 
 # ---------------------------------------------------------------------------
@@ -622,6 +624,13 @@ class Run:
             parts.append("YOU HAVE DIED IN THIS GAME: %s. Do not do again what killed you there%s." % (
                 "; ".join("%d time(s) at %s" % (len(steps), place) for place, steps in sorted(died.items())),
                 " (the game is stopped after %d deaths in one place)" % limit if limit > 0 else ""))
+
+        ended = self.state.get("game_overs") or []
+        if ended:
+            limit = int((self.cfg.get("deaths") or {}).get("stop_after_same_place", 3))
+            parts.append("THE GAME HAS ENDED %d TIME(S) BECAUSE VAULT 13 RAN OUT OF WATER (the time limit; last at decision %d). A save loaded after that "
+                         "has no more time on it than when it was made: before any trip or rest, compare TRAVEL TIME with VAULT 13 WATER%s." % (
+                             len(ended), ended[-1], " (the game is stopped after %d such endings)" % limit if limit > 0 else ""))
 
         saved = self.saves.describe()
         if saved:
@@ -1194,6 +1203,8 @@ class Run:
         for event in inbox["events"]:
             if event.get("type") == "player_died":
                 effects.append("YOU DIED")
+            elif event.get("type") == "game_over" and GAME_OVER_WATER not in effects:
+                effects.append(GAME_OVER_WATER)
             elif event.get("type") == "hud":
                 self.hud_changed(event)
         self.people.observe(self.prev_obs, obs, effects, inbox["events"])
@@ -1338,7 +1349,7 @@ class Run:
             return "the last action failed"
         # The end of a fight is not in this list: `fight_ended` decides whether
         # the fight is worth the strategist's time.
-        if any(effect.startswith(("LEVEL UP", "NEW QUEST", "QUEST DONE", "YOU DIED")) for effect in effects):
+        if any(effect.startswith(("LEVEL UP", "NEW QUEST", "QUEST DONE", "YOU DIED", "GAME OVER")) for effect in effects):
             return "important event"
         if self.state["step"] - self.state["advice_step"] >= int(self.cfg.get("strategist_every", 4)):
             return "advice is %d actions old" % (self.state["step"] - self.state["advice_step"])
@@ -1421,15 +1432,51 @@ class Run:
             self.stop_reason = "%d deaths in the same place (%s) - stopped for analysis; a resume loads the latest save" % (len(here), name)
         return stop
 
-    def death_report(self, obs, place_name="?", deaths_here=()):
-        """Everything needed to see why the character died, in one file."""
-        path = os.path.join(self.run_dir, "death-step-%d.txt" % self.state["step"])
-        lines = ["THE CHARACTER DIED at decision %d, at %s. Death number %d in this place%s." % (
+    def note_game_over(self, obs):
+        """Vault 13 ran out of water: the game ended by itself, with nobody
+        killed, and is back at the main menu. Counted like the deaths of one
+        place: a save loaded after it has the same little time on it, so the
+        same end soon comes again. Returns True when the run stops."""
+        ended = self.state.setdefault("game_overs", [])
+        ended.append(self.state["step"])
+        limit = int((self.cfg.get("deaths") or {}).get("stop_after_same_place", 3))
+        before = self.prev_obs if self.prev_obs and self.prev_obs.get("in_game") else None
+        last = self.state["history"][-1]["action"] if self.state["history"] else "?"
+        seen = "?"
+        if before:
+            seen = "%s %s at %s, the count at %d day(s)" % (before["time"]["date"], render.clock(before["time"]["hour"]),
+                                                             before["map"].get("name") or before["map"]["file"], before.get("vault_water_days_left", 0))
+        report = self.death_report(obs, name="gameover", heading="GAME OVER at decision %d: Vault 13 ran out of water (the time limit of the game). "
+                                   "Time number %d in this game%s. Last seen in the game: %s. The action under way: %s." % (
+                                       self.state["step"], len(ended),
+                                       " (earlier at decisions %s)" % ", ".join(str(step) for step in ended[:-1]) if len(ended) > 1 else "", seen, last))
+        self.journal.record({"type": "game_over", "step": self.state["step"], "cause": "water", "count": len(ended), "last_seen": seen, "action": last, "report": report})
+        self.log("\nGAME OVER: Vault 13 ran out of water - the time limit of the game. Time number %d. Last seen in the game: %s. Report: %s" % (
+            len(ended), seen, report or "(not written)"), "red")
+        newest = self.saves.newest()
+        self.need_strategy = (
+            "GAME OVER: Vault 13 ran out of water. This is the time limit of the game, not a fault of the last action (%s): the days ran out while "
+            "it was under way (last seen: %s), the game showed its ending and went back to the main menu. Nobody died. load_game brings a save "
+            "back with the time it was made at%s. From a save, only something that fits into the water left can work: read VAULT 13 WATER and "
+            "TRAVEL TIME before any trip or rest. If nothing fits any more, say so plainly in the assessment." % (
+                last, seen, " (the newest: %s)" % newest.get("where", "?") if newest else ""))
+        stop = limit > 0 and len(ended) >= limit
+        if stop:
+            self.log("  that makes %d times - the game is stopped for analysis" % len(ended), "red")
+            self.stop_reason = ("Vault 13 ran out of water %d times (the time limit of the game) - stopped for analysis: the saves of this run have "
+                                "too little time left on them; a resume loads the latest one" % len(ended))
+        return stop
+
+    def death_report(self, obs, place_name="?", deaths_here=(), name="death", heading=None):
+        """Everything needed to see why the character died (or the game
+        ended), in one file."""
+        path = os.path.join(self.run_dir, "%s-step-%d.txt" % (name, self.state["step"]))
+        lines = [heading or "THE CHARACTER DIED at decision %d, at %s. Death number %d in this place%s." % (
             self.state["step"], place_name, len(deaths_here),
             " (earlier ones at decisions %s: see their death-step files)" % ", ".join(str(step) for step in deaths_here[:-1]) if len(deaths_here) > 1 else ""), ""]
         newest = self.saves.newest()
         if newest:
-            lines.append("Latest save: decision %d (%d before the death), %s, made because: %s" % (
+            lines.append("Latest save: decision %d (%d before this), %s, made because: %s" % (
                 newest["step"], self.state["step"] - newest["step"], newest.get("where", "?"), newest.get("why", "?")))
         lines += ["Last advice (%s, at decision %d): %s" % (self.state.get("advice_role", "strategist"), self.state["advice_step"], self.state["advice"]), "",
                   "THE LAST ACTIONS (oldest first):"]
@@ -1489,6 +1536,9 @@ class Run:
             # into before the game goes on.
             self.was_fighting = False
             self.fight = None
+            self.prev_obs = obs
+            return
+        if GAME_OVER_WATER in effects and self.note_game_over(obs):
             self.prev_obs = obs
             return
         self.spend_skill_points(obs)
