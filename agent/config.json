@@ -82,7 +82,10 @@
     "loot_after_fight": true,
     "loot_radius": 20,
     "loot_bodies": 6,
-    "comment": "Things a player does without thinking, done by code. wear_best_armor: the best armor carried is put on (rated by armor class plus resistance and threshold against ordinary damage). After a fight that was won, with nobody hostile in sight: rearm_after_fight puts the best weapon back in hand and reloads it, loot_after_fight searches up to loot_bodies bodies within loot_radius hexes."
+    "wait_for_morning": true,
+    "night_from": 1900,
+    "night_until": 600,
+    "comment": "Things a player does without thinking, done by code. wear_best_armor: the best armor carried is put on (rated by armor class plus resistance and threshold against ordinary damage). After a fight that was won, with nobody hostile in sight: rearm_after_fight puts the best weapon back in hand and reloads it, loot_after_fight searches up to loot_bodies bodies within loot_radius hexes. wait_for_morning: on coming to a map of a town where people live between night_from and night_until (hours as 1900 and 600; the game's own rest until morning ends at 06:00, so a later end is not used), the character rests until morning before anything else: gates and shops are shut at night, nobody talks, and a guard who has said no fights whoever walks on."
   },
   "watch": {
     "enabled": true,

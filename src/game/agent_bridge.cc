@@ -45,6 +45,7 @@
 #include "game/combat.h"
 #include "game/critter.h"
 #include "game/display.h"
+#include "game/editor.h"
 #include "game/game.h"
 #include "game/game_vars.h"
 #include "game/gdialog.h"
@@ -1606,6 +1607,9 @@ void write_player(JsonWriter& w, bool full)
     w.kint("xp", stat_pc_get(PC_STAT_EXPERIENCE));
     w.kint("next_level_xp", stat_pc_min_exp());
     w.kint("unspent_skill_points", stat_pc_get(PC_STAT_UNSPENT_SKILL_POINTS));
+    // The points of a new level appear only when the character screen is
+    // opened; until then this is what tells that a level-up is waiting.
+    w.kint("levels_pending", editor_levels_pending());
     w.kint("karma", stat_pc_get(PC_STAT_KARMA));
     w.kint("reputation", stat_pc_get(PC_STAT_REPUTATION));
     w.kint("ac", stat_level(dude, STAT_ARMOR_CLASS));
@@ -2443,6 +2447,24 @@ void write_world(JsonWriter& w, const Request& request)
             w.beginObject();
             w.kstr("to", exit_destination(exitInfo.map, exitInfo.destElevation));
             w.kint("to_map", exitInfo.map);
+            if (exitInfo.map == -1) {
+                // The town map offers only the entrances already found: how
+                // many there are tells whether going there is of any use.
+                char maps[8][16];
+                int count = worldmap_agent_town_entrances(map_town(map_get_index_number()), maps, 8);
+                w.kint("town_entrances", count);
+                w.key("town_entrance_maps");
+                w.beginArray();
+                for (int entrance = 0; entrance < count && entrance < 8; entrance++) {
+                    w.vstr(maps[entrance]);
+                }
+                w.endArray();
+            } else if (exitInfo.map >= 0 && exitInfo.map < MAP_COUNT && exitInfo.map != map_get_index_number()) {
+                char file[1024];
+                if (map_get_name_idx(file, exitInfo.map) == 0) {
+                    w.kstr("to_file", file);
+                }
+            }
             w.kint("tile", exitInfo.tile);
             w.kint("dist", tile_dist(dude->tile, exitInfo.tile));
             w.kstr("dir", compass(dude->tile, exitInfo.tile, elevation));
@@ -3275,7 +3297,24 @@ bool blocks_route(int tile, int elevation, int through)
     return true;
 }
 
-bool plan_route(int goal, std::vector<int>& route, int throughParty = 0)
+// The exit that lies on a hex, or NULL.
+Object* exit_grid_at(int tile, int elevation)
+{
+    for (ObjectListNode* node = agent_object_table_head(tile); node != NULL; node = node->next) {
+        Object* obj = node->obj;
+        if (obj->elevation == elevation && (obj->flags & OBJECT_HIDDEN) == 0 && is_exit_grid(obj)) {
+            return obj;
+        }
+    }
+
+    return NULL;
+}
+
+// An exit acts the moment it is stepped on. A way to somewhere else on the
+// map therefore goes round every exit, and a way to an exit goes round the
+// exits that lead elsewhere (`acrossExits` switches this off, to find out
+// whether an exit is all that is in the way).
+bool plan_route(int goal, std::vector<int>& route, int throughParty = 0, bool acrossExits = false)
 {
     Object* dude = obj_dude;
     int elevation = dude->elevation;
@@ -3289,6 +3328,7 @@ bool plan_route(int goal, std::vector<int>& route, int throughParty = 0)
     bounds_update(elevation);
 
     bool goalFree = obj_blocking_at(dude, goal, elevation) == NULL;
+    Object* goalExit = exit_grid_at(goal, elevation);
 
     for (int tile = 0; tile < HEX_GRID_SIZE; tile++) {
         g_routeParent[tile] = -2;
@@ -3317,6 +3357,14 @@ bool plan_route(int goal, std::vector<int>& route, int throughParty = 0)
             if (!bounds_contain(next, elevation) || blocks_route(next, elevation, throughParty)) {
                 g_routeParent[next] = -3;
                 continue;
+            }
+
+            if (!acrossExits && next != goal) {
+                Object* grid = exit_grid_at(next, elevation);
+                if (grid != NULL && !(goalExit != NULL && grid->data.misc.map == goalExit->data.misc.map && grid->data.misc.elevation == goalExit->data.misc.elevation)) {
+                    g_routeParent[next] = -3;
+                    continue;
+                }
             }
 
             g_routeParent[next] = tile;
@@ -3414,6 +3462,19 @@ bool start_route(int goal, bool run, std::string& error)
             }
         }
 
+        // Is it another exit that lies in the way?
+        std::vector<int> across;
+        if (plan_route(goal, across, 0, true)) {
+            for (size_t index = 1; index + 1 < across.size(); index++) {
+                Object* grid = exit_grid_at(across[index], dude->elevation);
+                if (grid != NULL) {
+                    error = "no path: the only way there crosses the exit to " + exit_destination(grid->data.misc.map, grid->data.misc.elevation)
+                        + ", and an exit acts as soon as it is stepped on. That place cannot be reached on foot from here.";
+                    return false;
+                }
+            }
+        }
+
         error = "no path to that place (blocked, behind a closed door, or cut off)";
         return false;
     }
@@ -3423,10 +3484,34 @@ bool start_route(int goal, bool run, std::string& error)
         return false;
     }
 
+    // The route is walked in legs, each by the game's own path finder, and
+    // that one knows nothing of exits: a leg that would cross an exit leading
+    // elsewhere is cut shorter until it does not.
+    static unsigned char legRotations[3200];
+    Object* goalExit = exit_grid_at(goal, dude->elevation);
     int last = (int)route.size() - 1;
     int chosen = -1;
     for (int index = last; index >= 1; index -= (index > 12 ? 4 : 1)) {
-        if (make_path(dude, dude->tile, route[index], NULL, 1) > 0) {
+        int length = make_path(dude, dude->tile, route[index], legRotations, 1);
+        if (length <= 0) {
+            continue;
+        }
+
+        bool crosses = false;
+        int tile = dude->tile;
+        for (int step = 0; step < length && step < (int)sizeof(legRotations); step++) {
+            tile = tile_num_in_direction(tile, legRotations[step], 1);
+            if (tile == goal) {
+                break;
+            }
+            Object* grid = exit_grid_at(tile, dude->elevation);
+            if (grid != NULL && !(goalExit != NULL && grid->data.misc.map == goalExit->data.misc.map && grid->data.misc.elevation == goalExit->data.misc.elevation)) {
+                crosses = true;
+                break;
+            }
+        }
+
+        if (!crosses) {
             chosen = index;
             break;
         }

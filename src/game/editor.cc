@@ -5197,6 +5197,12 @@ void editor_reset()
     last_level = 1;
 }
 
+int editor_levels_pending()
+{
+    int level = stat_pc_get(PC_STAT_LEVEL);
+    return level > last_level && level <= PC_LEVEL_MAX ? level - last_level : 0;
+}
+
 // 0x435EDC
 static int UpdateLevel()
 {

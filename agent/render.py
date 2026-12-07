@@ -231,6 +231,25 @@ FURNITURE_LBS = 300
 PASSAGES = ("stairs", "ladder_up", "ladder_down", "elevator")
 
 
+def _base(map_file):
+    return str(map_file).split(".")[0].upper()
+
+
+def _exit_target(exit_info, here_file, seen):
+    """Where an exit leads, with what the models need to judge it: a town
+    map that has nothing to choose from, a part of the town not seen yet."""
+    target = exit_info["to"]
+    if exit_info.get("to_map") == -1 and "town_entrances" in exit_info:
+        listed = [_base(name) for name in exit_info.get("town_entrance_maps", [])]
+        others = [name for name in listed if name != _base(here_file)]
+        if others:
+            return "the town map (it lists the entrances %s) or the world map" % ", ".join(listed)
+        return "the town map, which lists ONLY the entrance of this very map (no other part of the town can be chosen there), or the world map"
+    if exit_info.get("to_file") and seen is not None and not any(str(place).startswith(_base(exit_info["to_file"]) + "/") for place in seen):
+        target += ", NOT VISITED YET in this game"
+    return target
+
+
 def _object_line(obj, area_alias, learned=None):
     kind = obj["kind"]
     if kind == "item" and obj.get("weight", 0) >= FURNITURE_LBS:
@@ -310,7 +329,8 @@ def render(obs, world=None, opts=None):
             if area.get("doors"):
                 text += ", doors " + ", ".join("#%d" % door for door in area["doors"])
             for index, exit_info in enumerate(area.get("exits", [])):
-                text += " | EXIT to %s: tile %d, %d hexes %s" % (exit_info["to"], exit_info["tile"], exit_info["dist"], exit_info["dir"])
+                text += " | EXIT to %s: tile %d, %d hexes %s" % (
+                    _exit_target(exit_info, obs["map"]["file"], opts.get("seen_maps")), exit_info["tile"], exit_info["dist"], exit_info["dir"])
             area_lines.append(text)
         if area_lines:
             lines.append("AREAS OF THIS MAP (rooms joined by doors):")
@@ -417,6 +437,7 @@ def render(obs, world=None, opts=None):
         lines.append("TOWN MAP of %s. Entrances you know:" % townmap.get("town", "?"))
         for entrance in townmap.get("entrances", []):
             lines.append("  %d. %s (%s)" % (entrance["n"], entrance["name"], entrance["map"]))
+        lines.append("Only entrances already walked into are listed. Any other part of the town is reached on foot, through an EXIT of one of its maps.")
 
     box = obs.get("message_box")
     if box:

@@ -3816,6 +3816,33 @@ int worldmap_agent_known_towns()
     return first_visit_flag;
 }
 
+int worldmap_agent_town_entrances(int town, char maps[][16], int capacity)
+{
+    if (town < 0 || town >= TOWN_COUNT) {
+        return 0;
+    }
+
+    // What the town map itself does before it draws its buttons.
+    UpdateTownStatus();
+
+    int count = 0;
+    for (int index = 0; index < 7; index++) {
+        TownHotSpotEntry* entry = &(TownHotSpots[town][index]);
+        if (entry->x == 0 || entry->y == 0) {
+            break;
+        }
+
+        if (TwnSelKnwFlag[town][index]) {
+            if (maps != NULL && count < capacity) {
+                snprintf(maps[count], 16, "%s", entry->name);
+            }
+            count++;
+        }
+    }
+
+    return count;
+}
+
 // Game time (in ticks, ten to a second) that a straight walk from one point of
 // the world map to another takes. It walks the same line and counts the same
 // time per terrain as the loop in `world_map` does; random encounters and

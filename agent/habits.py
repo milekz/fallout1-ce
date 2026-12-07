@@ -1,8 +1,11 @@
-"""What a player does without thinking, done by code: the best armor on, and
-after a fight that was won the best weapon back in hand and loaded, and the
-dead searched. (Skill books and healing are in medic.py.)"""
+"""What a player does without thinking, done by code: the best armor on,
+after a fight that was won the best weapon back in hand and loaded and the
+dead searched, and the night waited out before a town that is asleep.
+(Skill books and healing are in medic.py.)"""
 
 import combat
+import render
+import tools
 
 
 def _quiet(obs):
@@ -100,3 +103,39 @@ def after_fight(bridge, obs, cfg, search, log):
     if settings.get("loot_after_fight", True):
         done += search_bodies(bridge, obs, cfg, search, log)
     return done
+
+
+
+def is_night(hour, settings):
+    """(The game's own "rest until morning" ends at 06:00: a night that
+    lasted longer than that here would be waited out a second time, for a
+    whole day.)"""
+    return hour >= int(settings.get("night_from", 1900)) or hour < min(600, int(settings.get("night_until", 600)))
+
+
+def wait_for_morning(bridge, obs, cfg, log):
+    """A town reached at night is asleep: its gate is shut, its shops are
+    closed, nobody talks, and a guard who has said "come back in the
+    morning" fights whoever walks on. A player waits for the morning, and so
+    does code: on a map of a town where people live, when it is night and
+    resting is possible. Returns what was done."""
+    settings = cfg.get("habits") or {}
+    if not settings.get("wait_for_morning", True) or not _quiet(obs):
+        return []
+    hour = obs["time"]["hour"]
+    game_map = obs["map"]
+    if not is_night(hour, settings) or not game_map.get("town") or not game_map.get("can_rest_here"):
+        return []
+    people = [critter for critter in obs.get("critters", []) if not critter.get("dead") and critter.get("can_talk") and not critter.get("party_member")]
+    if not people:
+        return []
+    # With the water of Vault 13 all but gone there is no night to spare.
+    left = render.water_hours(obs)
+    if left is not None and left < 36:
+        return []
+    outcome = tools.rest({"until": "morning"}, {"bridge": bridge, "obs": obs})
+    if not outcome.ok:
+        log("    habits: no waiting for the morning here - %s" % outcome.text)
+        return []
+    return ["it was %s in a town where people live, and at night such a town is shut (gates, shops, nobody talks): waited for the morning - %s" % (
+        render.clock(hour), outcome.text)]

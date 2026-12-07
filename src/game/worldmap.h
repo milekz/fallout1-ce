@@ -167,6 +167,10 @@ void worldmap_agent_position(int* x, int* y);
 int worldmap_agent_known_towns();
 unsigned int worldmap_travel_ticks(int from_x, int from_y, int to_x, int to_y, int* steps_per_day);
 
+// The entrances of a town that its town map would offer now: the names of
+// their maps are put into `maps` (as many as fit), their number is returned.
+int worldmap_agent_town_entrances(int town, char maps[][16], int capacity);
+
 } // namespace fallout
 
 #endif /* FALLOUT_GAME_WORLDMAP_H_ */

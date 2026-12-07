@@ -18,6 +18,10 @@ char* itostndn(int value, char* dest);
 int editor_save(DB_FILE* stream);
 int editor_load(DB_FILE* stream);
 void editor_reset();
+
+// Levels gained whose skill points have not been handed out yet: the game
+// does that when the character screen is opened.
+int editor_levels_pending();
 void RedrwDMPrk();
 
 } // namespace fallout

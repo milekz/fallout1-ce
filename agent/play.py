@@ -46,7 +46,7 @@ How the game is run for you:
 - Object ids (#12) are valid on the current map only.
 - Closed doors block paths; "use" opens them. "search" empties containers and bodies. "examine" reads a description for free.
 - use_skill works on things and people: lockpick on locked doors and containers, first_aid and doctor on yourself (id 0; every try costs game time and there is a daily limit), repair, science, steal, traps.
-- Places are connected through EXITS; travelling between towns happens on the world map.
+- Places are connected through EXITS; travelling between towns happens on the world map. A town has several maps. Its town map offers only the entrances the character has already walked into, so a part of the town not visited yet is NOT reached from the town map: it is reached on foot, through the EXIT of a neighbouring map that names it. Leave by "town map" only to go to a part already known or out of the town.
 - The pilot can rest (hours, or until healed) where no enemies are near: it heals but costs game time.
 - Trading: in a conversation the pilot can call barter, then trade(give, take). Caps are pid 41. Sell loot you do not need; buy stimpaks, ammo, better weapons and armor.
 - Levelling is automatic: code spends skill points and picks perks by a plan made before the game.
@@ -287,6 +287,7 @@ class Run:
         self.need_strategy = "start"
         self.was_fighting = False
         self.stop_reason = None
+        self.night_checked = None  # the place for which the night has been looked at
         self.refused = None  # (place|name, name, hour) of somebody a conversation did not start with, until it is judged
 
     # ----- the models (whoever plays the role at this moment)
@@ -535,7 +536,7 @@ class Run:
         return "\n".join(lines)
 
     def context_text(self, obs, for_pilot, history=None):
-        opts = {"ascii_map": not self.args.no_ascii_map, "combat_detail": self.cfg["combat"]["played_by"] == "model"}
+        opts = {"ascii_map": not self.args.no_ascii_map, "combat_detail": self.cfg["combat"]["played_by"] == "model", "seen_maps": self.state.get("seen_maps")}
         if obs.get("dialog"):
             self.dialogs.annotate(obs["dialog"], self.knowledge)
         parts = [render.render(obs, self.world, opts)]
@@ -1139,8 +1140,18 @@ class Run:
         player = obs.get("player") or {}
         if not obs.get("in_game") or obs["mode"] != "map" or obs["combat"].get("active"):
             return
-        if player.get("level", 1) <= self.state.get("level_done", 1) and player.get("unspent_skill_points", 0) <= 0:
-            return
+        # The game itself says whether a level is waiting (the points appear
+        # only when the character screen is opened). What this program
+        # remembers of the levels it has dealt with is no guide: a save loaded
+        # from before a level-up brings the same level a second time.
+        if "levels_pending" in player:
+            if player["levels_pending"] <= 0 and player.get("unspent_skill_points", 0) <= 0:
+                return
+        else:
+            if player.get("level", 1) < self.state.get("level_done", 1):
+                self.state["level_done"] = player.get("level", 1)
+            if player.get("level", 1) <= self.state.get("level_done", 1) and player.get("unspent_skill_points", 0) <= 0:
+                return
 
         self.bridge.call("key", key="c")
         screen = self.bridge.observe(map=False)
@@ -1339,7 +1350,9 @@ class Run:
         about the map it has just left."""
         game_map = obs["map"]
         now = "%s (%s), level %s" % (game_map.get("name") or "?", os.path.splitext(game_map["file"])[0], game_map.get("level", "?"))
-        last = self.state["history"][-1]["action"] if self.state["history"] else None
+        # (What code did on arriving, such as waiting for the morning, is not
+        # what brought the character here.)
+        last = next((entry["action"] for entry in reversed(self.state["history"]) if not str(entry.get("action", "")).startswith("(")), None)
         came = ""
         if prev and prev.get("in_game") and prev["mode"] in ("map", "combat") and "map" in prev:
             old = prev["map"]
@@ -1622,6 +1635,14 @@ class Run:
         # The best armor carried is the one worn.
         if not fighting:
             obs = self.housekeeping(obs, "armor", habits.dress(self.bridge, obs, self.cfg, lambda text: self.log(text, "green")))
+
+        # A town reached at night is asleep: the morning is waited for, once
+        # for every map come to (the start of a run counts as coming).
+        if not fighting and obs.get("in_game") and obs["mode"] == "map":
+            place = place_key(obs["map"]["file"], obs["map"].get("level", 0))
+            if self.night_checked != place:
+                self.night_checked = place
+                obs = self.housekeeping(obs, "night in a town", habits.wait_for_morning(self.bridge, obs, self.cfg, lambda text: self.log(text, "green")))
 
         # Books that teach a skill are read as soon as they are in the bag.
         if not fighting and obs.get("in_game") and obs["mode"] == "map":
