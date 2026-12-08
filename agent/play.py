@@ -31,12 +31,13 @@ import medic  # noqa: E402
 import memory  # noqa: E402
 import people as people_module  # noqa: E402
 import render  # noqa: E402
+import route as route_module  # noqa: E402
 import saves as saves_module  # noqa: E402
 import tools  # noqa: E402
 
 STRATEGIST_SYSTEM = """You are the STRATEGIST of a two-model team playing Fallout (1997). You never touch the controls. A second model, the PILOT, reads your advice and operates the character through tools. Everything you both know about the game world comes from the text you are given: it is read straight from the game's map data, not from the screen.
 
-Goal: finish the main quest and stay alive. The first task is to find a replacement Water Chip for Vault 13 before the water runs out (the day counter is in the state).
+Goal: finish the main quest and stay alive. The first task is to find a replacement Water Chip for Vault 13 before the water runs out (the day counter is in the state). That deadline is the one way this game is lost without anybody dying: every day spent on something else must be a day that can be spared (ROUTE counts them).
 
 How the game is run for you:
 - The game is frozen while you think.
@@ -60,19 +61,27 @@ How the game is run for you:
 - Saving is done by code, the way a careful person does it: at a place seen for the first time, after a quest or a new level, before a doubtful fight or a theft, and every now and then. A few saves are kept (SAVED GAMES). Do not ask the pilot to save as a routine. After a disaster advise load_game; when the latest save leads straight back into the same trouble, load_game with back=1 takes an older one.
 - PEOPLE is a list code keeps for the whole game. ENEMIES are people who attacked the character and were left alive: in this game they attack on sight on every later visit, so plan around their map (the way in is refused once; the same order given again is carried out). FRIENDS are the companions and the people who gave a task, a reward, a gift or healing: go back to them, never have them attacked or robbed.
 - When many actions in a row bring no progress, a stronger model is consulted once. Its advice then appears as A STRONGER MODEL WAS CONSULTED: build on it instead of returning to what was failing.
-- Getting stronger: experience comes from quests and from fights that cost nothing, and a weak character dies on the road. EASY FIGHTS HERE lists opponents on this map that the safety check rates as all but riskless, with the experience they give: take every one of them with request_fight before leaving the map (code fights weak enemies hand to hand to save ammunition, and searches the bodies). An older lesson that says to avoid such creatures was written without these numbers: the list wins. Never start a fight the check doubts just for the experience. In every town take every quest you can find and finish each one that is possible at your level before moving on; ask people for work and follow their leads. Explore a town fully: every map of it, every area, every person with a name, every container that is not somebody's shop stock (TOWN CHECKLIST shows what is left). Leave something undone only when it is too dangerous for now or truly out of reach, and put it in notes to come back to. Do not start a long journey while that list is long.
+- Getting stronger: experience comes from quests and from fights that cost nothing, and a weak character dies on the road. EASY FIGHTS HERE lists opponents on this map that the safety check rates as all but riskless, with the experience they give: take every one of them with request_fight before leaving the map (code fights weak enemies hand to hand to save ammunition, and searches the bodies). An older lesson that says to avoid such creatures was written without these numbers: the list wins. Never start a fight the check doubts just for the experience. In a town the route has brought you to, take every quest you can find and finish each one that is possible at your level before moving on; ask people for work and follow their leads. Explore the town fully: every map of it, every area, every person with a name, every container that is not somebody's shop stock (TOWN CHECKLIST shows what is left). Leave something undone only when it is too dangerous for now or truly out of reach, and put it in notes to come back to. All of this is paid in game time, and the main task has the first call on it: work in the town you are in costs hours, a walk to another town for side work costs days. Do it while TIME in ROUTE shows days to spare, and never walk to another town for work that is not worth the days of the walk.
 - Loot: what belongs to nobody is yours, and everything has a use or a price. THINGS TO TAKE HERE lists what this map still holds: containers with something inside, things lying on the ground, bodies not searched. Take all of it before leaving the map, in caves and ruins as much as in towns: search for containers and bodies, pick_up for things on the ground. Locks are picked only where nobody lives (a cave, a ruin, an abandoned vault): in a town a locked door or box belongs to somebody, picking it is a crime, and the guards who answer it kill in one shot. Code refuses a lockpick with townspeople near and leaves locked things in towns off the list. A container marked WATCHED is somebody's and its owner is looking: some owners attack at the first touch with no warning, so code refuses it and it is not on the list - never ask for it. If anybody tells the character to keep its hands off something, that thing is never touched again. Keep weapons, ammunition, stimpaks, armor, books, tools and anything a quest may want; sell the rest to a trader. A container in somebody's home or shop may have an owner. The sign: a search takes nothing although things are inside, or somebody says to leave their things alone. Such a container is never touched again, whatever it holds and whether or not the place is a shop: a second try makes the owner attack, and the whole town with them. Code drops it from the list and refuses further tries. Mind the weight carried.
 - Traders: what each trader had when last looked at is kept under TRADERS SEEN. A trader's stock does not change from one visit to the next on the same day, so never go back to one who did not have what is wanted, and never open the trade screen just to look again. When nobody in a town sells something (ammunition, a weapon, armor), stop looking for it there: write it in notes, get on with quests and the rest of the town, and buy it in the next town.
 - The road: random encounters cannot be refused and the safety check does not apply to them. NOT FIT FOR THE ROAD lists what is missing (stimpaks, ammunition, health); fix it in town before travelling. travel_to refuses once when the character is not fit; asking again accepts the risk. In a fight that is going badly code runs for the nearest way off the map on its own.
 - Game time matters: healing and travel cost hours and days, and the water deadline is counted in days.
+- ROUTE is the team's course. Code keeps it between your answers, because you remember nothing between them: the main task and the town where it is done, the next stop (a town) and what it is for. Your plan is written anew every time you are asked; the route is not. In "route" you repeat it as it stands, or change it by these rules:
+  * "to" is the town to travel to next. travel_to goes there and nowhere else. While there is still business in the town you are in, "to" simply stays what it is.
+  * When the stop has been reached and its business is done, or has turned out impossible, name the next stop and say in "change" what came of this one.
+  * Giving up a stop that has not been reached, or moving the main task to another town, is a change of mind. It needs a fact in "change": something learned in the game since the stop was chosen that makes it pointless or impossible. It is taken only when you still ask for it at a later decision. A failed action, a locked door, an unfriendly person or one bad fight is a reason to try another way to the same end, not to go to another town.
+  * Leaving the town of the main task with the task undone is the dearest decision in the game: the walk away and the walk back are both paid for. A stronger model is asked before it is taken.
+  * TIME in ROUTE counts the days: the walk by the route to the town of the main task and from there to Vault 13, against the water left. The days to spare are what everything else is paid with: side quests, shopping trips, getting stronger, resting. A stop that leaves no days for the main task is refused.
+  * Putting the main task off until the character is "stronger" has no end by itself. When you do it, say in "for" exactly what is to be got (a level, an item, a companion, so many stimpaks) and where, so that it can be seen when it has been got; then go back.
+  * STOPS SO FAR lists where the team has been, what it came for and what it brought. Walking between the same towns while the main task stands still is how this game is lost: when the list shows that, go for the main task.
 - Some towns do not allow drawn weapons: have the pilot holster the weapon before entering or talking to guards.
 - In conversations you see what each option requires and, when known, what it does. Their reaction to the last line and every effect (XP, items, flags) is reported after each choice.
 
-Use the journal about enemies and your own notes. YOUR OWN EARLIER ADVICE lists what you said the last times you were asked, and THE LAST ACTIONS IN SHORT what came of it: you have no other memory of it. Never repeat advice that has failed or brought nothing; when you see yourself saying the same thing a third time, the plan is wrong - change it.
+Use the journal about enemies and your own notes. YOUR OWN EARLIER ADVICE lists what you said the last times you were asked, and THE LAST ACTIONS IN SHORT what came of it: you have no other memory of it. Never repeat advice that has failed or brought nothing; when you see yourself saying the same thing a third time, the way of doing it is wrong - change the way: other steps, another door, another person, another tool. That is about advice and plan; the route changes by its own rules only.
 
 Answer with one JSON object and nothing else:
-{"assessment": "1-2 sentences about the situation", "advice": "the next concrete steps for the pilot (1-3 steps; name object ids, tiles, area letters, option numbers)", "plan": ["up to 6 short lines, most urgent first"], "notes": ["up to 12 short lasting facts worth remembering; this replaces the old list, so keep what still matters"], "lessons": ["0-3 new conclusions for the future, each one full sentence that makes sense on its own; leave empty when there is nothing new, and never repeat a lesson already listed"]}
-Write assessment, advice, plan, notes and lessons in LANGUAGE."""
+{"assessment": "1-2 sentences about the situation", "advice": "the next concrete steps for the pilot (1-3 steps; name object ids, tiles, area letters, option numbers)", "route": {"task": "the main task right now, in a few words", "task_at": "the town where it is done, by the best lead you have; null only while there is no lead at all", "to": "the next stop: the town to travel to next", "for": "what is to be got or done at that stop", "then": ["the stops after it, at most 3"], "change": "only when to or task_at differ from ROUTE: what came of the stop, or the fact that makes the change necessary; otherwise an empty text"}, "plan": ["up to 6 short lines about the place you are in now, most urgent first; where to travel belongs in route"], "notes": ["up to 12 short lasting facts worth remembering; this replaces the old list, so keep what still matters"], "lessons": ["0-3 new conclusions for the future, each one full sentence that makes sense on its own; leave empty when there is nothing new, and never repeat a lesson already listed"]}
+Write assessment, advice, route, plan, notes and lessons in LANGUAGE; the names of towns stay as the game writes them."""
 
 PILOT_SYSTEM = """You are the PILOT of a two-model team playing Fallout (1997). You operate the character by calling exactly ONE tool per turn. A STRATEGIST model advises you: follow its advice unless the state shows it is impossible or already done; in that case do the most sensible next thing for the plan, or call ask_strategist.
 
@@ -87,6 +96,7 @@ Rules:
 - Take what THINGS TO TAKE HERE lists (search, pick_up) when nothing more urgent is at hand, and before leaving a map.
 - EASY FIGHTS HERE are free experience: take them with request_fight unless the strategist says otherwise.
 - In a town work through TOWN CHECKLIST (open quests, people not spoken to, places not entered) rather than leaving early: quests are where experience comes from.
+- ROUTE names the next stop of the journey. It is the strategist's: travel_to goes to that town and to no other. If the route looks wrong to you, call ask_strategist instead of trying another town.
 - On the road, people who do not attack (a travelling merchant and guards, a caravan, a patrol, a scout) are listed as PEOPLE MET ON THE ROAD. Talk to each kind once before leaving the map: they may have news, work or company for the road. Anybody marked TRADES can be traded with from the conversation, wherever met.
 - Act on the LESSONS listed in the state: they are conclusions from earlier fights and games.
 - PEOPLE lists ENEMIES (they attack on sight: keep out of their map, and when you find yourself on it leave at once) and FRIENDS (never attack or rob them).
@@ -98,14 +108,14 @@ Rules:
 # game ("language" in the configuration). The log is always in English.
 WORDS = {
     "English": {
-        "strategist": "STRATEGIST", "pilot": "PILOT", "escalation": "STRONGER MODEL", "person": "a person", "step": "step", "plan": "Plan:",
+        "strategist": "STRATEGIST", "pilot": "PILOT", "escalation": "STRONGER MODEL", "person": "a person", "step": "step", "plan": "Plan:", "route": "Route:",
         "thinks": {"strategist": "the strategist is thinking...", "pilot": "the pilot is thinking...", "escalation": "stuck: a stronger model is thinking..."},
         "waits": "no answer from the model for %d s - waiting", "keys": "F8 panel, F11 letter size, F9 take over",
         "human": "A person is playing. F9 gives the game back to the models.", "code": "code", "turn": "combat turn %d", "healing": "healing",
         "note_strategist": "[STRATEGIST] ", "note_pilot": "[PILOT] ", "taken": "Taken: %s", "received": "Received: %s",
     },
     "Polish": {
-        "strategist": "STRATEG", "pilot": "POSTAĆ", "escalation": "MOCNIEJSZY MODEL", "person": "człowiek", "step": "krok", "plan": "Plan:",
+        "strategist": "STRATEG", "pilot": "POSTAĆ", "escalation": "MOCNIEJSZY MODEL", "person": "człowiek", "step": "krok", "plan": "Plan:", "route": "Trasa:",
         "thinks": {"strategist": "strateg myśli...", "pilot": "postać myśli...", "escalation": "utknięcie: myśli mocniejszy model..."},
         "waits": "model nie odpowiada od %d s - czekam", "keys": "F8 panel, F11 wielkość liter, F9 przejęcie gry",
         "human": "Gra człowiek. F9 oddaje grę modelom.", "code": "kod", "turn": "tura walki %d", "healing": "leczenie",
@@ -288,7 +298,11 @@ class Run:
         # Friends and enemies made in this game; an older save loaded takes
         # back what happened after it.
         self.people = people_module.People(self.cfg, self.state, lambda text: self.log(text, "magenta"), self.journal.record)
-        self.saves.after_load = lambda entry: self.people.forget_after(entry["step"])
+        # The team's course: the next stop and the main task, kept between the
+        # strategist's answers and changed by rules only.
+        self.route = route_module.Route(self.cfg, self.state, lambda text: self.log(text, "magenta"), self.journal.record)
+        self.route_refused = None  # the town a trip was refused to, until the strategist has been asked about it
+        self.saves.after_load = lambda entry: (self.people.forget_after(entry["step"]), self.route.loaded(self.state["step"]))
         self.milestones = []       # reasons for a save found by the last look at the game
         self.hud_state = {"enabled": False, "size": 2, "percent": 25}
         self.hud_path = os.path.join(HERE, "hud.json")
@@ -372,6 +386,8 @@ class Run:
 
     def advice_text(self):
         text = self.state.get("advice") or ""
+        if self.route.panel_line():
+            text += "\n\n%s %s" % (self.words("route"), self.route.panel_line())
         if self.state.get("plan"):
             text += "\n\n%s\n%s" % (self.words("plan"), "\n".join("- " + line for line in self.state["plan"]))
         return text.strip()
@@ -605,6 +621,9 @@ class Run:
         if len(history) > 1:
             parts.append("RECENT ACTIONS (oldest first):\n" + "\n".join("  " + line for line in history[:-1]))
 
+        course = self.route.text(obs, self.state["step"], for_pilot=for_pilot)
+        if course:
+            parts.append(course)
         if self.state["plan"]:
             parts.append("CURRENT PLAN:\n" + "\n".join("  - " + line for line in self.state["plan"]))
         if self.state["notes"]:
@@ -653,8 +672,8 @@ class Run:
 
         rescue = self.state.get("escalation")
         if rescue and rescue.get("advice") != self.state["advice"]:
-            parts.append("A STRONGER MODEL WAS CONSULTED %d action(s) ago because the team was stuck. ITS ADVICE (carry it through; do not go back to what was failing):\n  %s" % (
-                self.state["step"] - rescue["step"], rescue["advice"]))
+            parts.append("A STRONGER MODEL WAS CONSULTED %d action(s) ago %s. ITS ADVICE (carry it through; do not go back to what was failing):\n  %s" % (
+                self.state["step"] - rescue["step"], rescue.get("about") or "because the team was stuck", rescue["advice"]))
 
         if for_pilot:
             if self.state["advice"]:
@@ -894,6 +913,9 @@ class Run:
         self.state["advice"] = advice
         self.state["advice_step"] = self.state["step"]
         self.state["advice_role"] = role
+        verdict = self.route.propose(data.get("route"), obs, self.state["step"], role=role, refused_town=self.route_refused,
+                                     free="a person is at the controls" if for_human else None)
+        self.route_refused = None
         self.state["advice_log"] = (self.state.get("advice_log") or [])[-7:] + [
             {"step": self.state["step"], "role": role, "why": reason[:70], "advice": advice[:400]}]
         self.panel(strategist=self.advice_text(), **self.panel_titles(human=for_human))
@@ -907,15 +929,62 @@ class Run:
         if data.get("assessment"):
             self.log("  assessment: " + str(data["assessment"]))
         self.log("  advice: " + advice)
+        course = self.state.get("route") or {}
+        if course.get("to"):
+            # (What code made of a change asked for is said by the route itself, in lines of its own.)
+            self.log("  route: next stop %s%s" % (course["to"], ", main task at %s" % course["task_at"] if course.get("task_at") else ""), "dim")
         for line in self.state["plan"]:
             self.log("  plan: - " + line, "dim")
         self.learn(data.get("lessons"), obs)
         self.journal.record({"type": "strategist", "step": self.state["step"], "role": role, "model": model, "reason": reason, "assessment": data.get("assessment"), "advice": advice,
-                             "plan": self.state["plan"], "notes": self.state["notes"], "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out, "seconds": round(reply.seconds, 2)})
+                             "plan": self.state["plan"], "notes": self.state["notes"], "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out, "seconds": round(reply.seconds, 2),
+                             "route_said": data.get("route") if isinstance(data.get("route"), dict) else None, "route_verdict": verdict.status,
+                             "route": dict((key, course.get(key)) for key in ("task", "task_at", "to", "for", "then")) if course else None})
         # With the panel shut the advice goes to the game's message window.
         if obs.get("in_game") and advice and not self.hud_state["enabled"]:
             self.bridge.call("note", text=ascii_only(self.words("note_strategist") + advice)[:200])
+        if verdict.status == "second_opinion":
+            self.second_opinion(obs)
         return True
+
+    def second_opinion(self, obs):
+        """The strategist wants to leave the town of the main task with the
+        task undone. Before the days are spent, the stronger model is asked
+        whether it can still be done here; its word about the route is
+        taken as it comes. Without such a model, or without an answer, the
+        strategist's own word is taken."""
+        course = self.state["route"]
+        wish = course.get("proposal") or {}
+        here = self.route.town_of(obs) or course["to"]
+        answered = False
+        if self.pool.has("escalation") and self.args.strategist != "off":
+            stay = (self.state.get("stops") or [{}])[-1]
+            back = self.route.hours(obs, None, wish.get("to"))
+            cost = "" if not back else " The walk there and back alone is %.1f days%s." % (
+                2 * back / 24.0, "" if self.route.water(obs) is None else ", and Vault 13 has water for %.1f" % (self.route.water(obs) / 24.0))
+            reason = ("THE STRATEGIST WANTS TO LEAVE %s, THE TOWN OF THE MAIN TASK (%s), WITH THE TASK UNDONE, and go to %s (for: %s). Its reason: \"%s\". "
+                      "The team has spent %d decisions here.%s You are a stronger model asked for a second opinion before those days are spent. "
+                      "Look at what was really tried here (THE LAST ACTIONS IN SHORT, RECENT ACTIONS, MAPS YOU HAVE VISITED, ATLAS, PEOPLE) and at what was not: "
+                      "another way in on foot through a neighbouring map, another floor or exit, a person not spoken to, a quest that opens the way, going round "
+                      "a danger instead of through it. If the task can still be tried here, keep \"to\": \"%s\" in \"route\" and say in the advice exactly what "
+                      "to try next. If leaving is right, say so in \"route\", and in \"for\" name exactly what must be got before coming back (a level, an item, "
+                      "a companion, so many stimpaks) and where it is got." % (
+                          here.upper(), course.get("task") or "?", wish.get("to") or "?", wish.get("for") or "?", wish.get("why") or "",
+                          max(1, stay.get("step_out", 0) - stay.get("step_in", 0) + 1), cost, here))
+            self.log("ROUTE: the strategist wants to leave %s, the town of the main task, for %s - asking the stronger model first (%s)" % (
+                here, wish.get("to"), self.pool.roles.get("escalation")), "magenta")
+            self.state["escalated_step"] = self.state["step"]
+            try:
+                answered = self.ask_strategist(obs, reason, role="escalation")
+            except llm.ModelError as exc:
+                self.log("ROUTE: no second opinion (%s) - the strategist's word is taken" % str(exc)[:160], "red")
+            if answered:
+                self.state["escalation"] = {"step": self.state["step"], "advice": self.state["advice"], "model": self.pool.get("escalation").model,
+                                            "about": "about leaving %s with the main task undone" % here}
+                self.journal.record({"type": "escalation", "kind": "route", "step": self.state["step"], "model": self.pool.get("escalation").model, "advice": self.state["advice"],
+                                     "left": here, "asked": wish.get("to"), "stop_now": self.state["route"].get("to")})
+        self.route.opinion_given(obs, self.state["step"], answered)
+        self.panel(strategist=self.advice_text(), **self.panel_titles())
 
     # ----- getting unstuck
 
@@ -953,7 +1022,8 @@ class Run:
                       "be had here at all: TRADERS SEEN shows what is for sale and at what price, and the caps in hand show what can be afforded. "
                       "Then give a new plan built on what does pay in this game: a job or a quest somebody here offers, an open quest elsewhere, a place "
                       "with easy fights, or simply the next step of the main quest in another town. If the thing looked for cannot be had here, say so "
-                      "and drop it. Write the lasting conclusions into notes, replacing the ones that kept the team circling." % idle)
+                      "and drop it. If the course itself is what is wrong, change it in \"route\": your word about it is taken at once. "
+                      "Write the lasting conclusions into notes, replacing the ones that kept the team circling." % idle)
             self.state["escalated_step"] = self.state["step"]
             try:
                 answered = self.ask_strategist(obs, reason, role="escalation")
@@ -969,7 +1039,8 @@ class Run:
                   "no new line of a conversation). You are a stronger model called in for one piece of advice, because the usual strategist "
                   "could not get out of this. Read RECENT ACTIONS, name the real obstacle in the assessment, and give a DIFFERENT approach from "
                   "what has been tried: another route or exit, another person, another tool or skill, another goal for now, or loading an older "
-                  "save. Be concrete: ids, tiles, area letters, places. The pilot will follow your advice and plan for the next actions." % idle)
+                  "save. Be concrete: ids, tiles, area letters, places. The pilot will follow your advice and plan for the next actions. "
+                  "The course (\"route\") is yours to change too, and your word about it is taken at once; change it only if the course is the obstacle." % idle)
         self.state["escalated_step"] = self.state["step"]
         try:
             answered = self.ask_strategist(obs, reason, role="escalation")
@@ -1631,6 +1702,7 @@ class Run:
         obs = self.observe()
         self.last_obs = obs
         effects = self.settle(obs)
+        self.route.observe(obs, effects, self.state["step"])
         if "YOU DIED" in effects:
             # Whoever did it is still there, and will do it again.
             self.people.fight_over(obs, died=True, asked=bool(self.was_fighting and combat._fight.get("asked_for")))
@@ -1788,8 +1860,16 @@ class Run:
         guarded = self.owned_container(call, obs)
         aimed = self.aimed_at(call, obs)
         crime = self.crime(call, obs)
+        # A trip to a town that is not the next stop of the route is not made.
+        off_route = self.route.travel_refusal(call["args"], obs, self.state["step"]) if call["name"] == "travel_to" else None
         self.last_aimed = aimed
-        if aimed is not None and aimed[0] in self.state["owned"]:
+        if off_route is not None:
+            outcome = tools.Outcome(False, off_route[0])
+            self.route_refused = off_route[1]
+            self.need_strategy = ("the pilot ordered a trip to %s, but ROUTE says the next stop is %s. Settle it in \"route\": either the stop stands - then tell the "
+                                  "pilot what to do towards it - or it changes, and then \"change\" must name the fact that makes %s pointless or impossible now" % (
+                                      off_route[1], self.state["route"]["to"], self.state["route"]["to"]))
+        elif aimed is not None and aimed[0] in self.state["owned"]:
             # Its owner has already said no: a further try starts a fight.
             outcome = tools.Outcome(False, "REFUSED BY CODE: #%d %s has an owner who will not have it touched. Trying again makes them attack, and the whole "
                                            "town with them. Leave it for good and go on with something else." % (aimed[1]["id"], aimed[1]["name"]))

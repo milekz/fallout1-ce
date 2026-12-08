@@ -132,6 +132,18 @@
     "talk_counts_for": 25,
     "comment": "When after_steps decisions in a row bring no progress (no experience, quest change, new place, new item or new line of a conversation), the model in the 'escalation' role is asked once for a different approach; then the new advice gets as long again. ./switch-model.sh eskalacja <model> changes who that is. patience_seconds: when that model cannot be reached (errors, a connection cut), the tries end after this long and the game goes on with the usual strategist; a slow answer that does arrive is not cut short. no_gain_steps: after this many decisions with no experience, no quest taken or finished and no new place, the same model is asked to judge the plan itself (0 switches this off). talk_counts_for: lines of conversation not heard before count as progress only this long after the last real gain."
   },
+  "route": {
+    "enabled": true,
+    "confirm_after": 2,
+    "give_way_after": 3,
+    "second_opinion": true,
+    "opinion_holds": 15,
+    "spare_days": 2,
+    "revisit_window": 6,
+    "revisit_count": 2,
+    "stops_shown": 8,
+    "comment": "The team's course, kept by code between the strategist's answers (agent/route.py): the main task and the town where it is done, the next stop and what it is for. travel_to goes to the next stop only. Moving on from a stop that was reached wants a word on what came of it. Giving up a stop that was not reached is taken only when the strategist still asks for it confirm_after decisions later, or after the pilot was refused the trip; a trip refused give_way_after times in a row is made anyway, so that nothing here can end a game. second_opinion: before the town of the main task is left with the task undone, the model in the 'escalation' role is asked once per stay; when it says the task can still be tried there, its advice gets opinion_holds decisions before leaving is on the table again. spare_days: a stop is refused when it leaves fewer days than this beyond the walk the main task needs (to its town and on to Vault 13), as long as going straight for the main task still fits. revisit_window, revisit_count: moving on to a town that was a stop revisit_count times among the last revisit_window stops is likewise taken only when asked for twice, and the strategist is shown what those visits brought (the town of the main task is exempt). stops_shown: how many past stops the strategist sees."
+  },
   "deaths": {
     "stop_after_same_place": 3,
     "comment": "One death can be bad luck: the models load a save and play on. After this many deaths on the same map the run stops, so that the cause can be looked into; 0 never stops. Every death writes death-step-N.txt in the run folder. The game's own ending when Vault 13 runs out of water (no death: the game goes back to the main menu) is counted the same way, all such endings together, and writes gameover-step-N.txt."

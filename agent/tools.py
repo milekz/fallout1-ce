@@ -124,7 +124,7 @@ STEAL_TOOLS = [
 ]
 
 WORLDMAP_TOOLS = [
-    _tool("travel_to", "Travel on the world map to a town (by name) or to coordinates. Long trips are made in legs; call again to continue.",
+    _tool("travel_to", "Travel on the world map to a town (by name) or to coordinates. Long trips are made in legs; call again to continue. A trip to a town goes to the next stop of ROUTE only.",
           {"town": {"type": "string"}, "x": {"type": "integer"}, "y": {"type": "integer"}}),
     _tool("enter_location", "Enter the place where you are standing on the world map."),
     _tool("write_note", "Add a lasting note.", {"text": {"type": "string"}}, ["text"]),

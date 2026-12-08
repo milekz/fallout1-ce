@@ -1812,6 +1812,16 @@ void write_travel(JsonWriter& w)
         // 36000 ticks make an hour.
         w.kint("hours", (worldmap_travel_ticks(x, y, townX, townY, NULL) + 18000) / 36000);
         w.kint("hours_to_vault13", (worldmap_travel_ticks(townX, townY, homeX, homeY, NULL) + 18000) / 36000);
+        // From this town to every town, in the order of this list: what a
+        // stop on the way costs can be counted before the first step.
+        w.key("hours_to");
+        w.beginArray();
+        for (int other = 0; other < TOWN_COUNT; other++) {
+            int otherX = kTownGrid[other][0] * 50 + 25;
+            int otherY = kTownGrid[other][1] * 50 + 25;
+            w.vint((worldmap_travel_ticks(townX, townY, otherX, otherY, NULL) + 18000) / 36000);
+        }
+        w.endArray();
         w.endObject();
     }
     w.endArray();
