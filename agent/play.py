@@ -178,6 +178,19 @@ def merge(base, extra):
     return out
 
 
+def advice_of(reply):
+    """(the JSON object, the advice) of a strategist's answer. A model that
+    answers in plain words has its words taken as the advice. An answer cut
+    off by the token limit is something else: a broken JSON object whose
+    beginning is the assessment, and that is not passed on as advice."""
+    data = llm.extract_json(reply.text) or {}
+    if data:
+        return data, str(data.get("advice") or "").strip()
+    text = (reply.text or "").strip()
+    broken = reply.finish == "length" or text.startswith(("{", "```"))
+    return data, "" if broken else text[:600]
+
+
 class Run:
     def __init__(self, args):
         self.args = args
@@ -859,16 +872,15 @@ class Run:
         limits = {"patience": float((self.cfg.get("stuck") or {}).get("patience_seconds", 300))} if role == "escalation" else {}
         reply = self.ask(role, system, user, json_mode=True, images=self.frame("strategist"), **limits)
         model = self.pool.get(role).model
-        data = llm.extract_json(reply.text) or {}
-        advice = str(data.get("advice") or reply.text.strip()[:600] or "").strip()
+        data, advice = advice_of(reply)
         if not advice:
-            # Thinking can eat the whole answer budget and leave nothing. Ask
-            # once more, briefly; failing that, the previous advice stands.
-            self.log("%s (%s, %.1fs): empty answer (finish: %s, %d tokens) - asking again" % (
+            # Thinking can eat the whole answer budget and leave nothing, or
+            # an answer cut off in the middle. Ask once more, briefly; failing
+            # that, the previous advice stands.
+            self.log("%s (%s, %.1fs): no usable answer (finish: %s, %d tokens) - asking again" % (
                 name, model, reply.seconds, reply.finish, reply.tokens_out), "cyan")
             reply = self.ask(role, system, user + "\nBe brief: decide quickly and keep every text short.", json_mode=True, **limits)
-            data = llm.extract_json(reply.text) or {}
-            advice = str(data.get("advice") or reply.text.strip()[:600] or "").strip()
+            data, advice = advice_of(reply)
         if not advice:
             self.log("%s: no answer again - the previous advice stands" % name, "cyan")
             self.journal.record({"type": "strategist", "step": self.state["step"], "role": role, "model": model, "reason": reason, "failed": True, "advice": self.state["advice"],
