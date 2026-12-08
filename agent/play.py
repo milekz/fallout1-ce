@@ -1149,7 +1149,10 @@ class Run:
                 break
         thought = (reply.text or reply.reasoning or "").strip().replace("\n", " ")[:400]
         if not reply.tool_calls:
-            return thought, {"name": "wait", "args": {"seconds": 2}} if obs["mode"] == "map" else {"name": "press_key", "args": {"key": "escape"}}, reply
+            # No tool call twice over. Escape closes whatever screen lies over
+            # the map; outside a game (main menu) it would close the program.
+            closing = obs.get("in_game") and obs["mode"] != "map"
+            return thought, {"name": "press_key", "args": {"key": "escape"}} if closing else {"name": "wait", "args": {"seconds": 2}}, reply
         return thought, reply.tool_calls[0], reply
 
     # ----- housekeeping done by code

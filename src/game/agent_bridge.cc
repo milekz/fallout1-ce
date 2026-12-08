@@ -5596,6 +5596,12 @@ void handle_request(const Request& request)
                     send_error(id, "unknown key: " + name);
                     return;
                 }
+                if (code == KEY_ESCAPE && g_keySteps.empty() && current_mode() == AGENT_MODE_MAIN_MENU) {
+                    // On the main menu Escape means one thing: leave the program.
+                    key_script_clear();
+                    send_error(id, "not pressed: on the main menu Escape closes the game. There is no screen to close here: start a new game or load one");
+                    return;
+                }
                 key_script_add(code, (unsigned int)request.num("delay", 350));
                 if (comma == std::string::npos) {
                     break;
@@ -6053,7 +6059,14 @@ void agent_bridge_tick()
     if (g_running) {
         unsigned int now = agent_bridge_ticks();
         if (g_keyIndex < g_keySteps.size() && now - g_keyTime >= g_keySteps[g_keyIndex].delay) {
-            GNW_add_input_buffer(g_keySteps[g_keyIndex].code);
+            // Keys are pressed one after another over a second or more, and
+            // the game can end in between (Vault 13 out of water while the
+            // character sleeps): an Escape meant to close a screen would then
+            // reach the main menu, where it closes the whole program.
+            int code = g_keySteps[g_keyIndex].code;
+            if (code != KEY_ESCAPE || current_mode() != AGENT_MODE_MAIN_MENU) {
+                GNW_add_input_buffer(code);
+            }
             g_keyIndex++;
             g_keyTime = now;
         }

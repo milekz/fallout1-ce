@@ -928,14 +928,17 @@ def rest(args, ctx):
             break
         last = current
 
+    # Close the Pip-Boy. When the game ended during the rest (Vault 13 out of
+    # water at midnight) there is nothing left to close: the screen is the
+    # main menu by then, and Escape there closes the whole program.
     for _ in range(6):
         current = bridge.observe(map=False)
-        if current["mode"] == "map":
+        if current["mode"] == "map" or not current.get("in_game"):
             break
         bridge.call("key", key="enter" if current["mode"] == "message_box" else "escape")
     current = bridge.observe(map=False)
     if not current.get("in_game"):
-        return Outcome(False, "FAILED: something interrupted the rest")
+        return Outcome(False, "FAILED: the rest was cut short, the game is no longer in play")
     hours_passed = (current["time"]["ticks"] - before) / 36000.0
     if hours_passed < 0.1:
         return Outcome(False, "FAILED: the game did not let you rest")

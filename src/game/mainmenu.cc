@@ -322,6 +322,12 @@ int main_menu_loop()
     AgentModeScope agentModeScope(AGENT_MODE_MAIN_MENU);
     in_main_menu = true;
 
+    // CE (agent): a key the bot pressed to close a screen of a game that has
+    // just ended must not act on this menu, where Escape leaves the program.
+    if (agent_bridge_blocks_input()) {
+        flush_input_buffer();
+    }
+
     bool oldCursorIsHidden = mouse_hidden();
     if (oldCursorIsHidden) {
         mouse_show();
