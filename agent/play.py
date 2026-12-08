@@ -87,6 +87,7 @@ Rules:
 - Take what THINGS TO TAKE HERE lists (search, pick_up) when nothing more urgent is at hand, and before leaving a map.
 - EASY FIGHTS HERE are free experience: take them with request_fight unless the strategist says otherwise.
 - In a town work through TOWN CHECKLIST (open quests, people not spoken to, places not entered) rather than leaving early: quests are where experience comes from.
+- On the road, people who do not attack (a travelling merchant and guards, a caravan, a patrol, a scout) are listed as PEOPLE MET ON THE ROAD. Talk to each kind once before leaving the map: they may have news, work or company for the road. Anybody marked TRADES can be traded with from the conversation, wherever met.
 - Act on the LESSONS listed in the state: they are conclusions from earlier fights and games.
 - PEOPLE lists ENEMIES (they attack on sight: keep out of their map, and when you find yourself on it leave at once) and FRIENDS (never attack or rob them).
 - At the start of a new game you may take a ready-made character or build your own with create_character; follow the strategist's advice on which.
@@ -752,7 +753,7 @@ class Run:
         game_map = obs["map"]
         town = game_map.get("town")
         if not town:
-            return None
+            return self.road_people(obs)
         lines = []
 
         quests = [quest for quest in obs.get("quests") or [] if not quest.get("completed")]
@@ -803,6 +804,26 @@ class Run:
         if not lines:
             return None
         return "TOWN CHECKLIST - %s (finish what is possible here before moving on):\n%s" % (town, "\n".join("  " + line for line in lines))
+
+    def road_people(self, obs):
+        """People met outside the towns who do not attack: a travelling
+        merchant with guards, a caravan, a patrol. No town checklist covers
+        them, and a model in a hurry walks past: they are listed until each
+        has been spoken to (or has refused) once at this meeting."""
+        road = self.state.get("road_talked") or {}
+        done = road.get("names") or []
+        met = [critter for critter in obs.get("critters", [])
+               if critter.get("can_talk") and not critter.get("dead") and not critter.get("party_member") and not critter.get("hostile")
+               and critter["name"] not in done]
+        if not met:
+            return None
+        traders = set(critter["name"] for critter in met if critter.get("trades"))
+        strangers = sorted(set(critter["name"] for critter in met))
+        return ("PEOPLE MET ON THE ROAD, not spoken to yet: %s. They do not attack. Talk to each kind once before leaving this map: they may "
+                "have news, work or company for the road%s. One who will not talk costs one try." % (
+                    ", ".join("%s (TRADES)" % name if name in traders else name for name in strangers[:10]),
+                    "; with one who TRADES, open the trade from the conversation (sell what you do not need, buy ammunition and stimpaks: "
+                    "the next shop may be days away)" if traders else ""))
 
     def frame(self, role):
         """PNG of the screen for a model, when screenshots are switched on."""
@@ -1253,10 +1274,20 @@ class Run:
                     alias = self.world.alias(obs["map"]["file"], obs["map"].get("level", 0), area["id"])
                     if alias not in entered:
                         entered.append(alias)
+            # People met on the road are new at every meeting: who has been
+            # spoken to there is kept for the visit only.
+            if not obs["map"].get("town") and obs["mode"] in ("map", "combat", "dialog", "barter"):
+                road = self.state.get("road_talked") or {}
+                came = self.prev_obs is None or not self.prev_obs.get("in_game") or self.prev_obs.get("mode") in ("worldmap", "townmap")
+                if road.get("place") != place or (came and obs["mode"] == "map"):
+                    self.state["road_talked"] = {"place": place, "names": []}
             if obs["mode"] == "dialog" and obs.get("dialog"):
                 person = "%s|%s" % (place.split("/")[0], obs["dialog"].get("npc", "?"))
                 if person not in self.state["talked"]:
                     self.state["talked"] = (self.state["talked"] + [person])[-600:]
+                road = self.state.get("road_talked") or {}
+                if road.get("place") == place and obs["dialog"].get("npc") not in road["names"]:
+                    road["names"].append(obs["dialog"].get("npc"))
                 line = "%s/%s/%s" % (obs["map"]["file"], obs["dialog"].get("npc", "?"), obs["dialog"].get("node", "?"))
                 if line not in self.state["seen_lines"]:
                     self.state["seen_lines"] = (self.state["seen_lines"] + [line])[-600:]
@@ -1367,6 +1398,9 @@ class Run:
         the second refusal crosses the person off."""
         key, name, hour = self.refused
         self.refused = None
+        road = self.state.get("road_talked") or {}
+        if road.get("place") and road["place"].split("/")[0] == key.split("|")[0] and name not in road["names"]:
+            road["names"].append(name)
         said = [message for message in messages if any(phrase in message.lower() for phrase in NOT_NOW)]
         night = hour >= 1900 or hour < 700
         if said or night:

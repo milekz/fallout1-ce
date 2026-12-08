@@ -364,7 +364,8 @@ def render(obs, world=None, opts=None):
 
     dialog = obs.get("dialog")
     if dialog and mode == "dialog":
-        lines.append("CONVERSATION WITH: %s" % dialog.get("npc", "?"))
+        lines.append("CONVERSATION WITH: %s%s" % (dialog.get("npc", "?"), {
+            True: " - this person TRADES: the barter tool opens the trade from here", False: " - this person does not trade (barter will not open)"}.get(dialog.get("trades"), "")))
         if dialog.get("last_choice_reaction"):
             lines.append("Their reaction to your last line: %s" % dialog["last_choice_reaction"])
         lines.append("THEY SAY: " + dialog.get("reply", "").strip())

@@ -2307,6 +2307,14 @@ void write_world(JsonWriter& w, const Request& request)
             // Experience for killing it.
             w.kint("xp", critter_kill_exps(obj));
             w.kbool("can_talk", obj_action_can_talk_to(obj) && critter_body_type(obj) == BODY_TYPE_BIPED);
+            // Whether the trade button of a conversation works with them:
+            // the game goes by this mark of the kind of person.
+            {
+                Proto* critterProto;
+                if (proto_ptr(obj->pid, &critterProto) != -1 && (critterProto->critter.data.flags & CRITTER_BARTER) != 0) {
+                    w.kbool("trades", true);
+                }
+            }
             if (isPartyMember(obj)) {
                 w.kbool("party_member", true);
                 Object* armor = inven_worn(obj);
@@ -2503,6 +2511,8 @@ void write_dialog(JsonWriter& w)
         w.kstr("npc", safe_name(dialog_target));
         if (FID_TYPE(dialog_target->fid) == OBJ_TYPE_CRITTER) {
             w.kint("npc_reaction", reaction_get(dialog_target));
+            Proto* targetProto;
+            w.kbool("trades", proto_ptr(dialog_target->pid, &targetProto) != -1 && (targetProto->critter.data.flags & CRITTER_BARTER) != 0);
         }
     }
     const char* script = agent_program_name(info.program);
