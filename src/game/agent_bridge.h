@@ -100,6 +100,10 @@ void agent_bridge_on_display_print(const char* text);
 void agent_bridge_on_float_text(Object* owner, const char* text);
 void agent_bridge_on_attack(Object* attacker, Object* defender, int defenderDamage, int defenderFlags, int attackerDamage, int attackerFlags);
 void agent_bridge_on_event(const char* type, const char* detail);
+// A script put one of the player's skills (`isSkill`) or SPECIAL stats to a
+// roll: which one, the modifier the script gave, the value rolled against
+// and what came out (a ROLL_* value).
+void agent_bridge_on_roll(bool isSkill, int which, int modifier, int level, int roll);
 void agent_bridge_set_box(const char* title, const char** body, int bodyLength);
 void agent_bridge_clear_box();
 void agent_bridge_mouse_state(int* dx, int* dy, int* buttons);

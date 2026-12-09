@@ -62,6 +62,7 @@
 #include "game/proto.h"
 #include "game/reaction.h"
 #include "game/scripts.h"
+#include "game/roll.h"
 #include "game/skill.h"
 #include "game/stat.h"
 #include "game/tile.h"
@@ -94,6 +95,7 @@ void agent_bridge_on_display_print(const char* text) { }
 void agent_bridge_on_float_text(Object* owner, const char* text) { }
 void agent_bridge_on_attack(Object* attacker, Object* defender, int defenderDamage, int defenderFlags, int attackerDamage, int attackerFlags) { }
 void agent_bridge_on_event(const char* type, const char* detail) { }
+void agent_bridge_on_roll(bool isSkill, int which, int modifier, int level, int roll) { }
 void agent_bridge_set_box(const char* title, const char** body, int bodyLength) { }
 void agent_bridge_clear_box() { }
 void agent_bridge_mouse_state(int* dx, int* dy, int* buttons) { *dx = 0; *dy = 0; *buttons = 0; }
@@ -6324,6 +6326,48 @@ void agent_bridge_on_event(const char* type, const char* detail)
     if (detail != NULL && detail[0] != '\0') {
         w.kstr("detail", detail);
     }
+    w.endObject();
+    add_event(w.s);
+}
+
+// What a line of a conversation leads to is often decided by a roll the
+// player never sees: the script rolls a skill or a stat and goes one way or
+// the other. The roll is told, so that a line that failed is known for what
+// it was: a chance that did not come up, not a line that never works.
+void agent_bridge_on_roll(bool isSkill, int which, int modifier, int level, int roll)
+{
+    if (!agent_bridge_active) {
+        return;
+    }
+
+    int chance;
+    const char* name;
+    if (isSkill) {
+        if (which < 0 || which >= SKILL_COUNT) {
+            return;
+        }
+        name = kSkillIds[which];
+        chance = level + modifier;
+    } else {
+        if (which < 0 || which >= 7) {
+            return;
+        }
+        name = kSpecialIds[which];
+        chance = (level + modifier) * 10;
+    }
+    chance = chance < 0 ? 0 : (chance > 100 ? 100 : chance);
+
+    JsonWriter w;
+    w.beginObject();
+    w.kstr("type", "roll");
+    w.kstr("kind", isSkill ? "skill" : "stat");
+    w.kstr("name", name);
+    w.kint("level", level);
+    w.kint("mod", modifier);
+    w.kint("chance", chance);
+    w.kbool("passed", roll == ROLL_SUCCESS || roll == ROLL_CRITICAL_SUCCESS);
+    w.kbool("critical", roll == ROLL_CRITICAL_SUCCESS || roll == ROLL_CRITICAL_FAILURE);
+    w.kstr("screen", kModeNames[current_mode()]);
     w.endObject();
     add_event(w.s);
 }

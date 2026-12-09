@@ -358,6 +358,10 @@ static void op_roll_vs_skill(Program* program)
             Script* script;
             if (scr_ptr(sid, &script) != -1) {
                 roll = skill_result(object, skill, modifier, &(script->howMuch));
+                // CE (agent): the roll behind a line of a conversation is told.
+                if (object == obj_dude) {
+                    agent_bridge_on_roll(true, skill, modifier, skill_level(object, skill), roll);
+                }
             }
         }
     } else {
@@ -402,6 +406,10 @@ static void op_do_check(Program* program)
             case STAT_AGILITY:
             case STAT_LUCK:
                 roll = stat_result(object, stat, mod, &(script->howMuch));
+                // CE (agent): the roll behind a line of a conversation is told.
+                if (object == obj_dude) {
+                    agent_bridge_on_roll(false, stat, mod, stat_level(object, stat), roll);
+                }
                 break;
             default:
                 int_debug("\nScript Error: %s: op_do_check: Stat out of range", program->name);

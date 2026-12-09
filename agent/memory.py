@@ -367,20 +367,68 @@ class Knowledge:
                 lines.append("%s: %s" % (name, ", ".join("%s \"%s\"" % (entry["file"], entry.get("name", "")) for entry in entries)))
         return lines
 
-    def option_effects(self, script, proc):
-        """What the script behind a dialog option may do, as one line."""
+    def option_effects(self, script, proc, player=None):
+        """What the script behind a dialog option may do, as one line. A line
+        decided by a roll says so first: which skill or stat, the chance the
+        character has right now, and what follows either way."""
         if not proc:
             return None
         base = os.path.splitext(os.path.basename(script.replace("\\", "/")))[0].lower()
         entry = self.dialogs.get(base, {}).get(proc.lower())
         if not entry:
             return None
+        if entry.get("roll"):
+            return roll_text(entry["roll"], player)
         parts = []
         if entry.get("effects"):
             parts.append("may: " + ", ".join(entry["effects"][:6]))
         if entry.get("says"):
-            parts.append("they answer: \"%s\"" % entry["says"][:110])
+            parts.append(answer_text(entry))
         return "; ".join(parts) or None
+
+
+STAT_KEYS = {"Strength": "ST", "Perception": "PE", "Endurance": "EN", "Charisma": "CH", "Intelligence": "IN", "Agility": "AG", "Luck": "LK"}
+
+
+def answer_text(branch):
+    """'they answer in anger "...", and the talk ends there'."""
+    text = "they answer%s: \"%s\"" % ({"bad": " in anger", "good": " kindly"}.get(branch.get("mood"), ""), branch["says"][:110])
+    if branch.get("ends"):
+        text += " and the talk ends there"
+    return text
+
+
+def roll_chance(roll, player):
+    """The character's chance at a roll a script makes, in percent, or None
+    when the modifier or the character's value is not known. A skill passes
+    when a roll of 1-100 is not above skill + modifier, a stat when a roll of
+    1-10 is not above stat + modifier."""
+    if roll.get("mod") is None or not player:
+        return None
+    if roll["kind"] == "skill":
+        level = (player.get("skills") or {}).get(roll["name"].replace(" ", "_"))
+        return None if level is None else max(0, min(100, level + roll["mod"]))
+    level = (player.get("special") or {}).get(STAT_KEYS.get(roll["name"], ""))
+    return None if level is None else max(0, min(10, level + roll["mod"])) * 10
+
+
+def roll_text(roll, player=None):
+    what = "%s%s" % (roll["name"].capitalize() if roll["kind"] == "skill" else roll["name"], " skill" if roll["kind"] == "skill" else "")
+    how = "" if not roll.get("mod") else " at %+d" % roll["mod"]
+    if roll.get("mod") is None:
+        how = " (modifier not known)"
+    chance = roll_chance(roll, player)
+    text = "DECIDED BY A HIDDEN ROLL of your %s%s%s" % (what, how, ": %d%% chance now" % chance if chance is not None else "")
+
+    def branch(side):
+        parts = []
+        if side.get("says"):
+            parts.append(answer_text(side))
+        if side.get("effects"):
+            parts.append("may: " + ", ".join(side["effects"][:4]))
+        return "; ".join(parts) or "what follows is not known"
+
+    return "%s. If it passes - %s. If it fails - %s" % (text, branch(roll.get("pass") or {}), branch(roll.get("fail") or {}))
 
 
 class DialogMemory:
@@ -397,27 +445,48 @@ class DialogMemory:
     def _key(dialog, option):
         return "%s|%s|%s|%s" % (os.path.basename(dialog.get("script", "")).lower(), dialog.get("reply_msg"), option.get("msg"), option.get("text", "")[:40])
 
-    def annotate(self, dialog, knowledge=None):
+    def annotate(self, dialog, knowledge=None, player=None):
         for option in dialog.get("options", []):
             notes = []
             if knowledge is not None:
-                static = knowledge.option_effects(dialog.get("script", ""), option.get("leads_to"))
+                static = knowledge.option_effects(dialog.get("script", ""), option.get("leads_to"), player)
                 if static:
                     notes.append("script: " + static)
             seen = self.data.get(self._key(dialog, option))
             if seen:
-                notes.append("picked %dx before, result: %s" % (seen["count"], "; ".join(seen["effects"][:5]) or "nothing visible"))
+                notes.append(self.seen_text(seen))
             if notes:
                 option["known"] = " | ".join(notes)
+
+    @staticmethod
+    def seen_text(seen):
+        """What picking this line brought before. A line that was answered in
+        more than one way is shown with every answer and how often it came:
+        its outcome is not fixed."""
+        answers = seen.get("answers") or {}
+        other = [effect for effect in seen["effects"] if not effect.startswith("they answered")]
+        if len(answers) > 1:
+            told = "; ".join("%dx they answered: %s" % (count, reply) for reply, count in sorted(answers.items(), key=lambda pair: -pair[1])[:4])
+            return "picked %dx before, NOT always with the same outcome: %s%s" % (seen["count"], told, "; also: " + "; ".join(other[:4]) if other else "")
+        return "picked %dx before, result: %s" % (seen["count"], "; ".join(seen["effects"][:5]) or "nothing visible")
 
     def record(self, dialog, option, effects, reply):
         entry = self.data.setdefault(self._key(dialog, option), {"count": 0, "effects": [], "text": option.get("text", "")[:120]})
         entry["count"] += 1
         merged = list(entry["effects"])
         for effect in effects:
-            if effect not in merged and not effect.startswith("screen changed"):
+            # The roll behind a line is told every time it is made; what is
+            # kept is what the line brought.
+            if effect not in merged and not effect.startswith(("screen changed", "HIDDEN ROLL")):
                 merged.append(effect)
         if reply:
+            # Every answer this line ever got, with how often: a line decided
+            # by a roll is answered now one way, now the other.
+            answers = entry.setdefault("answers", {})
+            for old in merged:
+                if old.startswith("they answered: ") and not answers:
+                    answers[old[len("they answered: "):]] = max(1, entry["count"] - 1)
+            answers[reply[:120]] = answers.get(reply[:120], 0) + 1
             merged = [effect for effect in merged if not effect.startswith("they answered")]
             merged.append("they answered: " + reply[:120])
         entry["effects"] = merged[:8]

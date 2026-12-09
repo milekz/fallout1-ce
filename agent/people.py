@@ -22,6 +22,7 @@ DEFAULTS = {
     "enabled": True,
     "warn_again_after": 12,   # the way to an enemy's map is refused once; the same order within this many decisions goes through
     "on_sight_within": 3,     # attacked this soon after arriving on a map, unprovoked: they attack on sight whatever the character does
+    "after_talk_within": 3,   # a fight this soon after a talk with the attacker was made by the talk: taken back with a loaded save, every time
     "friends_shown": 14,
     "enemies_shown": 10,
 }
@@ -110,6 +111,10 @@ class People:
             if event.get("defender_is_you") or event.get("defender") in with_you:
                 if event["attacker"] not in with_you:
                     self.attackers.add(event["attacker"])
+        # Who was spoken with last, and when: a fight that follows a talk at
+        # once was made by the talk (see `fight_over`).
+        if obs and obs.get("mode") == "dialog" and (obs.get("dialog") or {}).get("npc"):
+            self.state["people"]["last_talk"] = [obs["dialog"]["npc"], self.state["step"]]
         self._friends_from(before, obs, effects)
         if _on_a_map(obs):
             self.snap_before, self.snap = self.snap, self._snapshot(obs)
@@ -129,7 +134,13 @@ class People:
         An enemy made by something the character did is taken back when a
         save from before it is loaded. One that attacked unprovoked, right
         after the character arrived, attacks on sight in any case and stays;
-        so does one that turns up again after having been taken back."""
+        so does one that turns up again after having been taken back.
+
+        Not so a fight that follows a talk with the attacker at once: the
+        talk made it, however often it has happened. Such a person (a guard
+        who stops everybody and whose lines are rolls of a skill) does not
+        attack on sight after a loaded save; he asks again. He and those who
+        fight at his side are taken back with the save like anybody else."""
         attackers, self.attackers = self.attackers, set()
         if not self.on or not attackers:
             return
@@ -146,24 +157,30 @@ class People:
             return
         arrived = next((pair[1] for pair in (self.arrival, self.arrival_before) if pair and pair[0] == then["place"]), None)
         on_sight = not asked and arrived is not None and self.state["step"] - arrived <= int(self.settings["on_sight_within"])
+        talk = self.state["people"].get("last_talk") or [None, -99]
+        talked = talk[0] if self.state["step"] - talk[1] <= int(self.settings["after_talk_within"]) and talk[0] in attackers else None
+        talk_teams = set(team for (name, team) in then["groups"] if name == talked) if talked else set()
         for (name, team), count in sorted(then["groups"].items(), key=lambda item: str(item[0])):
             if name not in attackers:
                 continue
+            by_talk = talked is not None and (name == talked or team in talk_teams)
             entry = next((entry for entry in self.enemies if entry["place"] == then["place"] and entry["name"] == name and entry.get("team") == team), None)
             again = [then["place"], name] in self.state["people"]["dropped"]
             if entry is not None:
                 entry["count"] = count
-                entry["sticky"] = bool(entry.get("sticky") or on_sight)
+                entry["sticky"] = bool(entry.get("sticky") or (on_sight and not by_talk))
                 continue
             entry = dict((key, then[key]) for key in ("place", "map", "map_index", "where", "town"))
-            entry.update({"name": name, "team": team, "count": count, "step": self.state["step"], "sticky": bool(on_sight or again),
-                          "how": ("attacked you on sight" if on_sight else "attacked you") + (" and killed you" if died else ", you ran" if fled or left else "")})
+            how = "attacked you after your talk with %s went wrong" % talked if by_talk else "attacked you on sight" if on_sight else "attacked you"
+            entry.update({"name": name, "team": team, "count": count, "step": self.state["step"], "sticky": bool((on_sight or again) and not by_talk),
+                          "how": how + (" and killed you" if died else ", you ran" if fled or left else "")})
             self.enemies.append(entry)
             del self.enemies[:-40]
             # Whoever fights the character is no friend any more.
             for friend in [friend for friend in self.friends if friend["name"] == name and friend.get("map") == then["map"] and friend.get("kind") != "companion"]:
                 self.friends.remove(friend)
-            self.log("ENEMY: %s%s (%s) - attacks on sight from now on" % (name, " x%d" % count if count > 1 else "", then["where"]))
+            self.log("ENEMY: %s%s (%s) - %s" % (name, " x%d" % count if count > 1 else "", then["where"],
+                                               "after a talk that went wrong: taken back when a save from before it is loaded" if by_talk else "attacks on sight from now on"))
             self.record({"type": "enemy", "step": self.state["step"], "name": name, "team": team, "count": count, "place": then["place"], "where": then["where"]})
 
     def _strike_off_the_dead(self, obs):

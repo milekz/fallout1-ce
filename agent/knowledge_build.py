@@ -2,7 +2,8 @@
 """Builds the offline knowledge base from the game's own files.
 
     python3 agent/knowledge_build.py              dialogs and maps
-    python3 agent/knowledge_build.py --maps-only  only the atlas of maps
+    python3 agent/knowledge_build.py --maps-only     only the atlas of maps
+    python3 agent/knowledge_build.py --dialogs-only  only the dialogs
 
 It starts the game in agent mode, reads every dialog script (.int) and its
 texts (.msg) through the game's file system, and writes
@@ -19,7 +20,10 @@ really works in the throwaway folder, and stops if it does not.
 The analysis is static. It reads the bytecode of the procedure an option
 leads to and lists the effects found there; which of them really happen can
 depend on rolls and conditions the analysis does not evaluate, so every effect
-is a possibility, not a promise.
+is a possibility, not a promise. One case is followed through: a line whose
+procedure rolls a skill or a stat once and goes one of two ways. For it the
+roll is written down with what follows when it passes and when it fails, so
+that the line is not mistaken for one that always ends the same way.
 """
 
 import argparse
@@ -40,6 +44,8 @@ import bridge as bridge_module  # noqa: E402
 
 PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC = 0xC001, 0x9001, 0xA001, 0x9801
 OP_CALL = 0x8005
+OP_JUMP, OP_IF, OP_NOT, OP_NEGATE = 0x8004, 0x802F, 0x8045, 0x8046
+MOODS = {49: "good", 51: "bad"}  # the way a line is said (50 is neutral)
 
 SKILLS = ["small guns", "big guns", "energy weapons", "unarmed", "melee weapons", "throwing", "first aid", "doctor", "sneak",
           "lockpick", "steal", "traps", "science", "repair", "speech", "barter", "gambling", "outdoorsman"]
@@ -63,6 +69,7 @@ OPS = {
     "game_time_hour": (0, True), "cur_map_index": (0, True), "has_trait": (3, True), "random": (2, True), "get_pc_stat": (1, True),
     "difficulty_level": (0, True), "combat_difficulty": (0, True), "elevation": (1, True), "obj_pid": (1, True), "tile_num": (1, True),
     "play_gmovie": (1, False), "endgame_slideshow": (0, False), "endgame_movie": (0, False), "terminate_combat": (0, False),
+    "game_ticks": (1, True), "add_timer_event": (3, False),
 }
 
 
@@ -114,14 +121,24 @@ class Script:
         return self.data[offset:end if end != -1 else offset].decode("latin-1")
 
     def analyse(self, proc):
-        """Linear pass over one procedure with a toy stack for constants."""
-        info = {"effects": [], "calls": [], "reply": None, "options": [], "ends": False}
+        """Linear pass over one procedure with a toy stack for constants.
+
+        A roll of a skill or a stat that an `if` tests at once is followed
+        into its two branches: `rolls` says which procedure is called when
+        the roll passes and which when it fails. That is how most lines of a
+        conversation that can go either way are written."""
+        info = {"effects": [], "calls": [], "reply": None, "options": [], "ends": False, "mood": None, "rolls": []}
         if proc["body"] <= 0:
             return info
         data = self.data
         stack = []
+        called = []   # (position, procedure)
+        jumps = []    # (position, target)
+        said = []     # (position, message, the talk ends on it, mood)
+        done = []     # (position, effect)
         position = proc["body"]
         while position + 2 <= proc["end"]:
+            at = position
             opcode = struct.unpack(">H", data[position:position + 2])[0]
             position += 2
             if opcode in (PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC):
@@ -138,6 +155,30 @@ class Script:
                 target = stack[-1] if stack else None
                 if isinstance(target, int) and 0 <= target < len(self.procs):
                     info["calls"].append(target)
+                    called.append((at, target))
+                stack = []
+                continue
+            if opcode == OP_NEGATE:
+                if stack:
+                    stack[-1] = -stack[-1] if isinstance(stack[-1], int) else None
+                continue
+            if opcode == OP_NOT:
+                if stack:
+                    top = stack[-1]
+                    stack[-1] = ({"passed": "failed", "failed": "passed"}[top[0]], top[1]) if isinstance(top, tuple) and top[0] in ("passed", "failed") else None
+                continue
+            if opcode == OP_IF:
+                # Below the condition lies the address the script jumps to
+                # when the condition does not hold.
+                condition = stack.pop() if stack else None
+                otherwise = stack.pop() if stack else None
+                if isinstance(condition, tuple) and condition[0] in ("passed", "failed") and isinstance(otherwise, int):
+                    info["rolls"][condition[1]].update({"if_at": at, "else_at": otherwise, "negated": condition[0] == "failed"})
+                stack = []
+                continue
+            if opcode == OP_JUMP:
+                if stack and isinstance(stack[-1], int):
+                    jumps.append((at, stack[-1]))
                 stack = []
                 continue
             name = self.names.get(opcode)
@@ -147,9 +188,33 @@ class Script:
             arity, pushes = OPS[name]
             args = ([None] * arity + stack)[-arity:] if arity else []
             del stack[len(stack) - min(arity, len(stack)):]
-            self.effect(name, args, info)
+            before = len(info["effects"])
+            result = self.effect(name, args, info)
+            done += [(at, effect) for effect in info["effects"][before:]]
+            if name in ("gsay_reply", "gsay_message") and info["reply"] is not None:
+                said.append((at, info["reply"], name == "gsay_message", MOODS.get(args[2]) if name == "gsay_message" and isinstance(args[2], int) else None))
             if pushes:
-                stack.append(None)
+                stack.append(result)
+
+        for roll in info["rolls"]:
+            if "if_at" not in roll:
+                continue
+            # The branch taken when the condition holds ends with a jump over
+            # the other branch; with no such jump there is no other branch.
+            end = next((target for where, target in jumps if where == roll["else_at"] - 2), None)
+
+            def part(start, stop):
+                """What the script does between two addresses: the
+                procedures it calls, the line it says there itself, and what
+                else it does there itself."""
+                inside = lambda where: stop is not None and start <= where < stop  # noqa: E731
+                spoken = next((entry for entry in said if inside(entry[0])), None)
+                return {"calls": [target for where, target in called if inside(where)],
+                        "reply": spoken[1] if spoken else None, "ends": bool(spoken and spoken[2]), "mood": spoken[3] if spoken else None,
+                        "effects": [effect for where, effect in done if inside(where)]}
+
+            then, other = part(roll["if_at"] + 1, roll["else_at"]), part(roll["else_at"], end)
+            roll["passed"], roll["failed"] = (other, then) if roll["negated"] else (then, other)
         return info
 
     def proc_ref(self, value):
@@ -182,10 +247,22 @@ class Script:
             skill = number(args[1])
             add("skill roll: %s%s" % (SKILLS[skill] if skill is not None and 0 <= skill < len(SKILLS) else "?",
                                     " (%+d)" % args[2] if number(args[2]) else ""))
+            info["rolls"].append({"kind": "skill", "name": SKILLS[skill] if skill is not None and 0 <= skill < len(SKILLS) else None, "mod": number(args[2])})
+            return ("roll", len(info["rolls"]) - 1)
         elif name == "do_check":
             stat = number(args[1])
             add("stat roll: %s%s" % (STATS[stat] if stat is not None and 0 <= stat < len(STATS) else "?",
                                    " (%+d)" % args[2] if number(args[2]) else ""))
+            info["rolls"].append({"kind": "stat", "name": STATS[stat] if stat is not None and 0 <= stat < len(STATS) else None, "mod": number(args[2])})
+            return ("roll", len(info["rolls"]) - 1)
+        elif name == "is_success":
+            # The roll itself, read as passed or failed by the `if` after it.
+            return ("passed", args[0][1]) if isinstance(args[0], tuple) and args[0][0] == "roll" else None
+        elif name == "game_ticks":
+            return args[0] * 10 if number(args[0]) is not None else None
+        elif name == "add_timer_event":
+            ticks = number(args[1])
+            add("a timer of theirs starts%s: something may follow when it runs out" % (" (%d s)" % (ticks // 10) if ticks else ""))
         elif name == "has_skill":
             skill = number(args[1])
             if skill is not None and 0 <= skill < len(SKILLS):
@@ -228,6 +305,7 @@ class Script:
         elif name == "gsay_message":
             info["reply"] = number(args[1])
             info["ends"] = True
+            info["mood"] = MOODS.get(number(args[2]))
         elif name == "gsay_option":
             info["options"].append({"iq": 0, "msg": number(args[1]), "proc": self.proc_ref(args[2])})
         elif name == "giq_option":
@@ -263,6 +341,68 @@ def describe(script, infos, index, messages, gvars, depth=0, seen=None):
     return effects, reply
 
 
+def outcome(script, infos, part, messages, gvars):
+    """What follows on one side of a roll: what they answer, whether the talk
+    ends on it and how it is said, and what else may happen. `part` is what
+    the script does on that side: its own line and effects, and the
+    procedures it calls."""
+    out = {}
+    reply, ends, mood = part["reply"], part["ends"], part["mood"]
+    effects = []
+    for effect in part["effects"]:
+        if isinstance(effect, tuple):
+            effect = "sets %s%s" % (gvars.get(effect[1], "flag %d" % effect[1]), " = %d" % effect[2] if effect[2] is not None else "")
+        if effect not in effects:
+            effects.append(effect)
+    for called in part["calls"]:
+        more, more_reply = describe(script, infos, called, messages, gvars)
+        effects += [effect for effect in more if effect not in effects]
+        if reply is None and more_reply is not None:
+            reply = more_reply
+            spoken = find_reply(infos, called)
+            ends, mood = (infos[spoken]["ends"], infos[spoken]["mood"]) if spoken is not None else (False, None)
+    if reply is not None and reply in messages:
+        out["says"] = messages[reply][:140]
+        if ends:
+            out["ends"] = True
+        if mood:
+            out["mood"] = mood
+    effects = [effect for effect in effects if not effect.startswith(("skill roll", "stat roll"))]
+    if effects:
+        out["effects"] = effects[:5]
+    return out
+
+
+def find_reply(infos, index, depth=0, seen=None):
+    """The procedure whose line is the answer when `index` runs (the same
+    walk as in `describe`)."""
+    seen = seen if seen is not None else set()
+    if index is None or index in seen or depth > 3:
+        return None
+    seen.add(index)
+    if infos[index]["reply"] is not None:
+        return index
+    for called in infos[index]["calls"]:
+        found = find_reply(infos, called, depth + 1, seen)
+        if found is not None:
+            return found
+    return None
+
+
+def decided_by_roll(script, infos, index, messages, gvars):
+    """A procedure that rolls once and goes one of two ways: the roll and
+    both ways. None for anything less plain: no roll, several rolls, or a
+    roll mixed with other conditions."""
+    rolls = infos[index]["rolls"]
+    if len(rolls) != 1 or "if_at" not in rolls[0] or rolls[0]["name"] is None:
+        return None
+    roll = rolls[0]
+    sides = {"pass": outcome(script, infos, roll["passed"], messages, gvars), "fail": outcome(script, infos, roll["failed"], messages, gvars)}
+    if not sides["pass"] and not sides["fail"]:
+        return None
+    return {"kind": roll["kind"], "name": roll["name"], "mod": roll["mod"], "pass": sides["pass"], "fail": sides["fail"]}
+
+
 def build(bridge, out_path):
     names = opcode_names()
     gvars = gvar_names()
@@ -296,6 +436,14 @@ def build(bridge, out_path):
                 entry["effects"] = effects[:8]
             if reply is not None and reply in messages:
                 entry["says"] = messages[reply][:140]
+                spoken = find_reply(infos, proc["index"])
+                if spoken is not None and infos[spoken]["ends"]:
+                    entry["ends"] = True
+                if spoken is not None and infos[spoken]["mood"]:
+                    entry["mood"] = infos[spoken]["mood"]
+            roll = decided_by_roll(script, infos, proc["index"], messages, gvars)
+            if roll:
+                entry["roll"] = roll
             listed = []
             for option in info["options"]:
                 item = {"iq": option["iq"]}
@@ -396,6 +544,7 @@ def check_private(bridge):
 def main():
     parser = argparse.ArgumentParser(description="Builds agent/knowledge/dialogs.json and maps.json from the game's own files.")
     parser.add_argument("--maps-only", action="store_true", help="rebuild only the atlas of maps (maps.json)")
+    parser.add_argument("--dialogs-only", action="store_true", help="rebuild only the dialogs (dialogs.json): no map is loaded")
     parser.add_argument("--port", type=int, default=bridge_module.DEFAULT_PORT + 1, help="port for the game started by this script")
     parser.add_argument("--check-only", action="store_true", help="only check that the game can be started in a throwaway folder, then stop")
     args = parser.parse_args()
@@ -418,10 +567,11 @@ def main():
             scripts, options = build(bridge, out_path + ".new")
             os.replace(out_path + ".new", out_path)
             print("%d dialog scripts, %d options -> %s" % (scripts, options, out_path))
-        out_path = os.path.join(knowledge_dir, "maps.json")
-        maps = survey_maps(bridge, out_path + ".new")
-        os.replace(out_path + ".new", out_path)
-        print("%d maps -> %s" % (maps, out_path))
+        if not args.dialogs_only:
+            out_path = os.path.join(knowledge_dir, "maps.json")
+            maps = survey_maps(bridge, out_path + ".new")
+            os.replace(out_path + ".new", out_path)
+            print("%d maps -> %s" % (maps, out_path))
     finally:
         bridge.close()
         process.terminate()

@@ -76,6 +76,9 @@ How the game is run for you:
   * STOPS SO FAR lists where the team has been, what it came for and what it brought. Walking between the same towns while the main task stands still is how this game is lost: when the list shows that, go for the main task.
 - Some towns do not allow drawn weapons: have the pilot holster the weapon before entering or talking to guards.
 - In conversations you see what each option requires and, when known, what it does. Their reaction to the last line and every effect (XP, items, flags) is reported after each choice.
+- A conversation moves only through YOUR OPTIONS: there is no other way to end it or to walk out of it. Advice for a conversation names one listed option by its number and its words; never advise "end the talk" when no option ends it.
+- Many lines are DECIDED BY A HIDDEN ROLL of a skill or a stat: the note on the option gives your chance and what follows when the roll passes and when it fails, and the roll made is reported after the line. Such a line is a gamble with the same chance every time it is said: that it passed or failed before says nothing about the next time, so a failure is no reason to drop the line and a pass is no promise. Before taking one, weigh the chance against what a failure costs (a fight that cannot be won is a death): take the line with the best chance, follow a failed one with the next best, and when the price of failing is death look first for a way that needs no roll (another way around the person, coming back stronger).
+- A talk that ends with a threat or in anger is followed by an attack within moments, and a person who let you pass may think again (the note says when a timer of theirs starts): after such a talk the first thing is to get out of that person's sight, by the shortest way towards where you are going. Nothing else first: no loot, no second talk.
 
 Use the journal about enemies and your own notes. YOUR OWN EARLIER ADVICE lists what you said the last times you were asked, and THE LAST ACTIONS IN SHORT what came of it: you have no other memory of it. Never repeat advice that has failed or brought nothing; when you see yourself saying the same thing a third time, the way of doing it is wrong - change the way: other steps, another door, another person, another tool. That is about advice and plan; the route changes by its own rules only.
 
@@ -99,6 +102,7 @@ Rules:
 - ROUTE names the next stop of the journey. It is the strategist's: travel_to goes to that town and to no other. If the route looks wrong to you, call ask_strategist instead of trying another town.
 - On the road, people who do not attack (a travelling merchant and guards, a caravan, a patrol, a scout) are listed as PEOPLE MET ON THE ROAD. Talk to each kind once before leaving the map: they may have news, work or company for the road. Anybody marked TRADES can be traded with from the conversation, wherever met.
 - Act on the LESSONS listed in the state: they are conclusions from earlier fights and games.
+- In a conversation only the listed options exist, and say(option) says the words written under that number. Read them before choosing: pick the option the strategist named by its words. When the advice asks for something no option offers (such as ending the talk where no option ends it), or the number it gives carries other words than it quotes, never say a line that admits, insults or threatens by accident: pick the option whose words and note do the least harm.
 - PEOPLE lists ENEMIES (they attack on sight: keep out of their map, and when you find yourself on it leave at once) and FRIENDS (never attack or rob them).
 - At the start of a new game you may take a ready-made character or build your own with create_character; follow the strategist's advice on which.
 - Before the tool call write one short sentence in LANGUAGE saying what you do and why."""
@@ -143,6 +147,8 @@ PROGRESS_MARKS = ("XP +", "LEVEL UP", "NEW QUEST", "QUEST DONE", "gained ", "gam
 # The game's own ending when the time limit is up: no death, the main menu.
 GAME_OVER_WATER = "GAME OVER: VAULT 13 RAN OUT OF WATER (the time limit of the game; nobody died, the game is back at the main menu)"
 # The game's ending when the main quest is done.
+SPECIAL_NAMES = {"ST": "Strength", "PE": "Perception", "EN": "Endurance", "CH": "Charisma", "IN": "Intelligence", "AG": "Agility", "LK": "Luck"}
+TALK_REMEMBERED = 3  # for so many decisions after a conversation its last lines stay in the state
 GAME_WON = "THE GAME IS WON: the main quest is done and the game shows its ending"
 # What is worth a picture in the album of a game (see Run.album).
 ALBUM_MARKS = ("LEVEL UP", "QUEST DONE", "NEW QUEST")
@@ -287,6 +293,8 @@ class Run:
         # counted starts with a clean sheet.
         self.state.setdefault("progress_step", self.state["step"])
         self.state.setdefault("gain_step", self.state["step"])
+        if args.resume:
+            self.deaths_analysed()
         self.state["seen_maps"] = sorted(set(place_key(*entry.rsplit("/", 1)) for entry in self.state.get("seen_maps", []) if "/" in entry))
         self.state.setdefault("seen_lines", [])
         self.state.setdefault("areas_seen", {})   # place -> areas entered in this game
@@ -572,7 +580,7 @@ class Run:
     def context_text(self, obs, for_pilot, history=None):
         opts = {"ascii_map": not self.args.no_ascii_map, "combat_detail": self.cfg["combat"]["played_by"] == "model", "seen_maps": self.state.get("seen_maps")}
         if obs.get("dialog"):
-            self.dialogs.annotate(obs["dialog"], self.knowledge)
+            self.dialogs.annotate(obs["dialog"], self.knowledge, obs.get("player"))
         parts = [render.render(obs, self.world, opts)]
 
         who = self.people.text(obs)
@@ -603,6 +611,11 @@ class Run:
 
         if obs["mode"] == "dialog" and self.state["talk"]:
             parts.append("THIS CONVERSATION SO FAR:\n" + "\n".join("  " + line for line in self.state["talk"][-8:]))
+        ended = self.state.get("talk_ended")
+        if ended and obs["mode"] != "dialog" and self.state["step"] - ended["step"] <= TALK_REMEMBERED:
+            parts.append("THE CONVERSATION THAT JUST ENDED (%d decision(s) ago) - how it went, the last line last:\n%s\n"
+                         "  Read its last line before anything else: when it was a threat or said in anger, expect an attack within moments and get out "
+                         "of that person's sight first." % (self.state["step"] - ended["step"], "\n".join("  " + line for line in ended["lines"])))
 
         last = self.state["history"][-1] if self.state["history"] else None
         if last:
@@ -1315,6 +1328,43 @@ class Run:
             self.state["history"].append({"step": self.state["step"], "mode": obs["mode"], "action": "(code) level-up plan", "result": text, "effects": []})
             self.journal.record({"type": "level_up", "step": self.state["step"], "spent": spent})
 
+    def log_dialog(self, obs):
+        """What the person says and what can be answered, into the log: a
+        conversation is read there line by line, with the notes the models
+        were shown for each option."""
+        dialog = obs["dialog"]
+        self.dialogs.annotate(dialog, self.knowledge, obs.get("player"))
+        self.log("  %s says: %s" % (dialog.get("npc", "?"), dialog.get("reply", "").strip()), "cyan")
+        for option in dialog.get("options", []):
+            note = " ".join(str(option.get("known") or "").split())
+            self.log("    %d. %s%s" % (option["n"], option["text"].lstrip("* ").strip(), "   [%s]" % note[:420] if note else ""), "cyan")
+        self.journal.record({"type": "dialog", "step": self.state["step"] + 1, "npc": dialog.get("npc"), "script": dialog.get("script"),
+                             "says": dialog.get("reply", "").strip(),
+                             "options": [{"n": option["n"], "text": option["text"].lstrip("* ").strip(), "known": option.get("known")} for option in dialog.get("options", [])]})
+
+    def rolls_told(self, events):
+        """The rolls a conversation made behind the last line, as effects. A
+        script rolls a skill or a stat and the talk goes one way or the
+        other; the player of the game never sees it, and a line that failed
+        looks like a line that does not work. Told, it is what it is: a
+        chance. Only what was rolled for a line said (or for starting the
+        talk) is told: scripts also roll while the character just walks by."""
+        action = str((self.pending or {}).get("action", ""))
+        if not action.startswith(("say(", "talk(")):
+            return []
+        told = []
+        for event in events:
+            if event.get("type") != "roll":
+                continue
+            what = "%s skill" % event["name"].replace("_", " ").capitalize() if event.get("kind") == "skill" else SPECIAL_NAMES.get(event["name"], event["name"])
+            line = "HIDDEN ROLL behind that line: your %s%s, %d%% chance - it %s" % (
+                what, " at %+d" % event["mod"] if event.get("mod") else "", event.get("chance", 0), "PASSED" if event.get("passed") else "FAILED")
+            if line not in told:
+                told.append(line)
+            self.journal.record({"type": "roll", "step": self.state["step"], "action": action, "kind": event.get("kind"), "name": event.get("name"),
+                                 "mod": event.get("mod"), "level": event.get("level"), "chance": event.get("chance"), "passed": bool(event.get("passed"))})
+        return told[:3]
+
     def settle(self, obs):
         """Attributes what changed since the last action to that action."""
         inbox = self.bridge.drain()
@@ -1334,6 +1384,7 @@ class Run:
                     self.last_movie = True  # the very end: after it only the credits and the main menu
             elif event.get("type") == "hud":
                 self.hud_changed(event)
+        effects += self.rolls_told(inbox["events"])
         self.people.observe(self.prev_obs, obs, effects, inbox["events"])
         # What went into the bag is said in the game's own message window:
         # code takes things without the game's loot screen, so the picture
@@ -1442,6 +1493,10 @@ class Run:
             if not self.state["talk"] or self.state["talk"][-1] != line:
                 self.state["talk"].append(line)
         elif self.state["talk"] and obs["mode"] in ("map", "worldmap", "main_menu"):
+            # Its last lines stay for a few decisions: what the person said
+            # last (a goodbye, a threat) decides what to do next, and the
+            # screen that follows does not show it.
+            self.state["talk_ended"] = {"step": self.state["step"], "lines": self.state["talk"][-6:]}
             self.state["talk"] = []
         return effects
 
@@ -1598,6 +1653,16 @@ class Run:
         self.log("  (#%d %s has an owner - crossed off, further tries will be refused)" % (thing["id"], thing["name"]), "dim")
         self.journal.record({"type": "owned", "step": self.state["step"], "thing": thing.get("name"), "said": text[:200]})
 
+    def deaths_analysed(self):
+        """A run that was stopped for its deaths in one place is resumed after
+        they were looked into: they stay in the record (and in what the
+        models are told), and the count towards the next stop starts anew."""
+        limit = int((self.cfg.get("deaths") or {}).get("stop_after_same_place", 3))
+        analysed = self.state.setdefault("deaths_analysed", {})
+        for place, steps in (self.state.get("deaths") or {}).items():
+            if limit > 0 and len(steps) - int(analysed.get(place, 0)) >= limit:
+                analysed[place] = len(steps)
+
     def note_death(self, obs):
         """Counts the death by place and writes its report. One death can be
         bad luck; after several in the same place the run stops. Returns
@@ -1608,11 +1673,15 @@ class Run:
         limit = int((self.cfg.get("deaths") or {}).get("stop_after_same_place", 3))
         report = self.death_report(obs, name, here)
         self.journal.record({"type": "death", "step": self.state["step"], "place": place, "count_here": len(here), "report": report})
-        stop = limit > 0 and len(here) >= limit
-        self.log("\nTHE CHARACTER DIED: death number %d at %s (%s). Report: %s" % (len(here), name, place, report or "(not written)"), "red")
+        # The deaths a stop was already made for are behind an analysis: the
+        # count towards the next stop starts after them.
+        fresh = len(here) - int((self.state.get("deaths_analysed") or {}).get(place, 0))
+        stop = limit > 0 and fresh >= limit
+        self.log("\nTHE CHARACTER DIED: death number %d at %s (%s)%s. Report: %s" % (
+            len(here), name, place, "" if fresh == len(here) else ", number %d since the game was last stopped for them" % fresh, report or "(not written)"), "red")
         if stop:
-            self.log("  that makes %d deaths in the same place - the game is stopped for analysis" % len(here), "red")
-            self.stop_reason = "%d deaths in the same place (%s) - stopped for analysis; a resume loads the latest save" % (len(here), name)
+            self.log("  that makes %d deaths in the same place - the game is stopped for analysis" % fresh, "red")
+            self.stop_reason = "%d deaths in the same place (%s) - stopped for analysis; a resume loads the latest save" % (fresh, name)
         return stop
 
     def note_victory(self, obs):
@@ -1966,6 +2035,8 @@ class Run:
             when = " | %s (%s) | HP %d/%d | %s %s" % (obs["map"].get("name", "?"), obs["map"]["file"], obs["player"]["hp"], obs["player"]["max_hp"],
                                                        obs["time"]["date"], render.clock(obs["time"]["hour"]))
         self.log("\n== step %d | screen: %s%s" % (self.state["step"] + 1, obs["mode"], when), "bold")
+        if obs["mode"] == "dialog" and obs.get("dialog"):
+            self.log_dialog(obs)
 
         reason = self.strategy_reason(obs, effects)
         idle = self.stuck(obs)
@@ -2001,6 +2072,7 @@ class Run:
             if chosen:
                 dialog_choice = (obs["dialog"], chosen)
                 self.state["talk"].append("You: " + chosen["text"].lstrip("* ").strip())
+                self.log("  said: \"%s\"" % chosen["text"].lstrip("* ").strip(), "yellow")
 
         ctx = {"bridge": self.bridge, "obs": obs, "cfg": merge(self.cfg, self.cfg["combat"]), "world": self.world, "log": lambda text: self.log(text, "red"),
                "saves": self.saves, "state": self.state, "people": self.people}
