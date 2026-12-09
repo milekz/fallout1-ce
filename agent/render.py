@@ -206,10 +206,12 @@ def _critter_line(critter, area_alias, combat, detail=False):
     if critter.get("knocked_out"):
         tags.append("knocked out")
     if critter.get("can_talk") and not combat:
-        tags.append("can talk")
+        # The Overseer in his chair, a prisoner behind bars: the game lets the
+        # player talk from a few hexes away, and the talk tool walks there.
+        tags.append("can talk: from a few hexes away, no floor leads next to them" if critter.get("talk_area") and not critter.get("area") else "can talk")
     threat = critter.get("threat") or {}
     text = "#%d %s HP %d/%d, %d hexes %s%s" % (critter["id"], critter["name"], critter["hp"], critter["max_hp"],
-                                             critter["dist"], critter["dir"], area_alias(critter.get("area")))
+                                             critter["dist"], critter["dir"], area_alias(critter.get("area") or critter.get("talk_area")))
     if tags:
         text += " [" + ", ".join(tags) + "]"
     text += " | your hit chance %d%%" % max(0, critter.get("to_hit", 0))

@@ -821,7 +821,7 @@ class Run:
             if alias not in entered and area.get("size", 0) >= 12:
                 rooms.append(alias)
         if rooms:
-            lines.append("areas of this map not entered yet: %s (one with no door and no path to it is sealed off: leave it)" % ", ".join(sorted(rooms)[:12]))
+            lines.append("areas of this map not entered yet: %s (one that go_to finds no way into is left for now)" % ", ".join(sorted(rooms)[:12]))
 
         base = place.split("/")[0]
         strangers = sorted(set(critter["name"] for critter in obs.get("critters", [])

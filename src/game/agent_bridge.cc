@@ -1273,6 +1273,47 @@ int area_index_of(int tile)
     return -1;
 }
 
+// The game does not ask the player to stand next to a person to talk: closer
+// than `reach` hexes (9 in the game's own rule, see `action_talk_to`) with
+// nothing solid in between is enough. That is how the Overseer is spoken to
+// in his chair, where no floor leads, and a prisoner through the bars.
+bool talk_reaches(int tile, Object* person, int reach)
+{
+    int distance = tile_dist(tile, person->tile);
+    if ((person->flags & OBJECT_MULTIHEX) != 0) {
+        distance -= 1;
+    }
+    if (distance >= reach) {
+        return false;
+    }
+    return !combat_is_shot_blocked(obj_dude, tile, person->tile, person, NULL);
+}
+
+// For a person no floor leads to: the hex nearest to the person, among those
+// the character could walk to (through doors), that the person can be talked
+// to from. -1 when there is none.
+int talk_tile_of(Object* person)
+{
+    int best = -1;
+    int bestDistance = 99;
+    for (int dy = -9; dy <= 9; dy++) {
+        for (int dx = -9; dx <= 9; dx++) {
+            int tile = person->tile + dy * 200 + dx;
+            if (!hexGridTileIsValid(tile) || g_tileArea[tile] == -1) {
+                continue;
+            }
+            int distance = tile_dist(tile, person->tile);
+            if (distance >= bestDistance || !talk_reaches(tile, person, 9)) {
+                continue;
+            }
+            best = tile;
+            bestDistance = distance;
+        }
+    }
+
+    return best;
+}
+
 std::string exit_destination(int map, int destElevation)
 {
     if (map == -2) {
@@ -2299,6 +2340,15 @@ void write_world(JsonWriter& w, const Request& request)
         w.kint("dist", critters[index].dist);
         w.kstr("dir", compass(dude->tile, obj->tile, elevation));
         w.kstr("area", area_label(area_index_of(obj->tile)));
+        if (area_index_of(obj->tile) == -1 && !critter_is_dead(obj) && obj_action_can_talk_to(obj)) {
+            // Nobody can stand next to this person, and the game does not ask
+            // for it: where the person is talked to from.
+            int from = talk_tile_of(obj);
+            if (from != -1) {
+                w.kint("talk_tile", from);
+                w.kstr("talk_area", area_label(g_tileArea[from]));
+            }
+        }
         if (hexGridTileIsValid(obj->tile) && wantMap && cellRow[obj->tile] >= 0) {
             w.key("map_xy");
             w.beginArray();
@@ -2363,8 +2413,14 @@ void write_world(JsonWriter& w, const Request& request)
     w.key("objects");
     w.beginArray();
     written = 0;
-    for (size_t index = 0; index < things.size() && written < maxThings; index++) {
+    for (size_t index = 0; index < things.size(); index++) {
         Object* obj = things[index].obj;
+        // Only the nearest things are listed, but a door however far it is:
+        // the ways through the map are worked out from the doors, and one
+        // left out would read as a wall (the far side of a big town).
+        if (written >= maxThings && things[index].kind != "door") {
+            continue;
+        }
 
         w.beginObject();
         w.kint("id", handle_of(obj));
@@ -3334,7 +3390,10 @@ Object* exit_grid_at(int tile, int elevation)
 // map therefore goes round every exit, and a way to an exit goes round the
 // exits that lead elsewhere (`acrossExits` switches this off, to find out
 // whether an exit is all that is in the way).
-bool plan_route(int goal, std::vector<int>& route, int throughParty = 0, bool acrossExits = false)
+//
+// With `within` the way ends on the first hex that person can be talked to
+// from (see `talk_reaches`), not next to `goal`.
+bool plan_route(int goal, std::vector<int>& route, int throughParty = 0, bool acrossExits = false, Object* within = NULL, int reach = 0)
 {
     Object* dude = obj_dude;
     int elevation = dude->elevation;
@@ -3368,7 +3427,7 @@ bool plan_route(int goal, std::vector<int>& route, int throughParty = 0, bool ac
                 continue;
             }
 
-            if (next == goal && !goalFree) {
+            if (within == NULL && next == goal && !goalFree) {
                 // Standing next to it is as close as one gets.
                 reached = tile;
                 break;
@@ -3388,7 +3447,7 @@ bool plan_route(int goal, std::vector<int>& route, int throughParty = 0, bool ac
             }
 
             g_routeParent[next] = tile;
-            if (next == goal) {
+            if (within != NULL ? talk_reaches(next, within, reach) : next == goal) {
                 reached = next;
                 break;
             }
@@ -3778,6 +3837,30 @@ void execute_world(const Request& request)
             point_at(target);
         }
         if (!start_route(goal, request.flag("run", true), error)) {
+            // Nobody can stand next to this person: the nearest hex the
+            // person can be talked to from is where the walk goes, if asked.
+            if (target != NULL && request.str("reach") == "talk" && FID_TYPE(target->fid) == OBJ_TYPE_CRITTER && !critter_is_dead(target)
+                && obj_action_can_talk_to(target)) {
+                if (talk_reaches(dude->tile, target, 9)) {
+                    fail_action("already within talking distance (no floor leads next to it)");
+                    return;
+                }
+
+                // A hex with room to spare first: people shift about.
+                std::vector<int> way;
+                if (plan_route(target->tile, way, 0, false, target, 7) || plan_route(target->tile, way, 0, false, target, 9)) {
+                    int spot = way.back();
+                    std::string spotError;
+                    if (start_route(spot, request.flag("run", true), spotError)) {
+                        if (!g_action.extra.empty() && g_action.extra[g_action.extra.size() - 1] == '}') {
+                            g_action.extra.erase(g_action.extra.size() - 1);
+                            int left = tile_dist(spot, target->tile) - ((target->flags & OBJECT_MULTIHEX) != 0 ? 1 : 0);
+                            g_action.extra += ",\"talk_spot\":true,\"spot_dist\":" + std::to_string(left) + "}";
+                        }
+                        return;
+                    }
+                }
+            }
             fail_action(error);
         }
         return;

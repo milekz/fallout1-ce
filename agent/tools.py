@@ -243,7 +243,7 @@ def execute(name, args, ctx):
         if args.get("id") is not None and need_int("id") is not None:
             target = need_int("id")
             thing = next((item for item in obs.get("critters", []) + obs.get("objects", []) if item["id"] == target), None)
-            return walk(ctx, {"obj": target}, thing.get("area") if thing else None)
+            return walk_to(ctx, target, thing)
         if args.get("tile") is not None and need_int("tile") is not None:
             tile = need_int("tile")
             area_id = next((area["id"] for area in obs.get("areas", []) for exit_info in area.get("exits", []) if exit_info["tile"] == tile), None)
@@ -282,7 +282,7 @@ def execute(name, args, ctx):
             return Outcome(False, "FAILED: id is required")
         thing = next((item for item in obs.get("critters", []) + obs.get("objects", []) if item["id"] == target), None)
         if name != "attack" and obs["mode"] == "map" and thing is not None and thing["dist"] > 4:
-            reached = walk(ctx, {"obj": target}, thing.get("area"))
+            reached = walk_to(ctx, target, thing) if name == "talk" else walk(ctx, {"obj": target}, thing.get("area"))
             if not reached.ok and "already next" not in reached.text:
                 return Outcome(False, "FAILED: could not get to #%d: %s" % (target, reached.text))
             if bridge.observe(map=False)["mode"] != "map":
@@ -517,6 +517,28 @@ def hopeless_trip(obs, cfg, town=None, x=None, y=None):
                 ", ".join(within) or "no town at all"))
 
 
+def walk_to(ctx, target, thing):
+    """Walks up to a thing or a person. The game lets the player talk to a
+    person from a few hexes away with nothing solid in between, so where
+    nobody can stand next to a living person (the Overseer in his chair, a
+    prisoner behind bars) the walk ends on the nearest such hex. The usual
+    way, next to the person and through the doors, is always tried first."""
+    first = walk(ctx, {"obj": target}, thing.get("area") if thing else None)
+    if first.ok or thing is None or not thing.get("can_talk") or thing.get("dead") or "already next" in first.text:
+        return first
+    if ctx["bridge"].observe(map=False).get("mode") != "map":
+        return first
+    second = walk(ctx, {"obj": target, "reach": "talk"}, thing.get("talk_area") or thing.get("area"))
+    # When neither way works, the answer that names what is in the way is the one to give.
+    named = any(mark in first.text for mark in ("LOCKED", "does not open", "could not open", "standing in the way", "companion"))
+    return second if second.ok or not named else first
+
+
+NO_FLOOR = ("FAILED: no floor leads to it from the part of this map you can walk, through any door, open or locked%s. Asking again from here "
+            "changes nothing. It is not proven out of reach for good: another way into this map (stairs, a ladder, an elevator, another "
+            "entrance) may lead to its side.")
+
+
 def walk(ctx, target, target_area):
     """Walks to a target, opening closed doors that lie on the way."""
     bridge = ctx["bridge"]
@@ -530,6 +552,9 @@ def walk(ctx, target, target_area):
             if (answer.get("info") or {}).get("arrived", True):
                 break
             continue  # a long way is walked in legs
+        if "already within talking distance" in answer.get("error", ""):
+            return Outcome(True, "done: you stand where it can be talked to from. No floor leads next to it, and talk does not need one: "
+                           "call talk from here.%s" % (" (opened on the way: %s)" % ", ".join(opened) if opened else ""))
         if "standing in the way" in answer.get("error", ""):
             break  # a person in the way: nothing to open, the caller is told to wait
         if "no path" not in answer.get("error", "") or target_area is None or len(opened) >= 4:
@@ -564,6 +589,9 @@ def walk(ctx, target, target_area):
         text = "INTERRUPTED on the way: the walk did not finish, the screen is now '%s'%s" % (answer["mode"], ". Game says: " + said if said else "")
     elif answer.get("ok") and not (answer.get("info") or {}).get("arrived", True):
         text = "still on the way (%s hexes left); call go_to again" % (answer.get("info") or {}).get("remaining", "?")
+    elif answer.get("ok") and (answer.get("info") or {}).get("talk_spot"):
+        text += (". You stopped %s hexes from it: no floor leads next to it, and talk does not need one - it can be talked to from here. "
+                 "What needs a touch (use_item_on, use_skill) does not work on it" % (answer.get("info") or {}).get("spot_dist", "a few"))
     elif not answer.get("ok") and "no path" in answer.get("error", "") and "standing in the way" not in answer.get("error", "") and target_area is not None:
         # Say why, so that the same way is not tried over and over.
         current = bridge.observe()
@@ -571,7 +599,10 @@ def walk(ctx, target, target_area):
             open_ways = reachable_areas(current) or set()
             any_ways = reachable_areas(current, through_locked=True) or set()
             if target_area not in any_ways:
-                text = "FAILED: that place is SEALED OFF: no door leads to its part of the map. It cannot be reached; give it up for good."
+                # Only what is known is said: the map was searched from where
+                # the character can walk, and that is not the whole map.
+                text = NO_FLOOR % (", and nowhere you can stand is within talking distance of this person (8 hexes with nothing solid between)"
+                                   if target.get("reach") == "talk" else "")
             elif target_area not in open_ways:
                 text = "FAILED: that place is behind a LOCKED door. Unless the door is yours to open (a key, or nobody near to mind the lockpick), give it up."
     if opened:
@@ -580,23 +611,27 @@ def walk(ctx, target, target_area):
 
 
 def _next_door(obs, target_area):
-    """First door on the shortest chain of areas from here to `target_area`."""
+    """First door still shut on the shortest chain of areas from here to
+    `target_area`: the game's own walk goes through the open ones. A chain
+    without a locked door is taken before one with."""
     here = obs.get("area")
     if not here or here == target_area:
         return None
-    doors = [obj for obj in obs.get("objects", []) if obj["kind"] == "door" and len(obj.get("connects", [])) >= 2]
-    frontier = [(here, None)]
-    seen = {here}
-    while frontier:
-        area, first = frontier.pop(0)
-        if area == target_area:
-            return first
-        for door in doors:
-            if area in door["connects"]:
-                for other in door["connects"]:
-                    if other not in seen:
-                        seen.add(other)
-                        frontier.append((other, first or door))
+    for through_locked in (False, True):
+        doors = [obj for obj in obs.get("objects", []) if obj["kind"] == "door" and len(obj.get("connects", [])) >= 2
+                 and (through_locked or not obj.get("locked"))]
+        frontier = [(here, [])]
+        seen = {here}
+        while frontier:
+            area, chain = frontier.pop(0)
+            if area == target_area:
+                return next((door for door in chain if not door.get("open")), None)
+            for door in doors:
+                if area in door["connects"]:
+                    for other in door["connects"]:
+                        if other not in seen:
+                            seen.add(other)
+                            frontier.append((other, chain + [door]))
     return None
 
 
