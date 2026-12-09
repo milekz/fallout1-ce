@@ -387,6 +387,12 @@ class Knowledge:
         return "; ".join(parts) or None
 
 
+def static_roll(notes):
+    """Whether the note from the scripts (the first of `notes`) is one of a
+    line decided by a roll."""
+    return bool(notes) and notes[0].startswith("script: DECIDED BY A HIDDEN ROLL")
+
+
 STAT_KEYS = {"Strength": "ST", "Perception": "PE", "Endurance": "EN", "Charisma": "CH", "Intelligence": "IN", "Agility": "AG", "Luck": "LK"}
 
 
@@ -454,20 +460,28 @@ class DialogMemory:
                     notes.append("script: " + static)
             seen = self.data.get(self._key(dialog, option))
             if seen:
-                notes.append(self.seen_text(seen))
+                notes.append(self.seen_text(seen, rolled=bool(static_roll(notes))))
             if notes:
                 option["known"] = " | ".join(notes)
 
     @staticmethod
-    def seen_text(seen):
+    def seen_text(seen, rolled=False):
         """What picking this line brought before. A line that was answered in
         more than one way is shown with every answer and how often it came:
-        its outcome is not fixed."""
-        answers = seen.get("answers") or {}
+        its outcome is not fixed. Nor is the outcome of a line the script
+        decides by a roll, however alike its answers were so far: two
+        failures in a row are two rolls that did not come up, and read as
+        'this line fails' they send the models to a line with worse odds."""
+        answers = dict(seen.get("answers") or {})
         other = [effect for effect in seen["effects"] if not effect.startswith("they answered")]
-        if len(answers) > 1:
+        if rolled and not answers:
+            last = next((effect[len("they answered: "):] for effect in seen["effects"] if effect.startswith("they answered: ")), None)
+            if last:
+                answers[last] = seen["count"]
+        if len(answers) > 1 or (rolled and answers):
             told = "; ".join("%dx they answered: %s" % (count, reply) for reply, count in sorted(answers.items(), key=lambda pair: -pair[1])[:4])
-            return "picked %dx before, NOT always with the same outcome: %s%s" % (seen["count"], told, "; also: " + "; ".join(other[:4]) if other else "")
+            head = "each time a new roll, which says nothing about the next one" if rolled else "NOT always with the same outcome"
+            return "picked %dx before, %s: %s%s" % (seen["count"], head, told, "; also: " + "; ".join(other[:4]) if other else "")
         return "picked %dx before, result: %s" % (seen["count"], "; ".join(seen["effects"][:5]) or "nothing visible")
 
     def record(self, dialog, option, effects, reply):

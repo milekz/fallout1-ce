@@ -132,6 +132,27 @@ HANDS_OFF = ("take your hands off", "hands off", "do not take", "don't take", "n
              "don't touch", "do not touch", "stop that", "thief", "stealing", "you will pay for that", "mess with my", "my stuff")
 
 
+def deaths_text(deaths, analysed, limit):
+    """Where the character has died in this game, for the models. Deaths the
+    game was already stopped for do not count towards the next stop: that is
+    said, or the models take one more death there for the end of the game
+    and stop taking any chance at all."""
+    died = dict((place, steps) for place, steps in (deaths or {}).items() if steps)
+    if not died:
+        return None
+    analysed = analysed or {}
+
+    def told(place, steps):
+        before = min(len(steps), int(analysed.get(place, 0)))
+        left = len(steps) - before
+        return "%d time(s) at %s%s" % (len(steps), place, " (%d of them before the game was last stopped for them: %d count%s now)" % (
+            before, left, "s" if left == 1 else "") if before else "")
+
+    return "YOU HAVE DIED IN THIS GAME: %s. Do not do again what killed you there%s." % (
+        "; ".join(told(place, steps) for place, steps in sorted(died.items())),
+        " (the game is stopped after %d deaths in one place; after such a stop the count for that place starts anew)" % limit if limit > 0 else "")
+
+
 def watched(thing):
     """A container that is somebody's and that somebody alive can see: the
     game runs a script on it (the bridge names it), and the script calls the
@@ -247,7 +268,10 @@ class Run:
         self.wait_logged = None  # seconds waited when the log last said so
         self.language = self.cfg.get("language", "English")
 
-        self.run_dir = args.resume or os.path.join(HERE, "runs", time.strftime("%Y%m%d-%H%M%S"))
+        # The full path, also when a run is resumed by a path written from the
+        # folder the program was started in: the link to the newest log is
+        # made from it, and a link to a path that is not full leads nowhere.
+        self.run_dir = os.path.abspath(args.resume) if args.resume else os.path.join(HERE, "runs", time.strftime("%Y%m%d-%H%M%S"))
         self.journal = memory.Journal(self.run_dir)
 
         knowledge_dir = os.path.join(HERE, "knowledge")
@@ -669,12 +693,9 @@ class Run:
             parts.append("NOT FIT FOR THE ROAD: %s. Fights on the road come uninvited; fix this in town first (sell loot, buy, rest). If no trader here "
                          "has what is missing (TRADERS SEEN), do not circle looking for it: do what else the town offers, then go on carefully." % "; ".join(problems))
 
-        died = dict((place, steps) for place, steps in (self.state.get("deaths") or {}).items() if steps)
+        died = deaths_text(self.state.get("deaths"), self.state.get("deaths_analysed"), int((self.cfg.get("deaths") or {}).get("stop_after_same_place", 3)))
         if died:
-            limit = int((self.cfg.get("deaths") or {}).get("stop_after_same_place", 3))
-            parts.append("YOU HAVE DIED IN THIS GAME: %s. Do not do again what killed you there%s." % (
-                "; ".join("%d time(s) at %s" % (len(steps), place) for place, steps in sorted(died.items())),
-                " (the game is stopped after %d deaths in one place)" % limit if limit > 0 else ""))
+            parts.append(died)
 
         ended = self.state.get("game_overs") or []
         if ended:
