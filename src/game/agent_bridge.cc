@@ -43,6 +43,7 @@
 #include "game/anim.h"
 #include "game/art.h"
 #include "game/combat.h"
+#include "game/endgame.h"
 #include "game/critter.h"
 #include "game/display.h"
 #include "game/editor.h"
@@ -618,6 +619,7 @@ bool g_titleSet = false;
 
 bool g_hasPending = false;
 Request g_pending;
+bool g_debugEndMovie = false;
 
 AgentWorldmapState g_worldmap;
 bool g_worldmapValid = false;
@@ -5262,6 +5264,34 @@ void handle_request(const Request& request)
         return;
     }
 
+    if (cmd == "debug_endgame") {
+        // Testing aid: the ending of the game as its scripts start it (the
+        // slides, the last movie, the credits, the main menu), to see what a
+        // player goes through when the game is won.
+        if (getenv("FALLOUT_AGENT_DEBUG") == NULL || !in_game() || isInCombat()) {
+            send_error(id, "not available");
+            return;
+        }
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.endObject();
+        net_send(w.s);
+        // part: "slides" (then the game goes on, as it does for its last
+        // scene), "movie" (the last movie, the credits, the main menu), or
+        // both. Started from the game's own loop, as its scripts do, not from
+        // inside this command: the game has to go on answering meanwhile.
+        std::string part = request.str("part");
+        if (part != "movie") {
+            scripts_request_endgame_slideshow();
+        }
+        if (part != "slides") {
+            g_debugEndMovie = true;
+        }
+        return;
+    }
+
     if (cmd == "debug_kill") {
         // Testing aid: a critter drops dead where it stands, with no fight
         // (to stage a body that can be searched).
@@ -6183,6 +6213,13 @@ void agent_bridge_tick()
 
 void agent_bridge_run_pending()
 {
+    if (agent_bridge_active && g_debugEndMovie && !scripts_endgame_requested()) {
+        // Testing aid (debug_endgame): after the slides, if they were asked for.
+        g_debugEndMovie = false;
+        endgame_movie();
+        return;
+    }
+
     if (!agent_bridge_active || !g_running || !g_hasPending) {
         return;
     }

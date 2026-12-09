@@ -186,6 +186,9 @@ static int gEndgameEndingOverlay;
 void endgame_slideshow()
 {
     AgentModeScope agentModeScope(AGENT_MODE_ENDGAME);
+    // CE (agent): the game is won; told as an event too, for a player that
+    // looks at the screen only between its actions.
+    agent_bridge_on_event("victory", "slideshow");
     int fid;
     int v1;
 
@@ -296,6 +299,7 @@ void endgame_slideshow()
 void endgame_movie()
 {
     AgentModeScope agentModeScope(AGENT_MODE_ENDGAME);
+    agent_bridge_on_event("victory", "movie"); // CE (agent)
     gsound_background_stop();
     map_disable_bk_processes();
     palette_fade_to(black_palette);

@@ -142,6 +142,10 @@ NOT_NOW = ("business hours", "closed", "come back", "tomorrow", "in the morning"
 PROGRESS_MARKS = ("XP +", "LEVEL UP", "NEW QUEST", "QUEST DONE", "gained ", "game flag ")
 # The game's own ending when the time limit is up: no death, the main menu.
 GAME_OVER_WATER = "GAME OVER: VAULT 13 RAN OUT OF WATER (the time limit of the game; nobody died, the game is back at the main menu)"
+# The game's ending when the main quest is done.
+GAME_WON = "THE GAME IS WON: the main quest is done and the game shows its ending"
+# What is worth a picture in the album of a game (see Run.album).
+ALBUM_MARKS = ("LEVEL UP", "QUEST DONE", "NEW QUEST")
 
 
 # ---------------------------------------------------------------------------
@@ -1323,6 +1327,11 @@ class Run:
                 effects.append("YOU DIED")
             elif event.get("type") == "game_over" and GAME_OVER_WATER not in effects:
                 effects.append(GAME_OVER_WATER)
+            elif event.get("type") == "victory":
+                if GAME_WON not in effects:
+                    effects.append(GAME_WON)
+                if event.get("detail") == "movie":
+                    self.last_movie = True  # the very end: after it only the credits and the main menu
             elif event.get("type") == "hud":
                 self.hud_changed(event)
         self.people.observe(self.prev_obs, obs, effects, inbox["events"])
@@ -1606,6 +1615,138 @@ class Run:
             self.stop_reason = "%d deaths in the same place (%s) - stopped for analysis; a resume loads the latest save" % (len(here), name)
         return stop
 
+    def note_victory(self, obs):
+        """The main quest is done: the game shows its ending. First the slides
+        that tell what became of every town, then (after a last scene played
+        in the game itself) a movie and the credits, and the main menu. That
+        is what the game was played for: the ending is left to play, nothing
+        is pressed, and when it is over the run ends."""
+        before = self.prev_obs if self.prev_obs and self.prev_obs.get("in_game") else None
+        if not self.state.get("victory"):
+            won = {"step": self.state["step"], "wall_time": time.strftime("%Y-%m-%d %H:%M:%S")}
+            if before:
+                won.update({"date": before["time"]["date"], "day": before["time"]["days_played"] + 1, "level": before["player"].get("level"),
+                            "xp": before["player"].get("xp"), "place": before["map"].get("name") or before["map"]["file"]})
+            self.state["victory"] = won
+            self.journal.record(dict(won, type="victory"))
+            self.log("\nTHE GAME IS WON: the main quest is done%s. The game shows its ending." % (
+                " on game day %d (%s), at level %s" % (won["day"], won["date"], won["level"]) if before else ""), "green")
+            self.state["history"].append({"step": self.state["step"], "mode": obs.get("mode"), "action": "(the game)", "result": GAME_WON, "effects": [], "ok": True})
+            self.pilot_show([GAME_WON])
+            self.save_state()
+        minutes = float((self.cfg.get("victory") or {}).get("watch_minutes", 15))
+        until = time.time() + minutes * 60
+        shot_at = time.time() - 12  # the first picture once the screen has faded in
+        shots = 0
+        credit_shots = 0
+        last_picture = None
+        mode = obs.get("mode")
+        while time.time() < until:
+            try:
+                # The game stands still between commands: "wait" is what lets the ending play. Nothing is pressed.
+                self.bridge.call("wait", ms=3000, timeout=40)
+                mode = self.bridge.observe(map=False, timeout=20).get("mode")
+            except bridge_module.BridgeError:
+                # A movie may keep the game from answering for a while.
+                if self.process is not None and self.process.poll() is not None:
+                    break
+                time.sleep(3)
+                continue
+            if mode not in ("endgame", "credits"):
+                break
+            # The slides are worth a picture each; of the credits a few are enough.
+            due = time.time() - shot_at >= 20
+            if due and shots < 30 and not (mode == "credits" and credit_shots >= 3):
+                shot_at = time.time()
+                path = self.album("the ending" if mode != "credits" else "the credits", shot="ending_%02d" % (shots + 1))
+                if path:
+                    with open(path, "rb") as stream:
+                        picture = stream.read()
+                    if picture == last_picture:
+                        self.album_drop(path)  # the same slide still: one picture of it is enough
+                    else:
+                        last_picture = picture
+                        shots += 1
+                        credit_shots += 1 if mode == "credits" else 0
+        self.bridge.drain()
+        if mode in ("map", "dialog", "combat") and not getattr(self, "last_movie", False):
+            # The slides are over and the game goes on for its last scene.
+            self.log("  the slides of the ending are over; the game goes on for its last scene", "green")
+            self.need_strategy = ("THE MAIN QUEST IS DONE and the game has shown the slides of its ending. What is left is the game's last scene: "
+                                  "play it to its end (a conversation: hear it out), nothing else is worth doing now.")
+            return
+        self.stop_reason = "the main quest is done: the game is won (decision %d%s)" % (
+            self.state["victory"]["step"], ", game day %d" % self.state["victory"]["day"] if self.state["victory"].get("day") else "")
+
+    def pulse(self, obs):
+        """A line of numbers for the story of the game told afterwards (where,
+        when, how strong): written when the day, the map or the level changes,
+        and every tenth decision. No model sees it."""
+        if not obs.get("in_game"):
+            return
+        player = obs["player"]
+        clock = obs["time"]
+        key = (clock["days_played"], obs["map"]["file"], obs["map"].get("level"), player.get("level"))
+        last = getattr(self, "pulse_last", None)
+        if last is not None and last[0] == key and self.state["step"] - last[1] < 10:
+            return
+        self.pulse_last = (key, self.state["step"])
+        world = obs.get("worldmap") or {}
+        self.journal.record({"type": "pulse", "step": self.state["step"], "day": clock["days_played"] + 1, "date": clock["date"], "hour": clock.get("hour"),
+                             "mode": obs.get("mode"), "map": obs["map"]["file"], "map_level": obs["map"].get("level"), "name": obs["map"].get("name"),
+                             "town": obs["map"].get("town") or world.get("town_here"), "wx": world.get("x"), "wy": world.get("y"),
+                             "hp": player.get("hp"), "max_hp": player.get("max_hp"), "level": player.get("level"), "xp": player.get("xp"),
+                             "caps": player.get("caps"), "karma": player.get("karma"), "water": obs.get("vault_water_days_left"),
+                             "party": sorted(critter["name"] for critter in obs.get("critters", []) if critter.get("party_member") and not critter.get("dead"))})
+
+    def album(self, why, obs=None, shot=None):
+        """A picture of the game's screen kept in the run folder, for the story
+        of the game told afterwards. No model sees it."""
+        settings = self.cfg.get("album") or {}
+        taken = self.state.get("album", 0)
+        if not settings.get("enabled", True) or taken >= int(settings.get("max", 400)):
+            return None
+        name = "step_%05d_%s.png" % (self.state["step"], shot or re.sub(r"[^a-z0-9]+", "_", why.lower()).strip("_")[:40] or "shot")
+        path = os.path.join(self.run_dir, "album", name)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            self.bridge.screenshot(path)
+        except (OSError, bridge_module.BridgeError):
+            return None
+        self.state["album"] = taken + 1
+        record = {"type": "album", "step": self.state["step"], "file": name, "why": why}
+        if obs and obs.get("in_game"):
+            record.update({"day": obs["time"]["days_played"] + 1, "date": obs["time"]["date"], "place": obs["map"].get("name") or obs["map"]["file"],
+                           "map": obs["map"]["file"]})
+        self.journal.record(record)
+        return path
+
+    def album_drop(self, path):
+        """Takes a picture out of the album again (the same screen twice)."""
+        try:
+            os.remove(path)
+        except OSError:
+            return
+        self.state["album"] = max(0, self.state.get("album", 1) - 1)
+        self.journal.record({"type": "album_dropped", "step": self.state["step"], "file": os.path.basename(path)})
+
+    def album_step(self, obs, effects):
+        """What is worth a picture: a place seen for the first time, a new
+        level, a quest taken or done, a death. One picture a decision."""
+        if "YOU DIED" in effects:
+            return self.album("death", obs)
+        if not obs.get("in_game"):
+            return
+        mark = next((effect for effect in effects if any(word in effect for word in ALBUM_MARKS)), None)
+        if mark:
+            return self.album(mark, obs)
+        if obs.get("mode") == "map" and not obs["combat"].get("active"):
+            place = place_key(obs["map"]["file"], obs["map"].get("level", 0))
+            seen = self.state.setdefault("album_places", [])
+            if place not in seen:
+                seen.append(place)
+                return self.album("first time at %s" % (obs["map"].get("name") or obs["map"]["file"]), obs, shot="place_" + re.sub(r"[^a-z0-9]+", "_", place.lower()))
+
     def note_game_over(self, obs):
         """Vault 13 ran out of water: the game ended by itself, with nobody
         killed, and is back at the main menu. Counted like the deaths of one
@@ -1716,6 +1857,12 @@ class Run:
         if GAME_OVER_WATER in effects and self.note_game_over(obs):
             self.prev_obs = obs
             return
+        if GAME_WON in effects or obs.get("mode") in ("endgame", "credits") or (self.state.get("victory") and obs.get("mode") == "main_menu"):
+            self.note_victory(obs)
+            self.prev_obs = obs
+            return
+        self.pulse(obs)
+        self.album_step(obs, effects)
         self.spend_skill_points(obs)
 
         fighting = bool(obs.get("in_game") and obs["combat"].get("active"))
@@ -1992,7 +2139,12 @@ class Run:
         except llm.BudgetExceeded as exc:
             self.stop_reason = "budget: %s" % exc
         except (llm.ModelError, bridge_module.BridgeError) as exc:
-            self.stop_reason = "error: %s" % exc
+            if self.state.get("victory"):
+                # The last movie and the credits can keep the game from answering: the game was won all the same.
+                self.stop_reason = "the main quest is done: the game is won (decision %d); the run ended while the ending played (%s)" % (
+                    self.state["victory"]["step"], exc)
+            else:
+                self.stop_reason = "error: %s" % exc
         finally:
             self.finish()
 

@@ -1038,6 +1038,12 @@ void scripts_request_endgame_slideshow()
     scriptState.requests |= SCRIPT_REQUEST_ENDGAME;
 }
 
+// CE (agent): whether the slides of the ending are still waiting to be shown.
+bool scripts_endgame_requested()
+{
+    return (scriptState.requests & SCRIPT_REQUEST_ENDGAME) != 0;
+}
+
 // 0x492890
 int scripts_request_loot_container(Object* a1, Object* a2)
 {
