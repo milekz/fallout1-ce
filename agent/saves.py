@@ -6,14 +6,23 @@ new level), before something that may go badly (a doubtful fight, a theft)
 and, failing all that, every now and then. The pilot may still ask for a save,
 but not right after one was made. Loading takes the newest save or, when that
 one leads straight back into trouble, an older one.
+
+After a save has been loaded the way is being walked a second time, and what
+lies behind was lost once already: from then on every place this line of play
+has no save in is saved on arrival, soon after the load. Otherwise a death
+beyond a hard passage (a guard passed on a lucky roll) throws the character
+back in front of it again and again.
 """
 
 import time
 
+# How the reason of a save made for a place begins (see play.py).
+PLACE_MARKS = ("first time at ", "back at ")
+
 DEFAULTS = {
     "slots": [7, 8, 9],          # slots of the game used in turn, counted from 0 (the game shows them as 8, 9, 10)
     "min_gap_steps": 30,         # a milestone is saved only when the last save is at least this old
-    "risky_gap_steps": 10,       # the same, for a save before a doubtful fight or a theft
+    "risky_gap_steps": 10,       # the same, for a save before a doubtful fight or a theft, and for a new place after a loaded save
     "every_steps": 80,           # with no other reason, save after this many decisions
     "model_min_gap_steps": 20,   # the pilot's own save_game is not repeated more often than this
     "fight_below": 0.8,          # a fight is doubtful when the chance of winning is below this
@@ -54,9 +63,21 @@ class Saves:
         return self.state["saves"][0] if self.state["saves"] else None
 
     def since(self):
-        """Decisions made since the last save (a huge number when there is none)."""
+        """Decisions made since the game last stood where a save stands: since
+        the last save was written or one was loaded, whichever is later (a
+        huge number when there is no save). A save written in a line of play
+        that was given up afterwards (an older one was loaded) says nothing
+        about how much there is to lose now."""
         newest = self.newest()
-        return self.state["step"] - newest["step"] if newest else 10 ** 6
+        if not newest:
+            return 10 ** 6
+        return self.state["step"] - max(newest["step"], int(self.state.get("loaded_step", -1)))
+
+    def replaying(self):
+        """Whether a save was loaded and none written since: the way is being
+        walked again."""
+        newest = self.newest()
+        return newest is not None and int(self.state.get("loaded_step", -1)) >= newest["step"]
 
     def next_slot(self):
         """A slot of ours that holds nothing yet, else the one with the oldest save."""
@@ -77,7 +98,8 @@ class Saves:
         parts = []
         for index, entry in enumerate(saves):
             age = self.state["step"] - entry["step"]
-            parts.append("%s: %d action(s) ago at %s (%s)" % ("latest" if index == 0 else "back=%d" % index, age, entry.get("where", "?"), entry.get("why", "?")))
+            parts.append("%s: %d action(s) ago at %s (%s)%s" % ("latest" if index == 0 else "back=%d" % index, age, entry.get("where", "?"), entry.get("why", "?"),
+                                                        " - GIVEN UP: made further on, before an older save was loaded over it; do not load it" if entry.get("given_up") else ""))
         return "; ".join(parts)
 
     # ----- saving
@@ -127,7 +149,9 @@ class Saves:
             return None
         gap = self.since()
         why = None
-        if milestones and gap >= int(self.settings["min_gap_steps"]):
+        # A place reached while walking the way again is saved sooner.
+        checkpoint = bool(milestones) and milestones[0].startswith(PLACE_MARKS) and self.replaying()
+        if milestones and gap >= int(self.settings["risky_gap_steps" if checkpoint else "min_gap_steps"]):
             why = milestones[0]
         elif gap >= int(self.settings["every_steps"]) and self.newest() is not None:
             why = "%d actions since the last save" % gap
@@ -150,8 +174,9 @@ class Saves:
         gap = self.since()
         newest = self.newest()
         if newest is not None and gap < int(self.settings["model_min_gap_steps"]):
-            return True, ("NOT NEEDED: the game was saved %d action(s) ago (%s). Code looks after saving: at new places, before doubtful fights "
-                          "and thefts, and every now and then. Go on with the plan." % (gap, newest.get("why", "?")))
+            return True, ("NOT NEEDED: %s %d action(s) ago. Code looks after saving: at new places, before doubtful fights "
+                          "and thefts, and every now and then. Go on with the plan." % (
+                              "a saved game was loaded" if self.replaying() else "the game was saved (%s)" % newest.get("why", "?"), gap))
         return self.write("the pilot asked for it", obs)
 
     # ----- loading
@@ -170,10 +195,24 @@ class Saves:
         answer = self.bridge.call("load", slot=entry["slot"])
         if not answer.get("ok"):
             return False, "FAILED: could not load: %s" % answer.get("error", "?")
+        self.state["loaded_step"] = self.state["step"]
+        asked = back
+        if back > 0:
+            # The saves made after this one belong to a line of play that is
+            # given up by loading it. The loaded one is the latest from now
+            # on (the next load without a number must not land in the
+            # given-up line), the older ones follow, and the given-up ones go
+            # last: their slots are the first to be written over.
+            given_up = saves[:back]
+            for old in given_up:
+                old["given_up"] = True
+            self.state["saves"] = [entry] + saves[back + 1:] + given_up
+            saves = self.state["saves"]
+            back = 0
         self.log("GAME LOADED (slot %d): the save of step %d, %s" % (entry["slot"] + 1, entry["step"], entry.get("where", "?")))
-        self.record({"type": "load", "step": self.state["step"], "slot": entry["slot"], "back": back, "saved_at_step": entry["step"]})
+        self.record({"type": "load", "step": self.state["step"], "slot": entry["slot"], "back": asked, "saved_at_step": entry["step"]})
         if self.after_load is not None:
             self.after_load(entry)
-        older = len(saves) - 1 - back
+        older = len([old for old in saves[1:] if not old.get("given_up")])
         hint = " If this one leads straight back into the same trouble, load_game with back=%d takes an older save." % (back + 1) if older > 0 else ""
         return True, "loaded the save made %d action(s) ago at %s.%s" % (self.state["step"] - entry["step"], entry.get("where", "?"), hint)

@@ -169,6 +169,7 @@ PROGRESS_MARKS = ("XP +", "LEVEL UP", "NEW QUEST", "QUEST DONE", "gained ", "gam
 GAME_OVER_WATER = "GAME OVER: VAULT 13 RAN OUT OF WATER (the time limit of the game; nobody died, the game is back at the main menu)"
 # The game's ending when the main quest is done.
 SPECIAL_NAMES = {"ST": "Strength", "PE": "Perception", "EN": "Endurance", "CH": "Charisma", "IN": "Intelligence", "AG": "Agility", "LK": "Luck"}
+PLACE_SAVE_WAITS = 12  # for so many decisions a place waits for the save that could not be made on arrival
 TALK_REMEMBERED = 3  # for so many decisions after a conversation its last lines stay in the state
 GAME_WON = "THE GAME IS WON: the main quest is done and the game shows its ending"
 # What is worth a picture in the album of a game (see Run.album).
@@ -338,7 +339,7 @@ class Run:
         # strategist's answers and changed by rules only.
         self.route = route_module.Route(self.cfg, self.state, lambda text: self.log(text, "magenta"), self.journal.record)
         self.route_refused = None  # the town a trip was refused to, until the strategist has been asked about it
-        self.saves.after_load = lambda entry: (self.people.forget_after(entry["step"]), self.route.loaded(self.state["step"]))
+        self.saves.after_load = lambda entry: (self.people.forget_after(entry["step"]), self.route.loaded(self.state["step"]), self.line_after_load(entry["step"]))
         self.milestones = []       # reasons for a save found by the last look at the game
         self.hud_state = {"enabled": False, "size": 2, "percent": 25}
         self.hud_path = os.path.join(HERE, "hud.json")
@@ -1431,10 +1432,30 @@ class Run:
         if obs.get("in_game"):
             place = place_key(obs["map"]["file"], obs["map"].get("level", 0))
             self.state["last_place"] = [place, obs["map"].get("name") or obs["map"]["file"]]
+            name = obs["map"].get("name") or obs["map"]["file"]
+            line = self.state.setdefault("line_places", list(self.state["seen_maps"]))
             if place not in self.state["seen_maps"]:
                 self.state["seen_maps"].append(place)
+                self.state.setdefault("place_first", {})[place] = self.state["step"]
                 progress.append("new place")
-                self.milestones.insert(0, "first time at %s" % (obs["map"].get("name") or obs["map"]["file"]))
+                self.milestones.insert(0, "first time at %s" % name)
+            elif place not in line:
+                # Seen before, but in a line of play that a loaded save took
+                # back: here it is reached again, and worth a save again.
+                self.milestones.insert(0, "back at %s (%s) after a loaded save" % (name, place))
+            if place not in line:
+                line.append(place)
+            # A place whose save could not be made on arrival (too soon after
+            # the last one, a fight, badly hurt) is saved a little later, as
+            # long as the character is still there.
+            waiting = self.state.get("place_save_waiting")
+            if self.milestones and self.milestones[0].startswith(saves_module.PLACE_MARKS):
+                self.state["place_save_waiting"] = {"why": self.milestones[0], "place": place, "step": self.state["step"]}
+            elif (waiting and waiting["place"] == place and self.state["step"] - waiting["step"] <= PLACE_SAVE_WAITS and not self.milestones
+                  and (self.saves.newest() or {"step": -1})["step"] < waiting["step"]):
+                self.milestones = [waiting["why"]]
+            elif waiting and waiting["place"] != place:
+                self.state["place_save_waiting"] = None
             for area in obs.get("areas", []):
                 if area.get("here"):
                     entered = self.state["areas_seen"].setdefault(place, [])
@@ -1673,6 +1694,14 @@ class Run:
         self.state["owned"] = (self.state["owned"] + [key])[-300:]
         self.log("  (#%d %s has an owner - crossed off, further tries will be refused)" % (thing["id"], thing["name"]), "dim")
         self.journal.record({"type": "owned", "step": self.state["step"], "thing": thing.get("name"), "said": text[:200]})
+
+    def line_after_load(self, step):
+        """A save was loaded: the places first reached after it was made are
+        ahead again in this line of play, and reaching them is a reason to
+        save again."""
+        first = self.state.get("place_first") or {}
+        self.state["line_places"] = [place for place in self.state.get("line_places", self.state["seen_maps"]) if first.get(place, -1) <= step]
+        self.state["place_save_waiting"] = None
 
     def deaths_analysed(self):
         """A run that was stopped for its deaths in one place is resumed after
