@@ -411,6 +411,17 @@ int queue_next_time()
     return queue->time;
 }
 
+// CE (agent): the events of one kind that wait in the queue, shown to `fn`
+// with the game time each is due at. The queue is not changed.
+void queue_agent_each(int eventType, void (*fn)(Object* owner, void* data, int time))
+{
+    for (QueueListNode* node = queue; node != NULL; node = node->next) {
+        if (node->type == eventType) {
+            fn(node->owner, node->data, node->time);
+        }
+    }
+}
+
 // 0x490B30
 static int queue_destroy(Object* obj, void* data)
 {

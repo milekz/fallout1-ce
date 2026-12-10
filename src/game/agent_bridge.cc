@@ -61,6 +61,7 @@
 #include "game/perk.h"
 #include "game/protinst.h"
 #include "game/proto.h"
+#include "game/queue.h"
 #include "game/reaction.h"
 #include "game/scripts.h"
 #include "game/roll.h"
@@ -96,6 +97,7 @@ void agent_bridge_on_display_print(const char* text) { }
 void agent_bridge_on_float_text(Object* owner, const char* text) { }
 void agent_bridge_on_attack(Object* attacker, Object* defender, int defenderDamage, int defenderFlags, int attackerDamage, int attackerFlags) { }
 void agent_bridge_on_event(const char* type, const char* detail) { }
+void agent_bridge_on_dose(int amount) { }
 void agent_bridge_on_roll(bool isSkill, int which, int modifier, int level, int roll) { }
 void agent_bridge_set_box(const char* title, const char** body, int bodyLength) { }
 void agent_bridge_clear_box() { }
@@ -1644,6 +1646,200 @@ void write_attack_modes(JsonWriter& w)
     w.endArray();
 }
 
+// Radiation, as the game keeps it (critter_check_rads, critter_process_rads).
+// The count never falls by itself. The game looks at it once a day, at
+// midnight, and only when a dose has come since the last look: the count
+// picks a level, an Endurance roll that fails makes it one worse, and 4 to 18
+// hours later the sickness of that level strikes. It takes points off the
+// main stats for seven days; a main stat that falls under 1 is death. A
+// sickness that strikes lifts the one in force first and wipes every other
+// one that waits, so only the earliest waiting one ever strikes.
+struct RadWaiting {
+    bool found;
+    int level;
+    int time;
+};
+
+RadWaiting g_radStrikes;
+RadWaiting g_radHeals;
+
+// The last dose: on which map, when, how big before the resistance, and
+// whether a fight was on (a glowing ghoul's touch is not a radioactive place).
+int g_doseMap = -1;
+int g_doseTime = 0;
+int g_doseSize = 0;
+bool g_doseInFight = false;
+
+// Medicine at work: what the RadAway already taken will still take off the
+// count and when the last of it lands, and when the protection of Rad-X
+// begins to wear off.
+int g_radComingOff = 0;
+int g_radComingOffTime = 0;
+int g_radShieldTime = 0;
+
+void rad_drug_seen(Object* owner, void* data, int time)
+{
+    if (owner != obj_dude || data == NULL) {
+        return;
+    }
+    DrugEffectEvent* event = (DrugEffectEvent*)data;
+    for (int index = event->stats[0] == -2 ? 1 : 0; index < 3; index++) {
+        if (event->stats[index] == STAT_CURRENT_RADIATION_LEVEL && event->modifiers[index] < 0) {
+            g_radComingOff -= event->modifiers[index];
+            if (time > g_radComingOffTime) {
+                g_radComingOffTime = time;
+            }
+        }
+        if (event->stats[index] == STAT_RADIATION_RESISTANCE && event->modifiers[index] < 0) {
+            if (g_radShieldTime == 0 || time < g_radShieldTime) {
+                g_radShieldTime = time;
+            }
+        }
+    }
+}
+
+void rad_event_seen(Object* owner, void* data, int time)
+{
+    if (owner != obj_dude || data == NULL) {
+        return;
+    }
+    RadiationEvent* event = (RadiationEvent*)data;
+    RadWaiting& slot = event->isHealing ? g_radHeals : g_radStrikes;
+    if (!slot.found || time < slot.time) {
+        slot.found = true;
+        slot.level = event->radiationLevel;
+        slot.time = time;
+    }
+}
+
+// Whether the sickness of this row of `rad_bonus` kills the character: the
+// game's own test, on the stats as they will be once the sickness in force
+// (row `inForce`, or -1) has been lifted. `by` gets the stat that fails.
+bool rad_row_kills(Object* dude, int row, int inForce, int* by)
+{
+    for (int effect = 0; effect < 6; effect++) {
+        int value = stat_get_base(dude, rad_stat[effect]) + stat_get_bonus(dude, rad_stat[effect]);
+        if (inForce >= 0) {
+            value -= rad_bonus[inForce][effect];
+        }
+        if (value + rad_bonus[row][effect] < PRIMARY_STAT_MIN) {
+            if (by != NULL) {
+                *by = effect;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void write_radiation(JsonWriter& w, Object* dude)
+{
+    // The lowest count of each level, and the row of penalties each brings
+    // when the Endurance roll fails (the level goes up by one, and a row is
+    // the level less one: so the row is the level's own number).
+    static const int kFrom[RADIATION_LEVEL_COUNT] = { 0, 100, 200, 400, 600, 1000 };
+    // The same modifiers the game gives the roll, by level.
+    static const int kRoll[RADIATION_LEVEL_COUNT] = { 2, 0, -2, -4, -6, -8 };
+
+    g_radStrikes.found = false;
+    g_radHeals.found = false;
+    queue_agent_each(EVENT_TYPE_RADIATION, rad_event_seen);
+    int inForce = g_radHeals.found ? g_radHeals.level - 1 : -1;
+    if (inForce >= RADIATION_LEVEL_COUNT) {
+        inForce = RADIATION_LEVEL_COUNT - 1;
+    }
+
+    Proto* proto = NULL;
+    bool due = proto_ptr(dude->pid, &proto) != -1 && proto != NULL && (proto->critter.data.flags & CRITTER_BARTER) != 0;
+    int now = game_time();
+
+    g_radComingOff = 0;
+    g_radComingOffTime = 0;
+    g_radShieldTime = 0;
+    queue_agent_each(EVENT_TYPE_DRUG, rad_drug_seen);
+
+    w.key("rad");
+    w.beginObject();
+    w.kint("resistance", stat_level(dude, STAT_RADIATION_RESISTANCE));
+    // A dose has come since the last look: the next midnight decides.
+    w.kbool("look_due", due);
+    w.kint("minutes_to_midnight", (24 * 60) - (now / 600) % (24 * 60));
+    if (g_radComingOff > 0) {
+        w.kint("coming_off", g_radComingOff);
+        w.kint("coming_off_minutes", (g_radComingOffTime - now) / 600);
+    }
+    if (g_radShieldTime > 0) {
+        w.kint("shield_minutes", (g_radShieldTime - now) / 600);
+    }
+    // A loaded save may be older than the dose remembered: then it never came.
+    if (g_doseMap != -1 && g_doseTime <= now) {
+        w.key("dose");
+        w.beginObject();
+        w.kbool("here", g_doseMap == map_get_index_number());
+        w.kint("minutes_ago", (now - g_doseTime) / 600);
+        w.kint("ticks", g_doseTime);
+        w.kint("size", g_doseSize);
+        w.kbool("in_fight", g_doseInFight);
+        w.endObject();
+    }
+
+    int killsAt = 0;
+    w.key("levels");
+    w.beginArray();
+    for (int level = 1; level < RADIATION_LEVEL_COUNT; level++) {
+        int by = -1;
+        bool kills = rad_row_kills(dude, level, inForce, &by);
+        if (kills && killsAt == 0) {
+            killsAt = kFrom[level];
+        }
+        w.beginObject();
+        w.kint("from", kFrom[level]);
+        // In ten: how often the Endurance roll passes and the sickness is
+        // one level milder.
+        int passes = stat_level(dude, STAT_ENDURANCE) + kRoll[level];
+        w.kint("milder_in_10", passes < 0 ? 0 : (passes > 10 ? 10 : passes));
+        w.kbool("kills", kills);
+        if (kills && by >= 0 && by < 6) {
+            w.kstr("by", kSpecialIds[by]);
+        }
+        w.key("takes");
+        w.beginObject();
+        for (int effect = 0; effect < 6; effect++) {
+            if (rad_bonus[level][effect] != 0) {
+                w.kint(kSpecialIds[effect], -rad_bonus[level][effect]);
+            }
+        }
+        if (rad_bonus[level][6] != 0) {
+            w.kint("HP", -rad_bonus[level][6]);
+        }
+        w.endObject();
+        w.endObject();
+    }
+    w.endArray();
+    w.kint("kills_from", killsAt);
+
+    if (g_radStrikes.found) {
+        int row = g_radStrikes.level - 1;
+        if (row >= RADIATION_LEVEL_COUNT) {
+            row = RADIATION_LEVEL_COUNT - 1;
+        }
+        w.key("strikes");
+        w.beginObject();
+        w.kint("level", g_radStrikes.level);
+        w.kint("in_minutes", (g_radStrikes.time - now) / 600);
+        w.kbool("kills", row >= 0 && rad_row_kills(dude, row, inForce, NULL));
+        w.endObject();
+    }
+    if (g_radHeals.found) {
+        w.key("in_force");
+        w.beginObject();
+        w.kint("level", g_radHeals.level);
+        w.kint("over_in_minutes", (g_radHeals.time - now) / 600);
+        w.endObject();
+    }
+    w.endObject();
+}
+
 void write_player(JsonWriter& w, bool full)
 {
     Object* dude = obj_dude;
@@ -1669,6 +1865,7 @@ void write_player(JsonWriter& w, bool full)
     w.kint("healing_rate", stat_level(dude, STAT_HEALING_RATE));
     w.kint("poison", critter_get_poison(dude));
     w.kint("radiation", critter_get_rads(dude));
+    write_radiation(w, dude);
     w.kbool("sneaking", is_pc_flag(PC_FLAG_SNEAKING));
     w.kbool("level_up_available", is_pc_flag(PC_FLAG_LEVEL_UP_AVAILABLE));
 
@@ -6432,6 +6629,17 @@ void agent_bridge_on_attack(Object* attacker, Object* defender, int defenderDama
     }
     w.endObject();
     add_event(w.s);
+}
+
+void agent_bridge_on_dose(int amount)
+{
+    if (!agent_bridge_active) {
+        return;
+    }
+    g_doseMap = map_get_index_number();
+    g_doseTime = game_time();
+    g_doseSize = amount;
+    g_doseInFight = isInCombat();
 }
 
 void agent_bridge_on_event(const char* type, const char* detail)

@@ -63,6 +63,9 @@
     "enabled": true,
     "antidote_above": 10,
     "radaway_above": 50,
+    "radx": true,
+    "radx_doses": 2,
+    "shield_spare_minutes": 180,
     "first_aid_below": 0.8,
     "first_aid_tries": 3,
     "doctor_for_injuries": true,
@@ -71,7 +74,7 @@
     "companion_stimpak_below": 0.35,
     "keep_stimpaks": 2,
     "retry_hours": 6,
-    "comment": "Healing between fights is done by code: the First Aid and Doctor skills, an antidote against poison, RadAway from the given level of radiation, patching up companions. Stimpaks outside a fight and resting are left to the models."
+    "comment": "Healing between fights is done by code: the First Aid and Doctor skills, an antidote against poison, RadAway from the given level of radiation (as many doses as the count needs, 150 a dose), patching up companions. On a map where the game doses the character from the place itself code takes Rad-X (radx_doses: two are full protection for a day) and spends no game time on skills unless the protection lasts shield_spare_minutes more. Stimpaks outside a fight and resting are left to the models."
   },
   "books": {
     "read": true,

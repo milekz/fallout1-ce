@@ -80,6 +80,10 @@ void queue_clear_type(int eventType, QueueEventHandler* fn);
 int queue_next_time();
 void queue_leaving_map();
 
+// CE (agent): the events of one kind that wait in the queue, shown to `fn`
+// with the game time each is due at. The queue is not changed.
+void queue_agent_each(int eventType, void (*fn)(Object* owner, void* data, int time));
+
 } // namespace fallout
 
 #endif /* FALLOUT_GAME_QUEUE_H_ */

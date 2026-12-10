@@ -1,3 +1,4 @@
+#include "game/agent_bridge.h"
 #include "game/critter.h"
 
 #include <stdio.h>
@@ -341,6 +342,11 @@ int critter_adjust_rads(Object* obj, int amount)
     }
 
     proto_ptr(obj_dude->pid, &proto);
+
+    // CE (agent): where and when a dose came, for the agent bridge.
+    if (amount > 0) {
+        agent_bridge_on_dose(amount);
+    }
 
     if (amount > 0) {
         amount -= stat_level(obj, STAT_RADIATION_RESISTANCE) * amount / 100;

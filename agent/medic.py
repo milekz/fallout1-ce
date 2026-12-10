@@ -2,13 +2,57 @@
 
 What costs nothing but a little game time comes first (the First Aid and
 Doctor skills), then the medicine that has one obvious use (an antidote for
-poison, RadAway for radiation). Stimpaks and resting are left to the models:
-those cost money or days, and that is a decision.
+poison, RadAway for radiation, Rad-X in a radioactive place). Stimpaks and
+resting are left to the models: those cost money or days, and that is a
+decision.
+
+In a radioactive place time is the poison: the dose comes by the minute, so
+nothing here spends game time there (an hour and a half of First Aid by code
+in the Glow added 830 to the count and cost a character).
 """
+
+import render
 
 ANTIDOTE = ("antidote",)
 RADAWAY = ("radaway", "rad-away", "rad away")
+RADX = ("rad-x", "rad x", "radx")
 STIMPAK = ("stimpak",)
+
+# The maps where the game has dosed the character from the place itself. The
+# run's state keeps the list; this copy is for those with no state at hand
+# (the rest tool, the habits).
+HOT = set()
+
+
+def _place(obs):
+    """The map by its name alone: the game calls a map GLOW1.MAP on the
+    first visit and GLOW1.SAV on every later one."""
+    return ((obs.get("map") or {}).get("file") or "").rsplit(".", 1)[0].upper()
+
+
+def note_place(obs, state):
+    """Remembers this map as radioactive once the game has dosed the
+    character on it outside a fight. Returns whether it is one."""
+    name = _place(obs)
+    known = state.setdefault("hot", [])
+    HOT.update(known)
+    if name and name not in HOT and render.radioactive_place(obs["player"]):
+        known.append(name)
+        HOT.add(name)
+    return bool(name) and name in HOT
+
+
+def hot_here(obs):
+    """Whether the map the character stands on is a radioactive place."""
+    if not obs.get("in_game") or obs.get("mode") != "map":
+        return False
+    return _place(obs) in HOT or render.radioactive_place(obs.get("player") or {})
+
+
+def shielded(player, minutes=0):
+    """Whether Rad-X keeps every dose out, and will for `minutes` more."""
+    rad = player.get("rad") or {}
+    return rad.get("resistance", 0) >= 100 and rad.get("shield_minutes", 0) >= minutes
 
 
 def _has(player, names):
@@ -72,13 +116,52 @@ def _care(bridge, obs, cfg, state, log, done):
             if act("use_item", item=item["pid"]).get("ok"):
                 player = fresh()["player"]
                 done.append("took %s for poison (%d -> %d)" % (item["name"], before, player.get("poison", 0)))
-    if player.get("radiation", 0) >= int(settings.get("radaway_above", 50)):
+    # Rad-X first, where the place itself gives the dose: two are full
+    # protection for a day, and every minute without them is counted.
+    hot = note_place(obs, state)
+    if hot and settings.get("radx", True) and "rad" in player and not shielded(player):
+        before = player["rad"].get("resistance", 0)
+        took = 0
+        for _ in range(int(settings.get("radx_doses", 2))):
+            item = _has(player, RADX)
+            if item is None or player["rad"].get("resistance", 0) >= 100:
+                break
+            if not act("use_item", item=item["pid"]).get("ok"):
+                break
+            took += 1
+            player = fresh()["player"]
+        if took:
+            done.append("this place is radioactive: took %d Rad-X, resistance %d%% -> %d%%%s" % (
+                took, before, player["rad"].get("resistance", 0),
+                " (every dose is kept out for a day)" if player["rad"].get("resistance", 0) >= 100 else ""))
+        elif _has(player, RADX) is None and state.get("no_radx_said") != _place(obs):
+            state["no_radx_said"] = _place(obs)
+            done.append("this place is radioactive and there is no Rad-X in the bag: every minute of game time here adds to the count")
+
+    # RadAway: a dose takes 150 off, 25 at once and the rest within four
+    # hours, so what the doses already taken will still do is counted first.
+    left = player.get("radiation", 0) - (player.get("rad") or {}).get("coming_off", 0)
+    took = 0
+    count = player.get("radiation", 0)
+    while left >= int(settings.get("radaway_above", 50)):
         item = _has(player, RADAWAY)
-        if item is not None:
-            before = player["radiation"]
-            if act("use_item", item=item["pid"]).get("ok"):
-                player = fresh()["player"]
-                done.append("took %s for radiation (%d -> %d)" % (item["name"], before, player.get("radiation", 0)))
+        if item is None or not act("use_item", item=item["pid"]).get("ok"):
+            break
+        took += 1
+        left -= render.RADAWAY_TAKES
+        player = fresh()["player"]
+    if took:
+        done.append("took %d RadAway at a radiation count of %d: each takes %d off (25 at once, 50 after 2 hours, 75 after 4), so about %d will be left once they have worked" % (
+            took, count, render.RADAWAY_TAKES, max(0, left)))
+
+    # Where the place gives the dose by the minute, nothing below is done:
+    # First Aid takes half an hour a try and the Doctor skill an hour.
+    if hot and not shielded(player, int(settings.get("shield_spare_minutes", 180))):
+        hurt = player["hp"] < player["max_hp"] * float(settings.get("first_aid_below", 0.8)) or player.get("injuries")
+        if hurt and state.get("no_time_said") != _place(obs):
+            state["no_time_said"] = _place(obs)
+            done.append("no First Aid or Doctor skill by code here: they take game time, and in a radioactive place time is radiation (stimpaks are instant)")
+        return
 
     # A skill the game has refused is not tried again until a few hours pass.
     def rested(skill):
@@ -161,6 +244,9 @@ def study(bridge, obs, cfg, log):
     if not obs.get("in_game") or obs.get("mode") != "map" or (obs.get("combat") or {}).get("active"):
         return []
     if any(critter.get("hostile") and not critter.get("dead") for critter in obs.get("critters", [])):
+        return []
+    # A book takes hours, and in a radioactive place hours are radiation.
+    if hot_here(obs):
         return []
 
     done = []

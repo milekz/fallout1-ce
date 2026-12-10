@@ -445,11 +445,19 @@ int item_drop_all(Object* critter, int tile)
     int frmId = critter->fid & 0xFFF;
 
     Inventory* inventory = &(critter->data.inventory);
-    for (int index = 0; index < inventory->length; index++) {
+    // CE: everything is dropped, as the name says. The original walked the
+    // list from its start while taking items out of it, so every second item
+    // was skipped, and it gave up at the first pile of more than two alike.
+    // What it left stayed in the body and was erased with it when the body
+    // rotted away: the dead knight of the Glow dropped his key and took the
+    // Brotherhood Tape, the proof of a quest, with him. The list is walked
+    // from its end now, and a pile is dropped piece by piece.
+    for (int index = inventory->length - 1; index >= 0; index--) {
         InventoryItem* inventoryItem = &(inventory->items[index]);
         Object* item = inventoryItem->item;
+        int quantity = inventoryItem->quantity;
         if (item->pid == PROTO_ID_MONEY) {
-            if (item_remove_mult(critter, item, inventoryItem->quantity) != 0) {
+            if (item_remove_mult(critter, item, quantity) != 0) {
                 return -1;
             }
 
@@ -460,7 +468,7 @@ int item_drop_all(Object* critter, int tile)
                 return -1;
             }
 
-            item->data.item.misc.charges = inventoryItem->quantity;
+            item->data.item.misc.charges = quantity;
         } else {
             if ((item->flags & OBJECT_EQUIPPED) != 0) {
                 hasEquippedItems = true;
@@ -476,7 +484,11 @@ int item_drop_all(Object* critter, int tile)
                 }
             }
 
-            for (int index = 0; index < inventoryItem->quantity; index++) {
+            for (int piece = 0; piece < quantity; piece++) {
+                // CE: taking one of a pile out leaves a copy of it in the
+                // list, and that copy is the next to go.
+                item = inventory->items[index].item;
+
                 if (item_remove_mult(critter, item, 1) != 0) {
                     return -1;
                 }

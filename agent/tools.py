@@ -3,6 +3,7 @@
 import time
 
 import combat
+import medic
 import render
 
 PREMADE = ["Max Stone", "Natalia", "Albert"]
@@ -992,6 +993,11 @@ def rest(args, ctx):
     obs = ctx["obs"]
     if not (obs.get("map") or {}).get("can_rest_here", False):
         return Outcome(False, "FAILED: you cannot rest here (enemies nearby, or resting is not allowed on this map)")
+    # The dose of a radioactive place comes by the minute: one hour of rest
+    # in the Glow added 1114 to the count, and 1000 at midnight is death.
+    if medic.hot_here(obs):
+        return Outcome(False, "NOT DONE: this place is radioactive, and time spent here is radiation taken (an hour of rest in such a place has cost over 1000). "
+                              "Leave the place first; hit points are restored here with stimpaks, which take no time.")
 
     until = {"morning": 8, "noon": 9, "evening": 10, "midnight": 11, "healed": 12}
     if args.get("until") in until:

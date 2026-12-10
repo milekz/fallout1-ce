@@ -45,6 +45,10 @@ import bridge as bridge_module  # noqa: E402
 PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC = 0xC001, 0x9001, 0xA001, 0x9801
 OP_CALL = 0x8005
 OP_JUMP, OP_IF, OP_NOT, OP_NEGATE = 0x8004, 0x802F, 0x8045, 0x8046
+# A count compared with a number (how many of an item the character carries):
+# opcode -> whether the test holds for a count of 0 and for a count of 1.
+COMPARE = {0x8033: lambda a, b: a == b, 0x8034: lambda a, b: a != b, 0x8035: lambda a, b: a <= b,
+           0x8036: lambda a, b: a >= b, 0x8037: lambda a, b: a < b, 0x8038: lambda a, b: a > b}
 MOODS = {49: "good", 51: "bad"}  # the way a line is said (50 is neutral)
 
 SKILLS = ["small guns", "big guns", "energy weapons", "unarmed", "melee weapons", "throwing", "first aid", "doctor", "sneak",
@@ -181,6 +185,14 @@ class Script:
                     jumps.append((at, stack[-1]))
                 stack = []
                 continue
+            if opcode in COMPARE and len(stack) >= 2 and isinstance(stack[-1], int) and isinstance(stack[-2], tuple) \
+                    and stack[-2][0] == "passed" and info["rolls"][stack[-2][1]]["kind"] == "item":
+                # `carries > 0`, `carries == 0` and the like: with the item
+                # the count is at least one, without it none.
+                number, carried = stack.pop(), stack.pop()
+                with_it, without = COMPARE[opcode](1, number), COMPARE[opcode](0, number)
+                stack.append(("passed" if with_it else "failed", carried[1]) if with_it != without else None)
+                continue
             name = self.names.get(opcode)
             if name not in OPS:
                 stack = []
@@ -255,6 +267,18 @@ class Script:
                                    " (%+d)" % args[2] if number(args[2]) else ""))
             info["rolls"].append({"kind": "stat", "name": STATS[stat] if stat is not None and 0 <= stat < len(STATS) else None, "mod": number(args[2])})
             return ("roll", len(info["rolls"]) - 1)
+        elif name == "obj_is_carrying_obj_pid":
+            # What follows depends on an item in the bag: told like a roll,
+            # with both ways (a count, so true when the item is carried).
+            pid = number(args[1])
+            if pid is not None and pid > 0 and args[0] == ("who", "dude"):
+                add(("item", pid))
+                info["rolls"].append({"kind": "item", "name": pid, "mod": 0})
+                return ("passed", len(info["rolls"]) - 1)
+            return None
+        elif name == "dude_obj":
+            # Whose bag a script looks into: only the character's is news.
+            return ("who", "dude")
         elif name == "is_success":
             # The roll itself, read as passed or failed by the `if` after it.
             return ("passed", args[0][1]) if isinstance(args[0], tuple) and args[0][0] == "roll" else None
@@ -317,6 +341,23 @@ def parse_messages(raw):
     return dict((int(number), re.sub(r"\s+", " ", body).strip()) for number, body in re.findall(r"\{(\d+)\}\{[^}]*\}\{([^}]*)\}", text))
 
 
+# The names of the game's items by their number (pro_item.msg), filled by
+# `build`.
+ITEM_NAMES = {}
+
+
+def item_name(pid):
+    return ITEM_NAMES.get(pid) or "item %d" % pid
+
+
+def effect_text(effect, gvars):
+    if not isinstance(effect, tuple):
+        return effect
+    if effect[0] == "item":
+        return "depends on whether you carry: %s" % item_name(effect[1])
+    return "sets %s%s" % (gvars.get(effect[1], "flag %d" % effect[1]), " = %d" % effect[2] if effect[2] is not None else "")
+
+
 def describe(script, infos, index, messages, gvars, depth=0, seen=None):
     """Everything that may happen once the procedure `index` runs."""
     seen = seen if seen is not None else set()
@@ -326,8 +367,7 @@ def describe(script, infos, index, messages, gvars, depth=0, seen=None):
     info = infos[index]
     effects = []
     for effect in info["effects"]:
-        if isinstance(effect, tuple):
-            effect = "sets %s%s" % (gvars.get(effect[1], "flag %d" % effect[1]), " = %d" % effect[2] if effect[2] is not None else "")
+        effect = effect_text(effect, gvars)
         if effect not in effects:
             effects.append(effect)
     reply = info["reply"]
@@ -350,8 +390,7 @@ def outcome(script, infos, part, messages, gvars):
     reply, ends, mood = part["reply"], part["ends"], part["mood"]
     effects = []
     for effect in part["effects"]:
-        if isinstance(effect, tuple):
-            effect = "sets %s%s" % (gvars.get(effect[1], "flag %d" % effect[1]), " = %d" % effect[2] if effect[2] is not None else "")
+        effect = effect_text(effect, gvars)
         if effect not in effects:
             effects.append(effect)
     for called in part["calls"]:
@@ -367,7 +406,7 @@ def outcome(script, infos, part, messages, gvars):
             out["ends"] = True
         if mood:
             out["mood"] = mood
-    effects = [effect for effect in effects if not effect.startswith(("skill roll", "stat roll"))]
+    effects = [effect for effect in effects if not effect.startswith(("skill roll", "stat roll", "depends on whether you carry"))]
     if effects:
         out["effects"] = effects[:5]
     return out
@@ -394,12 +433,17 @@ def decided_by_roll(script, infos, index, messages, gvars):
     both ways. None for anything less plain: no roll, several rolls, or a
     roll mixed with other conditions."""
     rolls = infos[index]["rolls"]
+    # A test of what is carried beside a real roll leaves the roll its note.
+    rolls = [roll for roll in rolls if roll["kind"] != "item"] or rolls
     if len(rolls) != 1 or "if_at" not in rolls[0] or rolls[0]["name"] is None:
         return None
     roll = rolls[0]
     sides = {"pass": outcome(script, infos, roll["passed"], messages, gvars), "fail": outcome(script, infos, roll["failed"], messages, gvars)}
     if not sides["pass"] and not sides["fail"]:
         return None
+    if roll["kind"] == "item":
+        # Not a roll at all: the item in the bag decides ("pass" is with it).
+        return {"kind": "item", "name": item_name(roll["name"]), "pid": roll["name"], "mod": 0, "pass": sides["pass"], "fail": sides["fail"]}
     return {"kind": roll["kind"], "name": roll["name"], "mod": roll["mod"], "pass": sides["pass"], "fail": sides["fail"]}
 
 
@@ -407,6 +451,9 @@ def build(bridge, out_path):
     names = opcode_names()
     gvars = gvar_names()
     files = bridge.call("list_files", pattern="scripts\\*.int").get("files") or []
+    items = bridge.call("read_file", path="text\\english\\game\\pro_item.msg")
+    if items.get("ok"):
+        ITEM_NAMES.update((number // 100, text) for number, text in parse_messages(base64.b64decode(items["base64"])).items() if number % 100 == 0 and text)
     result = {}
     options = 0
     for name in sorted(files):

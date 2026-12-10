@@ -100,6 +100,10 @@ void agent_bridge_on_display_print(const char* text);
 void agent_bridge_on_float_text(Object* owner, const char* text);
 void agent_bridge_on_attack(Object* attacker, Object* defender, int defenderDamage, int defenderFlags, int attackerDamage, int attackerFlags);
 void agent_bridge_on_event(const char* type, const char* detail);
+
+// A dose of radiation has reached the character (its size before the
+// character's resistance took its share).
+void agent_bridge_on_dose(int amount);
 // A script put one of the player's skills (`isSkill`) or SPECIAL stats to a
 // roll: which one, the modifier the script gave, the value rolled against
 // and what came out (a ROLL_* value).

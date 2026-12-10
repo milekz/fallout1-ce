@@ -434,7 +434,28 @@ def roll_chance(roll, player):
     return None if level is None else max(0, min(10, level + roll["mod"])) * 10
 
 
+def item_text(roll, player=None):
+    """A line whose answer depends on an item in the bag: which item, whether
+    the character carries it now, and what follows either way."""
+    carried = None
+    if player is not None and roll.get("pid") is not None:
+        carried = any(item.get("pid") == roll["pid"] for item in player.get("inventory", []))
+    text = "DECIDED BY WHAT YOU CARRY: %s%s" % (roll["name"], "" if carried is None else " - YOU HAVE IT" if carried else " - you do NOT have it now")
+
+    def branch(side):
+        parts = []
+        if side.get("says"):
+            parts.append(answer_text(side))
+        if side.get("effects"):
+            parts.append("may: " + ", ".join(side["effects"][:4]))
+        return "; ".join(parts) or "what follows is not known"
+
+    return "%s. With it - %s. Without it - %s" % (text, branch(roll.get("pass") or {}), branch(roll.get("fail") or {}))
+
+
 def roll_text(roll, player=None):
+    if roll.get("kind") == "item":
+        return item_text(roll, player)
     what = "%s%s" % (roll["name"].capitalize() if roll["kind"] == "skill" else roll["name"], " skill" if roll["kind"] == "skill" else "")
     how = "" if not roll.get("mod") else " at %+d" % roll["mod"]
     if roll.get("mod") is None:

@@ -138,6 +138,128 @@ def _weapon_text(item, melee_damage):
     return text
 
 
+def _span(minutes):
+    minutes = max(0, int(minutes))
+    if minutes >= 2 * 24 * 60:
+        return "%d days" % round(minutes / (24 * 60.0))
+    if minutes >= 120:
+        return "%d hours" % round(minutes / 60.0)
+    if minutes >= 60:
+        return "1 h %d min" % (minutes - 60)
+    return "%d min" % minutes
+
+
+RADAWAY_TAKES = 150
+PLACE_DOSE = 5
+
+
+def radioactive_place(player, within=None):
+    """Whether the game has dosed the character on this map from the place
+    itself (the touch of a glowing ghoul in a fight is not a place); with
+    `within`, only if the last dose is no older than that many game minutes."""
+    dose = (player.get("rad") or {}).get("dose") or {}
+    if within is not None and dose.get("minutes_ago", 0) > within:
+        return False
+    return bool(dose.get("here")) and not dose.get("in_fight") and dose.get("size", 0) >= PLACE_DOSE
+
+
+def radiation_lines(player):
+    """What the game does with the radiation count, as far as it concerns the
+    character now. All of it is read from the game (the bridge's `rad`):
+    nothing here is a guess. Two games of models took the fall of the count on
+    a trip for a cure by travel (it was RadAway taken earlier) and died of
+    the sickness three times."""
+    rad = player.get("rad")
+    count = player.get("radiation", 0)
+    if not rad:
+        return []
+    # A radioactive place doses by the minute: a dose long past is no sign.
+    hot = radioactive_place(player, within=15)
+    if not (count or hot or rad.get("strikes") or rad.get("in_force")):
+        return []
+
+    levels = rad.get("levels") or []
+    resistance = rad.get("resistance", 0)
+    carried = {"radaway": 0, "rad-x": 0}
+    for item in player.get("inventory", []):
+        name = item.get("name", "").lower().replace(" ", "")
+        for key in carried:
+            if key.replace("-", "") in name.replace("-", ""):
+                carried[key] += item.get("qty", 1)
+
+    def taken(level):
+        parts = ["%s -%d" % (key, value) for key, value in (level.get("takes") or {}).items()]
+        return ", ".join(parts)
+
+    def fate(value):
+        level = None
+        for entry in levels:
+            if value >= entry["from"]:
+                level = entry
+        if level is None:
+            return None, "nothing comes of it (under 100)"
+        if level.get("kills"):
+            return level, "DEATH (%s would fall under 1)" % level.get("by", "a main stat")
+        return level, "a week with " + taken(level)
+
+    lines = []
+    head = "RADIATION: count %d, resistance %d%%." % (count, resistance)
+    off = rad.get("coming_off", 0)
+    if off:
+        head += " RadAway already taken is still at work: %d more comes off within %s, leaving %d." % (off, _span(rad.get("coming_off_minutes", 0)), max(0, count - off))
+    lines.append(head)
+
+    strikes = rad.get("strikes")
+    if strikes:
+        if strikes.get("kills"):
+            lines.append("  !! RADIATION SICKNESS STRIKES IN ABOUT %s AND KILLS. The game decided it at midnight; no medicine, rest or travel stops it now. "
+                         "Only a save made before the dose does: load_game (back=1 for an older one) now saves the walk to the grave." % _span(strikes.get("in_minutes", 0)).upper())
+        else:
+            level = levels[strikes["level"] - 2] if 2 <= strikes.get("level", 0) <= len(levels) + 1 else None
+            lines.append("  ! Radiation sickness strikes in about %s%s. Nothing stops it now; it lasts a week." % (
+                _span(strikes.get("in_minutes", 0)), (": " + taken(level)) if level and taken(level) else ""))
+
+    if rad.get("look_due"):
+        to_midnight = rad.get("minutes_to_midnight", 0)
+        then = count - off if off and rad.get("coming_off_minutes", 0) <= to_midnight else count
+        level, what = fate(then)
+        text = "  ! A dose has come since the game last looked: the count at midnight (in %s) decides. As things stand it will be %d then: %s." % (_span(to_midnight), then, what)
+        kills_from = rad.get("kills_from") or 0
+        if level is not None and not level.get("kills"):
+            milder = [entry for entry in levels if entry["from"] < level["from"]]
+            text += " Under %d it would be %s." % (level["from"], ("only " + taken(milder[-1])) if milder else "nothing")
+        if level is not None and level.get("kills") and kills_from:
+            need = -(-(then - (kills_from - 1)) // RADAWAY_TAKES)
+            if carried["radaway"] >= need and to_midnight >= 240:
+                text += " %d RadAway taken now bring it under %d in time (on a map code takes them by itself)." % (need, kills_from)
+            else:
+                text += (" To live it must be under %d by midnight: that is %d RadAway taken at least 4 hours before, and you carry %d. "
+                         "If they cannot be had in time, load a save made before the dose (load_game): after midnight nothing stops the sickness." % (kills_from, need, carried["radaway"]))
+        lines.append(text)
+
+    in_force = rad.get("in_force")
+    if in_force:
+        lines.append("  Radiation sickness is in force (it took points off the main stats): they come back in %s." % _span(in_force.get("over_in_minutes", 0)))
+
+    if hot:
+        dose = rad.get("dose") or {}
+        text = "  THIS PLACE IS RADIOACTIVE: the last dose came %s ago (size %d, your resistance lets %d%% through)." % (
+            _span(dose.get("minutes_ago", 0)), dose.get("size", 0), max(0, 100 - resistance))
+        if resistance >= 100:
+            text += " Rad-X protects you in full%s." % (" for another %s" % _span(rad["shield_minutes"]) if rad.get("shield_minutes") else "")
+        else:
+            text += " Every minute of game time here adds to the count: no resting, waiting or slow skills here (code does none), and the shortest way to what you came for."
+            if not carried["rad-x"]:
+                text += " You carry no Rad-X."
+        lines.append(text)
+
+    scale = " | ".join("from %d: %s" % (entry["from"], "DEATH" if entry.get("kills") else (taken(entry) or "nothing")) for entry in levels)
+    lines.append("  How it works: the count never falls with time, rest or travel - only RadAway takes it off, %d a dose (25 at once, 50 after 2 hours, 75 after 4). "
+                 "The game looks at the count only at a midnight that follows a new dose, and the sickness comes 4 to 18 hours later. For this character, at worst, for a week: %s. "
+                 "Two Rad-X are full protection for 24 hours (code takes them at the first dose of a radioactive place)." % (RADAWAY_TAKES, scale))
+    return lines
+
+
 def render_player(player, full=True):
     lines = []
     head = "YOU: %s, level %d, HP %d/%d, AC %d, AP %d, XP %d/%d" % (
@@ -155,6 +277,7 @@ def render_player(player, full=True):
     lines.append("SPECIAL: " + " ".join("%s %d" % (key, special[key]) for key in ("ST", "PE", "EN", "CH", "IN", "AG", "LK")))
     skills = player["skills"]
     lines.append("SKILLS: " + ", ".join("%s %d" % (name, skills[name]) for name in SKILL_ORDER if name in skills))
+    lines.extend(radiation_lines(player))
     if not full:
         return lines
 
@@ -531,7 +654,12 @@ def effects(prev, cur, gvar_names=None):
             out.append("LEVEL UP: now level %d" % b["level"])
         for key, label in (("caps", "caps"), ("karma", "karma"), ("reputation", "reputation"), ("poison", "poison"), ("radiation", "radiation"), ("max_hp", "max HP")):
             if a.get(key, 0) != b.get(key, 0):
-                out.append("%s %+d (now %d)" % (label, b.get(key, 0) - a.get(key, 0), b.get(key, 0)))
+                text = "%s %+d (now %d)" % (label, b.get(key, 0) - a.get(key, 0), b.get(key, 0))
+                # The count never falls by itself: a fall is RadAway taken
+                # earlier (or a loaded save), not the trip or the time.
+                if key == "radiation" and b.get(key, 0) < a.get(key, 0) and (cur.get("time") or {}).get("ticks", 0) >= (prev.get("time") or {}).get("ticks", 0):
+                    text += ": that is the RadAway taken earlier doing its work, not the time or the road"
+                out.append(text)
         for name in SKILL_ORDER:
             if a["skills"].get(name) != b["skills"].get(name):
                 out.append("skill %s %d -> %d" % (name, a["skills"].get(name, 0), b["skills"].get(name, 0)))
