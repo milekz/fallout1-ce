@@ -53,7 +53,8 @@
     "shown": 12,
     "max": 60,
     "per_creature": 3,
-    "comment": "after_fight: notable = the strategist draws conclusions only after a fight that cost something (hit points lost, a stimpak, 5+ turns, a new enemy, death); always; never. per_creature: how many fight lessons to keep about one kind of creature.",
+    "per_run": 20,
+    "comment": "after_fight: notable = the strategist draws conclusions only after a fight that cost something (hit points lost, a stimpak, 5+ turns, a new enemy, death); always; never. per_creature: how many fight lessons to keep about one kind of creature. per_run: how many lessons one game may hold; past that its own oldest unconfirmed lesson makes room for its newest, not what earlier games learned. A lesson with a \"by\" field (written by hand after a stop was analysed) is never thrown out and is shown first.",
     "min_gap_steps": 8
   },
   "character": null,

@@ -58,6 +58,46 @@ def new_fight(goal=None):
     _fight["odds_said"] = False
     _fight["melee_only"] = False  # weak enemies: no ammunition spent on them
     _fight["dropped"] = 0      # attacks the game did not carry out
+    _fight["through"] = {}     # doors on the way out: the direction each was come to from
+
+
+def fleeing():
+    """Whether the fight in progress is one the code is running from."""
+    return bool(_fight.get("flee"))
+
+
+def hexes(tile, other):
+    """Hexes between two tiles of a map. The grid is 200 hexes wide and its
+    even columns sit half a hex lower than the odd ones."""
+    def cube(number):
+        column, row = number % 200, number // 200
+        return column, row - (column + (column & 1)) // 2
+    (q1, r1), (q2, r2) = cube(tile), cube(other)
+    return max(abs(q1 - q2), abs(r1 - r2), abs((q1 + r1) - (q2 + r2)))
+
+
+def fight_group(obs, firsts, cfg=None):
+    """Everybody who would be in a fight that starts with `firsts`: they
+    themselves and whoever on their side notices it. The game's own rule:
+    when somebody is hit, every creature within five hexes for each point of
+    its Perception that is turned that way takes part - walls do not count,
+    and which way a rat is turned changes by the minute, so the five hexes
+    are what is counted. One rule for the list of easy fights, for the check
+    before a fight that is asked for and for the odds during a fight: counted
+    three ways, a pair of mole rats was offered as free experience while the
+    fight itself was against five. Returns (firsts alive, the others)."""
+    spare = int((cfg or {}).get("fight_join_radius", 12)) * 2  # for a game that does not say how far a creature notices
+    firsts = [critter for critter in firsts if not critter.get("dead")]
+    ids = set(critter["id"] for critter in firsts)
+    sides = set(critter.get("team") for critter in firsts if critter.get("team") is not None)
+    others = []
+    for critter in obs.get("critters", []):
+        if critter["id"] in ids or critter.get("dead") or critter.get("party_member") or critter.get("team") not in sides:
+            continue
+        far = critter["pe"] * 5 if critter.get("pe") else spare
+        if any(first.get("team") == critter.get("team") and hexes(critter["tile"], first["tile"]) <= far for first in firsts):
+            others.append(critter)
+    return firsts, others
 
 
 def ammo_rounds(item):
@@ -152,7 +192,6 @@ def easy_fights(obs, cfg, limit=6):
     # Where people live an animal is somebody's (cattle, a dog) even when the
     # game puts it on a side of its own: only what already attacks counts.
     lived_in = bool(neighbours)
-    radius = int(cfg.get("fight_join_radius", 12))
     need_win = float(cfg.get("easy_win", 0.9))
     max_death = float(cfg.get("easy_death", 0.03))
     found = []
@@ -162,8 +201,8 @@ def easy_fights(obs, cfg, limit=6):
             continue
         if not critter.get("hostile") and (lived_in or critter.get("can_talk") or critter.get("team") in neighbours):
             continue  # somebody's neighbour, guard or animal: not for the taking
-        group = [other for other in alive if other.get("team") == critter.get("team")
-                 and (other["id"] == critter["id"] or abs(other["dist"] - critter["dist"]) <= radius and other["dist"] <= critter["dist"] + radius)]
+        firsts, others = fight_group(obs, [critter], cfg)
+        group = firsts + others
         counted.update(other["id"] for other in group)
         win, death, _weapon = estimate(obs, group, trials=120)
         if win >= need_win and death <= max_death:
@@ -210,37 +249,72 @@ def flee_step(bridge, hostiles, steps_left, act):
     """One turn of running away. Where to: the way off the level the pilot
     was walking to when the fight broke out, else the nearest way off that
     does not lead through the enemy - a way out of the map, a ladder, stairs,
-    an elevator. With none in reach, simply away from the nearest enemy; but
-    a character that was cornered once in this fight does not run blind
-    again: on a level without a way out that is running in circles while the
-    enemy bites, and what was needed was the gun. Returns False when there
-    was nowhere to go."""
+    an elevator. Ways the floor leads to come first: the nearest ladder as
+    the crow flies may stand behind a wall. With none in reach, simply away
+    from the nearest enemy; but a character that was cornered once in this
+    fight does not run blind again: on a level without a way out that is
+    running in circles while the enemy bites, and what was needed was the
+    gun. Returns False when there was nowhere to go, or when the character
+    did not get a step further."""
     nearest = min(hostiles, key=lambda critter: critter["dist"])
     away = OPPOSITE.get(nearest.get("dir"), "N")
     reach = max(2, steps_left)
     full = bridge.observe(max_objects=400)  # with the map this time: the ways off the level are listed there
     things = full.get("objects", [])
+    start = (full.get("player") or {}).get("tile")
 
     def behind_enemy(way):
         return bool(way.get("dir") == nearest.get("dir") and way.get("dist", 0) > nearest["dist"])
 
+    # Which part of the map a way lies in: 0 the part the character stands in,
+    # 1 a part a door leads to, 2 none the floor is known to lead to.
+    here = full.get("area")
+    joined = set(area.get("id") for area in full.get("areas", []))
+
+    def floor(area):
+        if not here or area == here:
+            return 0
+        return 1 if area and area in joined else 2
+
+    def stepped(answer):
+        """Whether an order to move was carried out: accepted, and the
+        character stands somewhere else (or the screen is another one: a
+        lift, the next map). An order that is accepted and moves nothing is
+        no flight - the enemy bites and the turn is gone."""
+        if not answer.get("ok"):
+            return False
+        if answer.get("timeout"):
+            return True  # still walking
+        now = bridge.observe(map=False)
+        if now.get("mode") != "combat" or not (now.get("combat") or {}).get("active"):
+            return True
+        return (now.get("player") or {}).get("tile") != start
+
     ways = []
     goal = _fight.get("goal") or {}
     wanted = next((thing for thing in things if thing["id"] == goal.get("obj")), None) if goal.get("obj") is not None else None
+    if wanted is not None and floor(wanted.get("area")) == 2:
+        wanted = None  # the pilot's goal lies where no floor leads: it is tried with the rest, last
     if wanted is not None:
         ways.append({"obj": wanted["id"], "thing": wanted, "dir": wanted.get("dir"), "dist": wanted.get("dist", 0)})
     elif goal.get("tile") is not None:
         ways.append({"tile": goal["tile"]})
-    exits = [exit_info for area in full.get("areas", []) for exit_info in area.get("exits", [])]
-    # A way behind the enemy is a last resort.
-    for exit_info in sorted(exits, key=lambda exit_info: (behind_enemy(exit_info), exit_info["dist"])):
-        ways.append({"tile": exit_info["tile"], "dir": exit_info.get("dir"), "dist": exit_info["dist"]})
-    for thing in sorted((thing for thing in things if way_off(thing) and thing is not wanted), key=lambda thing: (behind_enemy(thing), thing.get("dist", 0))):
-        ways.append({"obj": thing["id"], "thing": thing, "dir": thing.get("dir"), "dist": thing.get("dist", 0)})
+    others = []
+    for area in full.get("areas", []):
+        for exit_info in area.get("exits", []):
+            others.append({"tile": exit_info["tile"], "dir": exit_info.get("dir"), "dist": exit_info["dist"], "floor": floor(area.get("id"))})
+    for thing in things:
+        if way_off(thing) and thing is not wanted:
+            others.append({"obj": thing["id"], "thing": thing, "dir": thing.get("dir"), "dist": thing.get("dist", 0), "floor": floor(thing.get("area"))})
+    # A way behind the enemy is a last resort, and one no floor leads to comes after every other.
+    ways += sorted(others, key=lambda way: (way["floor"], behind_enemy(way), way["dist"]))
 
     towards = away
-    for index, way in enumerate(ways[:4]):
+    doors = _fight.setdefault("through", {})
+    for index, way in enumerate(ways[:5]):
         thing = way.get("thing")
+        if thing is not None and thing.get("kind") == "door" and thing.get("dist", 99) > 1 and thing.get("dir") in COMPASS:
+            doors[thing["id"]] = thing["dir"]  # the side it is come to from: the lift is on the far one
         if thing is not None and thing.get("dist", 99) <= 1:
             # There: through the door (the lift is behind it), up or down the ladder.
             if thing.get("kind") == "door":
@@ -251,13 +325,14 @@ def flee_step(bridge, hostiles, steps_left, act):
                     opened = True
                 # Opening it may have taken the last action points: then the
                 # step through it is next turn's.
-                if act("move_dir", dir=thing.get("dir") or away, dist=max(3, reach)).get("ok") or opened:
+                through = doors.get(thing["id"]) or (thing.get("dir") if thing.get("dir") in COMPASS else away)
+                if stepped(act("move_dir", dir=through, dist=max(3, reach))) or opened:
                     return True
                 continue
             if act("use", obj=thing["id"]).get("ok"):
                 return True
             continue
-        if act("move_to", **({"obj": way["obj"]} if "obj" in way else {"tile": way["tile"]})).get("ok"):
+        if stepped(act("move_to", **({"obj": way["obj"]} if "obj" in way else {"tile": way["tile"]}))):
             return True
         if index == 0:
             towards = way.get("dir") or away
@@ -266,15 +341,15 @@ def flee_step(bridge, hostiles, steps_left, act):
     # No way plotted (a crowd in the doorway, walls): any step that takes the
     # character nearer the way off or further from the enemy is better than none.
     tried = []
-    start = COMPASS.index(towards) if towards in COMPASS else 0
+    first = COMPASS.index(towards) if towards in COMPASS else 0
     for turn in (0, 1, -1, 2, -2):
-        tried.append(COMPASS[(start + turn) % 8])
+        tried.append(COMPASS[(first + turn) % 8])
     if away not in tried:
         tried.append(away)
     for direction in tried:
         if direction == nearest.get("dir") and nearest["dist"] <= 2:
             continue  # not into the arms of the nearest enemy
-        if act("move_dir", dir=direction, dist=reach).get("ok"):
+        if stepped(act("move_dir", dir=direction, dist=reach)):
             return True
     return False
 
@@ -550,13 +625,9 @@ def play_turn(bridge, cfg, log):
         # when they are bad the character runs for the way off the map.
         if cfg.get("flee", True) and _fight["odds_turn"] != combat.get("turn"):
             _fight["odds_turn"] = combat.get("turn")
-            # Whoever is on the side of an enemy and stands near will join,
-            # even if it has not turned on the character yet.
-            sides = set(critter.get("team") for critter in hostiles if critter.get("team") is not None)
-            near = int(cfg.get("fight_join_radius", 12)) * 2
-            joining = [critter for critter in obs.get("critters", [])
-                       if not critter.get("hostile") and not critter.get("dead") and not critter.get("party_member")
-                       and critter.get("team") in sides and critter["dist"] <= near]
+            # Whoever is on the side of an enemy and notices the fight will
+            # join, even if it has not turned on the character yet.
+            _firsts, joining = fight_group(obs, hostiles, cfg)
             win, death, _weapon = estimate(obs, hostiles + joining, trials=200)
             # A fight with the people of a town that nobody asked for (they
             # caught the character at something) is not weighed at all: the

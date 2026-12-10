@@ -2372,6 +2372,10 @@ void write_world(JsonWriter& w, const Request& request)
             w.kint("hp", critter_get_hits(obj));
             w.kint("max_hp", stat_level(obj, STAT_MAXIMUM_HIT_POINTS));
             w.kint("team", obj->data.critter.combat.team);
+            // How far it notices a fight: when somebody is attacked, everybody
+            // within five hexes for each point of this who is turned that way
+            // joins (two for each point otherwise), walls or no walls.
+            w.kint("pe", stat_level(obj, STAT_PERCEPTION));
             // Experience for killing it.
             w.kint("xp", critter_kill_exps(obj));
             w.kbool("can_talk", obj_action_can_talk_to(obj) && critter_body_type(obj) == BODY_TYPE_BIPED);
@@ -3887,6 +3891,29 @@ void execute_world(const Request& request)
                 return;
             }
             point_at(target);
+            if (isInCombat()) {
+                // The game's own path finder may see no way there (too far,
+                // too winding, somebody in it, or a wall between). The game
+                // takes the order all the same and then does not move a step:
+                // a flight for a ladder behind a wall stood still for
+                // thirteen turns that way. Then the whole way is planned and
+                // walked as far as this turn allows; with no way at all the
+                // order fails and says so. (The game plans a walk to a thing
+                // with that thing out of the way: the same here.)
+                bool hidden = (target->flags & OBJECT_HIDDEN) != 0;
+                target->flags |= OBJECT_HIDDEN;
+                int length = make_path(dude, dude->tile, target->tile, NULL, 0);
+                if (!hidden) {
+                    target->flags &= ~OBJECT_HIDDEN;
+                }
+                if (length <= 0) {
+                    std::string routeError;
+                    if (!start_route(target->tile, false, routeError)) {
+                        fail_action(routeError.empty() ? "no path to it" : routeError);
+                    }
+                    return;
+                }
+            }
             register_clear(dude);
             register_begin(ANIMATION_REQUEST_RESERVED);
             if (run && !isInCombat()) {

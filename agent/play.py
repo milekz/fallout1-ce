@@ -169,6 +169,10 @@ PROGRESS_MARKS = ("XP +", "LEVEL UP", "NEW QUEST", "QUEST DONE", "gained ", "gam
 GAME_OVER_WATER = "GAME OVER: VAULT 13 RAN OUT OF WATER (the time limit of the game; nobody died, the game is back at the main menu)"
 # The game's ending when the main quest is done.
 SPECIAL_NAMES = {"ST": "Strength", "PE": "Perception", "EN": "Endurance", "CH": "Charisma", "IN": "Intelligence", "AG": "Agility", "LK": "Luck"}
+# Screens that open over the map and close again with the character where it
+# stood: leaving one of them is no arrival anywhere.
+SCREENS_OVER_THE_MAP = ("dialog", "barter", "inventory", "loot", "pipboy", "automap", "skilldex", "character_editor", "use_item_on", "quantity",
+                        "message_box", "elevator")
 PLACE_SAVE_WAITS = 12  # for so many decisions a place waits for the save that could not be made on arrival
 TALK_REMEMBERED = 3  # for so many decisions after a conversation its last lines stay in the state
 GAME_WON = "THE GAME IS WON: the main quest is done and the game shows its ending"
@@ -290,7 +294,7 @@ class Run:
         self.bestiary = memory.Bestiary(os.path.join(memory_dir, "bestiary.json"))
         self.dialogs = memory.DialogMemory(os.path.join(memory_dir, "dialogs_seen.json"))
         self.lessons = memory.Lessons(os.path.join(memory_dir, "lessons.json"), int((self.cfg.get("lessons") or {}).get("max", 60)),
-                                      int((self.cfg.get("lessons") or {}).get("per_creature", 3)))
+                                      int((self.cfg.get("lessons") or {}).get("per_creature", 3)), int((self.cfg.get("lessons") or {}).get("per_run", 20)))
         # Read from the game's own files, not learned: always available.
         self.knowledge = memory.Knowledge(os.path.join(knowledge_dir, "dialogs.json"), os.path.join(knowledge_dir, "maps.json"))
         self.gvar_names = load_gvar_names()
@@ -1567,6 +1571,17 @@ class Run:
         if said:
             self.world.learn_said(was["file"], was.get("level", 0), thing["tile"], thing["name"], said[-1])
 
+    @staticmethod
+    def same_place(prev, obs):
+        """Whether two looks at the game show the same map and level at the
+        same moment of the game's clock or later, with no menu in between: a
+        screen (a conversation, the bag, a panel) that opened and closed."""
+        if not (prev and prev.get("in_game") and obs.get("in_game") and "map" in prev and "map" in obs):
+            return False
+        if place_key(prev["map"]["file"], prev["map"].get("level", 0)) != place_key(obs["map"]["file"], obs["map"].get("level", 0)):
+            return False
+        return (obs.get("time") or {}).get("ticks", 0) >= (prev.get("time") or {}).get("ticks", 0)
+
     def arrived(self, prev, obs):
         """Where the character is now and how it got there, in so many
         words. A model asked right after a change of map tends to go on
@@ -1619,6 +1634,17 @@ class Run:
         # A fight handing the screen back to the map is not news by itself:
         # `fight_ended` has already decided whether the fight is worth a word.
         if prev["mode"] != obs["mode"] and not (prev["mode"] == "combat" and obs["mode"] == "map"):
+            if obs["mode"] == "elevator" and obs.get("in_game") and obs["combat"].get("active"):
+                # The lift was reached in the middle of a fight: asked without
+                # this, the strategist took the panel for a quiet moment and
+                # sent the character back out to heal.
+                return "screen changed to elevator IN THE MIDDLE OF A FIGHT: the enemies stand right outside the lift. Name the floor to press now; 'escape' is walking back into the fight"
+            if obs.get("in_game") and obs["mode"] == "map" and prev["mode"] in SCREENS_OVER_THE_MAP and self.same_place(prev, obs):
+                # A screen closed over the same map: nobody went anywhere.
+                # Told "you are NOW on ...", a strategist took the end of a
+                # conversation for a loaded save.
+                return ("screen changed to map: the %s screen closed and the character stands where it stood, on the same map as before. Nothing was "
+                        "loaded and nobody moved: whatever was said or done on that screen stands" % prev["mode"].replace("_", " "))
             return "screen changed to " + obs["mode"] + (": " + self.arrived(prev, obs) if obs.get("in_game") and obs["mode"] == "map" else "")
         if obs.get("in_game") and prev.get("in_game") and (
                 place_key(prev["map"]["file"], prev["map"].get("level", 0)) != place_key(obs["map"]["file"], obs["map"].get("level", 0))):
@@ -2161,6 +2187,11 @@ class Run:
             self.need_strategy = ("the pilot ordered a trip to %s, but ROUTE says the next stop is %s. Settle it in \"route\": either the stop stands - then tell the "
                                   "pilot what to do towards it - or it changes, and then \"change\" must name the fact that makes %s pointless or impossible now" % (
                                       off_route[1], self.state["route"]["to"], self.state["route"]["to"]))
+        elif (obs["mode"] == "elevator" and obs.get("in_game") and obs["combat"].get("active") and combat.fleeing()
+              and (call["name"] in ("cancel", "close_screen") or (call["name"] == "press_key" and str(call["args"].get("key", "")).lower() in ("escape", "esc")))):
+            # The code ran here from a fight it would lose; the lift is the way out of it.
+            outcome = tools.Outcome(False, "REFUSED BY CODE: the fight is still on right outside this lift, and the character ran here to get out of it. "
+                                           "Closing the panel puts it back among the enemies. press_key a floor number now; heal on the floor you arrive at.")
         elif aimed is not None and aimed[0] in self.state["owned"]:
             # Its owner has already said no: a further try starts a fight.
             outcome = tools.Outcome(False, "REFUSED BY CODE: #%d %s has an owner who will not have it touched. Trying again makes them attack, and the whole "

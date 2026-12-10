@@ -994,11 +994,9 @@ def request_fight(target_id, reason, ctx):
     if target.get("party_member"):
         return Outcome(False, "FAILED: that is your companion")
 
-    # Everybody on its side who stands close will join.
-    radius = int(cfg.get("fight_join_radius", 12))
-    opponents = [critter for critter in obs.get("critters", [])
-                 if not critter.get("dead") and critter.get("team") == target.get("team")
-                 and (critter["id"] == target_id or abs(critter["dist"] - target["dist"]) <= radius and critter["dist"] <= target["dist"] + radius)]
+    # Everybody on its side who notices the fight will join.
+    firsts, others = combat.fight_group(obs, [target], cfg)
+    opponents = firsts + others
     win, death, weapon = combat.estimate(obs, opponents)
     odds = "win %d%%, death %d%% against %d opponent(s) [%s], using %s" % (
         round(win * 100), round(death * 100), len(opponents), ", ".join(sorted(set(c["name"] for c in opponents))), weapon["name"])

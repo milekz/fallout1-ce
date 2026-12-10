@@ -26,6 +26,13 @@ CONTROLS = {
 }
 
 
+# The lift was reached with the enemy a step behind: the panel is open and the
+# fight is not over. Closing the panel is walking back into it.
+LIFT_IN_A_FIGHT = ("A FIGHT IS STILL ON: the enemies stand right outside this lift, and the panel opened in the middle of it. 'escape' puts the character "
+                   "back among them, in their reach. Pick a floor NOW with press_key - any other floor takes the character out of the fight - and heal "
+                   "there, not here.")
+
+
 def ammo_rounds(item):
     """The rounds in an ammunition item: all its boxes together."""
     if "rounds_total" in item:
@@ -459,6 +466,8 @@ def render(obs, world=None, opts=None):
 
     if mode in CONTROLS and not (mode == "loot" and obs.get("steal")):
         lines.append(CONTROLS[mode])
+    if mode == "elevator" and obs.get("in_game") and (obs.get("combat") or {}).get("active"):
+        lines.append(LIFT_IN_A_FIGHT)
 
     return "\n".join(lines)
 

@@ -262,10 +262,11 @@ class Lessons:
     creatures, a town, or "general"). Saying the same thing again does not add
     a line; it counts as a confirmation."""
 
-    def __init__(self, path, limit=60, per_topic=3):
+    def __init__(self, path, limit=60, per_topic=3, per_run=20):
         self.path = path
         self.limit = limit
         self.per_topic = per_topic  # lessons kept about one kind of creature
+        self.per_run = per_run      # lessons one game may hold: a game that flounders writes a lot, and most of it wrong
         self.items = _load(path, [])
         if not isinstance(self.items, list):
             self.items = []
@@ -308,27 +309,42 @@ class Lessons:
                     return [index for index, item in enumerate(self.items) if creature in item.get("topics", []) and "fight" in item.get("topics", [])]
                 while len(about()) > self.per_topic:
                     del self.items[min(about(), key=lambda index: (self.items[index].get("confirmed", 0), index))]
-        # Too many: the oldest unconfirmed ones go first.
-        while len(self.items) > self.limit:
-            victim = min(range(len(self.items)), key=lambda index: (self.items[index].get("confirmed", 0), index))
-            del self.items[victim]
+        # A lesson with an author ("by": written after the causes of a stop
+        # were looked into and measured) is never thrown out. Of the others
+        # one game holds only so many - its own oldest unconfirmed ones make
+        # room for its new ones, not what earlier games learned: 35 lessons
+        # from 200 decisions of one game in trouble once pushed out half the
+        # memory. Then, over the limit, the oldest unconfirmed ones go.
+        def loose(of_run=None):
+            return [index for index, item in enumerate(self.items) if not item.get("by") and (of_run is None or item.get("run") == of_run)]
+
+        def drop(candidates):
+            del self.items[min(candidates, key=lambda index: (self.items[index].get("confirmed", 0), index))]
+
+        while run and self.per_run and len(loose(run)) > self.per_run:
+            drop(loose(run))
+        while len(self.items) > self.limit and loose():
+            drop(loose())
         return fresh
 
     def relevant(self, topics, limit=12):
         """Lessons about what is in front of the player now, then general
         ones, newest first."""
         wanted = set(str(topic).lower() for topic in topics if topic)
-        about, general, other = [], [], []
+        measured, about, general, other = [], [], [], []
         for item in reversed(self.items):
             item_topics = set(item.get("topics", []))
             line = item["text"] + (" (confirmed %d times)" % item["confirmed"] if item.get("confirmed") else "")
-            if item_topics & wanted:
+            if item.get("by") and (item_topics & wanted or "general" in item_topics):
+                # Measured, not guessed: first, whatever else has been written since.
+                measured.append("[%s] %s" % (item["by"], line))
+            elif item_topics & wanted:
                 about.append(line)
             elif "general" in item_topics:
                 general.append(line)
             else:
                 other.append(line)
-        return (about + general + other)[:limit]
+        return (measured + about + general + other)[:limit]
 
 
 class Knowledge:
