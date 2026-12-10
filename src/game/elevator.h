@@ -19,7 +19,12 @@ typedef enum Elevator {
     ELEVATOR_COUNT,
 } Elevator;
 
+// CE (agent): moved here from elevator.cc, the bridge needs it for the panel.
+#define ELEVATOR_LEVEL_MAX 4
+
 int elevator_select(int elevator, int* mapPtr, int* elevationPtr, int* tilePtr);
+// CE (agent)
+int elevator_agent_panel(char* keys, int* here);
 
 } // namespace fallout
 

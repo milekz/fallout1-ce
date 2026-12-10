@@ -23,7 +23,6 @@
 namespace fallout {
 
 // The maximum number of elevator levels.
-#define ELEVATOR_LEVEL_MAX 4
 
 // NOTE: There are two variables which hold background data used in the
 // elevator window - [grphbmp[ELEVATOR_FRM_BACKGROUND]] and [grphbmp[ELEVATOR_FRM_PANEL]].
@@ -236,6 +235,10 @@ static CacheEntry* grph_key[ELEVATOR_FRM_COUNT];
 // 0x56ED78
 static unsigned char* grphbmp[ELEVATOR_FRM_COUNT];
 
+// CE (agent): the lift whose panel was put up last, and the floor it stood at.
+static int agent_panel_lift = -1;
+static int agent_panel_level = -1;
+
 // Presents elevator dialog for player to pick a desired level.
 //
 // 0x437E8C
@@ -270,6 +273,10 @@ int elevator_select(int elevator, int* mapPtr, int* elevationPtr, int* tilePtr)
     }
 
     debug_printf("\n the start elev level %d\n", *elevationPtr);
+
+    // CE (agent): what the panel shows, for the bridge.
+    agent_panel_lift = elevator;
+    agent_panel_level = *elevationPtr;
 
     int v18 = (GInfo[ELEVATOR_FRM_GAUGE].width * GInfo[ELEVATOR_FRM_GAUGE].height) / 13;
     float v42 = 12.0f / (float)(btncnt[elevator] - 1);
@@ -540,6 +547,26 @@ static void elevator_end()
     cycle_enable();
 
     gmouse_set_cursor(MOUSE_CURSOR_ARROW);
+}
+
+// CE (agent): the keys of the floors on the panel that is up, in
+// the order of the floors, and which of them the car stands at now (-1 when
+// that is not on the panel). Returns how many floors.
+int elevator_agent_panel(char* keys, int* here)
+{
+    int count = 0;
+    if (agent_panel_lift < 0 || agent_panel_lift >= ELEVATOR_COUNT) {
+        *here = -1;
+        return 0;
+    }
+
+    while (count < ELEVATOR_LEVEL_MAX && count < btncnt[agent_panel_lift] && keytable[agent_panel_lift][count] != '\0') {
+        keys[count] = keytable[agent_panel_lift][count];
+        count++;
+    }
+
+    *here = agent_panel_level >= 0 && agent_panel_level < count ? agent_panel_level : -1;
+    return count;
 }
 
 // 0x43862C

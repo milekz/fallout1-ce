@@ -33,6 +33,34 @@ LIFT_IN_A_FIGHT = ("A FIGHT IS STILL ON: the enemies stand right outside this li
                    "there, not here.")
 
 
+# A lift has no button on the map: the panel comes up when the character
+# stands in the car. The models used the door over and over (it only opens and
+# shuts) and looked for a panel among the objects.
+LIFT_DOOR = (", THE LIFT: use(id=%d) does it all - walks there, opens the door, steps into the car - and the panel with the floors comes up "
+             "(screen 'elevator', where press_key picks the floor). Nothing else on the map works a lift")
+
+
+def lift_panel(obs):
+    """The panel of a lift, as the game shows it: its floors and where the
+    car stands."""
+    panel = obs.get("elevator") or {}
+    keys = panel.get("keys") or []
+    if not keys:
+        return CONTROLS["elevator"]
+    here = panel.get("here")
+    others = [key for key in keys if key != here]
+    return "Lift panel: this lift has the floors %s%s. press_key %s rides there; 'escape' closes the panel and leaves the character in the car%s." % (
+        ", ".join("'%s'" % key for key in keys),
+        " and the car stands at '%s' now" % here if here else "",
+        " or ".join("'%s'" % key for key in others) if others else "a floor",
+        " on this floor" if here else "")
+
+
+def way_off(obj):
+    """A way off the level: stairs, a ladder, a lift."""
+    return obj.get("kind") in PASSAGES or (obj.get("kind") == "door" and bool(obj.get("lift")))
+
+
 def ammo_rounds(item):
     """The rounds in an ammunition item: all its boxes together."""
     if "rounds_total" in item:
@@ -281,6 +309,8 @@ def _object_line(obj, area_alias, learned=None):
         text += ", open" if obj.get("open") else ", closed"
         if obj.get("locked"):
             text += ", LOCKED"
+        if obj.get("lift"):
+            text += LIFT_DOOR % obj["id"]
     elif kind == "container":
         text += ", LOCKED" if obj.get("locked") else ""
         text += ", %d items inside" % obj.get("items", 0)
@@ -373,6 +403,13 @@ def render(obs, world=None, opts=None):
         if objects:
             lines.append("OBJECTS (nearest first, %d in total):" % len(objects))
             lines += ["  " + _object_line(o, area_alias, learned) for o in objects[:limit]]
+            # The list is cut, and a way off the level is worth knowing about
+            # however far it is: a lift at the other end of a vault level was
+            # never seen in the list, and the level read as a dead end.
+            far = [o for o in objects[limit:] if way_off(o)]
+            if far:
+                lines.append("WAYS OFF THIS LEVEL farther than that list reaches:")
+                lines += ["  " + _object_line(o, area_alias, learned) for o in far]
 
         opened = obs.get("open") or {}
         if opened:
@@ -464,7 +501,9 @@ def render(obs, world=None, opts=None):
     if box:
         lines.append("MESSAGE BOX: %s %s" % (box.get("title", ""), " ".join(box.get("body", []))))
 
-    if mode in CONTROLS and not (mode == "loot" and obs.get("steal")):
+    if mode == "elevator":
+        lines.append(lift_panel(obs))
+    elif mode in CONTROLS and not (mode == "loot" and obs.get("steal")):
         lines.append(CONTROLS[mode])
     if mode == "elevator" and obs.get("in_game") and (obs.get("combat") or {}).get("active"):
         lines.append(LIFT_IN_A_FIGHT)

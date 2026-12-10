@@ -58,6 +58,9 @@ How the game is run for you:
 - Orders for companions: order_companion(id, order) with leave, stay_close, medium_distance, keep_distance, draw_best_weapon, put_weapons_away. They cannot be told to wait.
 - LESSONS are your own conclusions from earlier fights and earlier games; they are shown to you and to the pilot every time. Follow them. After a fight you get a FIGHT REPORT: say in "lessons" what should be done differently next time (which enemy to avoid until when, what weapon or tactic worked, what was wasted). Add a lesson at any other time too when you learn something that will still be true in a new game, such as a door that never opens or a trader worth visiting. In a lesson name a thing by what it is and where it stands (the map, the tile), never by its number (#12): the numbers change from game to game.
 - go_to opens unlocked doors on the way by itself; locked doors need use_skill lockpick or a key.
+- Lifts: the levels of a vault or a base are joined by a lift, and its door is marked THE LIFT in OBJECTS (or under WAYS OFF THIS LEVEL when it is far). use(id) on that door is the whole deed: code walks there, opens it and steps into the car, and the panel with the floors comes up; on that panel press_key picks the floor. The door by itself only opens and shuts, and nothing on the map is a button: no repair, science or lockpick works a lift that is not locked.
+- The pilot's tools depend on the screen, so name only what the screen in front of it offers. On a map: go_to, go, use, talk, search and the rest - no travel_to, no choose_entrance, no press_key. travel_to and enter_location exist on the world map only (reached by go_to the tile of an EXIT that names it), choose_entrance on a town map only, press_key and close_screen on panels and boxes only (a lift's panel, a message). When the pilot says a tool is not there, it is right: the screen is the wrong one for it.
+- A level that seems to have no way out has one that was not tried right; loading an older save to get out throws away everything done since (in one game a delivered Water Chip, twice). load_game is for a death or a fight gone wrong, not for a locked-in feeling.
 - Saving is done by code, the way a careful person does it: at a place seen for the first time, after a quest or a new level, before a doubtful fight or a theft, and every now and then. A few saves are kept (SAVED GAMES). Do not ask the pilot to save as a routine. After a disaster advise load_game; when the latest save leads straight back into the same trouble, load_game with back=1 takes an older one.
 - PEOPLE is a list code keeps for the whole game. ENEMIES are people who attacked the character and were left alive: in this game they attack on sight on every later visit, so plan around their map (the way in is refused once; the same order given again is carried out). FRIENDS are the companions and the people who gave a task, a reward, a gift or healing: go back to them, never have them attacked or robbed.
 - When many actions in a row bring no progress, a stronger model is consulted once. Its advice then appears as A STRONGER MODEL WAS CONSULTED: build on it instead of returning to what was failing.
@@ -91,6 +94,8 @@ PILOT_SYSTEM = """You are the PILOT of a two-model team playing Fallout (1997). 
 Rules:
 - Use only ids, tiles, area letters, pids and option numbers that appear in the current state.
 - To reach something far away use go_to with its id or tile. Closed doors must be opened with use first.
+- A lift: use(id) on the door marked THE LIFT. Code walks into the car and the panel with the floors comes up; press_key picks the floor there. Using the door again, or any skill on it, does not help.
+- Your tools change with the screen. When the advice names a tool you do not have, look for what the screen offers that leads there (an EXIT to the world map for travel_to, THE LIFT for press_key), and only then ask.
 - You never fight directly: call request_fight(id) and code decides and fights.
 - On the pickpocket screen take one kind of item per call and close the screen when done.
 - If an action failed, do not repeat it unchanged.
@@ -128,8 +133,22 @@ WORDS = {
 }
 
 # What people say when the character has its hands on something of theirs.
-HANDS_OFF = ("take your hands off", "hands off", "do not take", "don't take", "not yours", "get away from", "leave that alone", "leave it alone",
-             "don't touch", "do not touch", "stop that", "thief", "stealing", "you will pay for that", "mess with my", "my stuff")
+# The words about taking belong to a deed that takes (a search, a pick-up).
+# Said after anything else they are about something else: the Water Ration
+# Guard of Vault 13 says "Please don't take so many supplies" to whoever walks
+# past him with the vault's flasks in the bag, the thing touched last was the
+# lift's door, and the only way off that level was crossed off as his.
+HANDS_OFF = ("take your hands off", "hands off", "get away from", "leave that alone", "leave it alone", "don't touch", "do not touch", "stop that",
+             "you will pay for that", "mess with my")
+HANDS_OFF_TAKING = ("do not take", "don't take", "not yours", "thief", "stealing", "my stuff")
+TAKING_DEEDS = ("search", "pick_up")
+
+
+def hands_off_said(texts, deed):
+    """Whether somebody told the character to leave alone what it just did
+    `deed` to."""
+    phrases = HANDS_OFF + (HANDS_OFF_TAKING if deed in TAKING_DEEDS else ())
+    return any(phrase in str(text).lower() for text in texts for phrase in phrases)
 
 
 def deaths_text(deaths, analysed, limit):
@@ -1426,7 +1445,7 @@ class Run:
         # "Hands off" often comes a moment after the deed: it is about the
         # thing touched last.
         aimed = getattr(self, "last_aimed", None)
-        if aimed is not None and any(phrase in message.lower() for message in messages for phrase in HANDS_OFF):
+        if aimed is not None and hands_off_said(messages, getattr(self, "last_deed", None)):
             self.hands_off(aimed[0], aimed[1], " / ".join(messages))
 
         # Getting somewhere: something gained or changed for good, a place or
@@ -1714,8 +1733,10 @@ class Run:
                 "in one shot. Leave it. (Locks are for places where nobody lives.)" % (thing["id"], thing["name"], near[0]["name"], near[0]["dist"]))
 
     def hands_off(self, key, thing, text):
-        """Somebody said to leave the thing alone: it is never touched again."""
-        if key in self.state["owned"]:
+        """Somebody said to leave the thing alone: it is never touched again.
+        Never a way off the level (a lift, a ladder, stairs): nobody in the
+        game owns one, and a mistake here shuts the character in for good."""
+        if key in self.state["owned"] or render.way_off(thing) or combat.way_off(thing):
             return
         self.state["owned"] = (self.state["owned"] + [key])[-300:]
         self.log("  (#%d %s has an owner - crossed off, further tries will be refused)" % (thing["id"], thing["name"]), "dim")
@@ -2181,6 +2202,7 @@ class Run:
         # A trip to a town that is not the next stop of the route is not made.
         off_route = self.route.travel_refusal(call["args"], obs, self.state["step"]) if call["name"] == "travel_to" else None
         self.last_aimed = aimed
+        self.last_deed = call["name"]
         if off_route is not None:
             outcome = tools.Outcome(False, off_route[0])
             self.route_refused = off_route[1]
@@ -2192,7 +2214,7 @@ class Run:
             # The code ran here from a fight it would lose; the lift is the way out of it.
             outcome = tools.Outcome(False, "REFUSED BY CODE: the fight is still on right outside this lift, and the character ran here to get out of it. "
                                            "Closing the panel puts it back among the enemies. press_key a floor number now; heal on the floor you arrive at.")
-        elif aimed is not None and aimed[0] in self.state["owned"]:
+        elif aimed is not None and aimed[0] in self.state["owned"] and not (render.way_off(aimed[1]) or combat.way_off(aimed[1])):
             # Its owner has already said no: a further try starts a fight.
             outcome = tools.Outcome(False, "REFUSED BY CODE: #%d %s has an owner who will not have it touched. Trying again makes them attack, and the whole "
                                            "town with them. Leave it for good and go on with something else." % (aimed[1]["id"], aimed[1]["name"]))
@@ -2228,7 +2250,7 @@ class Run:
                     self.state["out_of_reach"] = (self.state["out_of_reach"] + [aimed[0]])[-300:]
                 outcome = tools.Outcome(False, "FAILED: #%d %s cannot be picked up: it weighs more than the %d lbs the character has free (most likely furniture). "
                                                "It is struck off the list; do not try it again." % (aimed[1]["id"], aimed[1]["name"], free))
-            if aimed is not None and any(phrase in outcome.text.lower() for phrase in HANDS_OFF):
+            if aimed is not None and hands_off_said([outcome.text], call["name"]) and not (render.way_off(aimed[1]) or combat.way_off(aimed[1])):
                 self.hands_off(aimed[0], aimed[1], outcome.text)
                 outcome.text += " SOMEBODY SAID HANDS OFF: never touch #%d %s again - the next try makes them attack." % (aimed[1]["id"], aimed[1]["name"])
         self.log("  result: " + outcome.text, None if outcome.ok else "red")

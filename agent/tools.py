@@ -1,5 +1,7 @@
 """The tools the pilot model can call, and what each of them does in the game."""
 
+import time
+
 import combat
 import render
 
@@ -52,7 +54,8 @@ MAP_TOOLS = [
     _tool("go", "Walk in a compass direction as far as the path allows.",
           {"direction": {"type": "string", "enum": ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]}, "hexes": {"type": "integer", "description": "How far, 1-40."}}, ["direction", "hexes"]),
     _tool("talk", "Walk up to a person and start a conversation.", {"id": ID}, ["id"]),
-    _tool("use", "Use an object: open or close a door, climb a ladder or stairs, operate a computer or a switch.", {"id": ID}, ["id"]),
+    _tool("use", "Use an object: open or close a door, climb a ladder or stairs, operate a computer or a switch, ride a lift (on a door marked "
+                 "THE LIFT it walks into the car and the panel with the floors comes up).", {"id": ID}, ["id"]),
     _tool("search", "Search a container or a dead body and take everything inside.", {"id": ID}, ["id"]),
     _tool("pick_up", "Pick up an item lying on the ground.", {"id": ID}, ["id"]),
     _tool("use_skill", "Use a skill on an object or person. Use id 0 for yourself (first_aid, doctor).",
@@ -281,6 +284,8 @@ def execute(name, args, ctx):
         if target is None:
             return Outcome(False, "FAILED: id is required")
         thing = next((item for item in obs.get("critters", []) + obs.get("objects", []) if item["id"] == target), None)
+        if name == "use" and obs["mode"] == "map" and thing is not None and thing.get("kind") == "door" and thing.get("lift"):
+            return into_lift(ctx, thing)
         if name != "attack" and obs["mode"] == "map" and thing is not None and thing["dist"] > 4:
             reached = walk_to(ctx, target, thing) if name == "talk" else walk(ctx, {"obj": target}, thing.get("area"))
             if not reached.ok and "already next" not in reached.text:
@@ -532,6 +537,61 @@ def walk_to(ctx, target, thing):
     # When neither way works, the answer that names what is in the way is the one to give.
     named = any(mark in first.text for mark in ("LOCKED", "does not open", "could not open", "standing in the way", "companion"))
     return second if second.ok or not named else first
+
+
+def into_lift(ctx, door):
+    """A lift is worked by standing in its car: the panel with the floors
+    comes up when the character steps on the floor behind the lift's door.
+    Using the door only opens and shuts it, and nothing on the map is a
+    button - a person sees the open car and walks in. So `use` on a lift
+    door is the whole deed: up to the door, the door opened if it is shut,
+    a step into the car."""
+    bridge = ctx["bridge"]
+    target = door["id"]
+    if door["dist"] > 1:
+        reached = walk(ctx, {"obj": target}, door.get("area"))
+        if not reached.ok and "already next" not in reached.text:
+            return Outcome(False, "FAILED: could not get to #%d: %s" % (target, reached.text))
+    now = bridge.observe(map=False)
+    if now.get("mode") == "elevator":
+        return Outcome(True, LIFT_OPEN)
+    if now.get("mode") != "map":
+        return Outcome(True, "interrupted on the way to the lift: the screen is now '%s'" % now.get("mode"))
+    current = next((obj for obj in now.get("objects", []) if obj["id"] == target), None) or door
+    said = []
+    if not current.get("open"):
+        if current.get("locked"):
+            return Outcome(False, "FAILED: the lift's door #%d is LOCKED. It opens to a key or to use_skill lockpick (where nobody minds); "
+                                  "use it again once it is unlocked." % target)
+        step = bridge.call("use", obj=target)
+        said += step.get("messages") or []
+        after = next((obj for obj in bridge.observe(map=False).get("objects", []) if obj["id"] == target), None)
+        if not step.get("ok") or after is None or not after.get("open"):
+            return Outcome(False, "FAILED: the lift's door #%d does not open. Game says: %s" % (target, " / ".join(said) or step.get("error") or "nothing"))
+    for floor in current.get("lift") or door.get("lift") or []:
+        answer = None
+        for _leg in range(6):
+            answer = bridge.call("move_to", tile=floor["tile"])
+            if not answer.get("ok") or answer.get("mode") != "map" or (answer.get("info") or {}).get("arrived", True):
+                break
+        said += answer.get("messages") or []
+        # The panel is put up by the game a moment after the step.
+        for _wait in range(10):
+            mode = bridge.observe(map=False).get("mode")
+            if mode != "map":
+                break
+            time.sleep(0.2)
+        if mode == "elevator":
+            return Outcome(True, LIFT_OPEN)
+        if mode != "map":
+            return Outcome(True, "interrupted in the lift: the screen is now '%s'" % mode)
+    return Outcome(False, "FAILED: the character went into the car behind lift door #%d and no panel came up: this lift does not run "
+                          "(or not for now). Do not try it again from this side; look for another way.%s" % (
+                              target, " Game says: " + " / ".join(said[-4:]) if said else ""))
+
+
+LIFT_OPEN = ("the lift's door is open, the character stands in the car and the PANEL WITH THE FLOORS IS UP: the screen is now 'elevator'. "
+             "press_key the number of the floor to go to.")
 
 
 NO_FLOOR = ("FAILED: no floor leads to it from the part of this map you can walk, through any door, open or locked%s. Asking again from here "

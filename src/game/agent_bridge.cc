@@ -47,6 +47,7 @@
 #include "game/critter.h"
 #include "game/display.h"
 #include "game/editor.h"
+#include "game/elevator.h"
 #include "game/game.h"
 #include "game/game_vars.h"
 #include "game/gdialog.h"
@@ -2100,18 +2101,12 @@ void collect_world(int elevation, std::vector<WorldEntry>& critters, std::vector
     std::sort(things.begin(), things.end(), entry_closer);
 }
 
-// The name of the script an object runs ("stuff"), or "" for none. The list
-// of scripts is a file: each name is read once.
-std::string object_script_name(Object* obj)
+// The name of a script by its place in the list of scripts ("stuff"). The
+// list is a file: each name is read once.
+std::string script_name_at(int index)
 {
     static std::map<int, std::string> names;
 
-    Script* script;
-    if (obj->sid == -1 || scr_ptr(obj->sid, &script) == -1) {
-        return "";
-    }
-
-    int index = script->scr_script_idx & 0xFFFFFF;
     std::map<int, std::string>::iterator known = names.find(index);
     if (known != names.end()) {
         return known->second;
@@ -2131,6 +2126,62 @@ std::string object_script_name(Object* obj)
     }
     names[index] = text;
     return text;
+}
+
+// The name of the script an object runs, or "" for none.
+std::string object_script_name(Object* obj)
+{
+    Script* script;
+    if (obj->sid == -1 || scr_ptr(obj->sid, &script) == -1) {
+        return "";
+    }
+
+    return script_name_at(script->scr_script_idx & 0xFFFFFF);
+}
+
+// The door of a lift. The game knows these three by what they are made from
+// (it shuts them behind the character when the lift moves).
+bool lift_door(Object* obj)
+{
+    return obj->pid == PROTO_ID_0x2000099 || obj->pid == PROTO_ID_0x20001A5 || obj->pid == PROTO_ID_0x20001D6;
+}
+
+struct LiftFloor {
+    int tile;
+    int radius;
+    int dist;
+    std::string script;
+};
+
+bool lift_floor_closer(const LiftFloor& a, const LiftFloor& b)
+{
+    return a.dist < b.dist;
+}
+
+// The lift itself is no object: it is a script on the floor of the car
+// behind the door, and the panel with the floors comes up when the character
+// steps there. The game ties the two together by distance alone (a lift door
+// within 4 hexes of where the character stood), and so does this: the
+// floor scripts within 4 hexes of the door, the nearest first.
+std::vector<LiftFloor> lift_floors(Object* door)
+{
+    std::vector<LiftFloor> floors;
+    Script* script = scr_find_first_at(door->elevation);
+    while (script != NULL) {
+        int tile = builtTileGetTile(script->sp.built_tile);
+        int dist = tile_dist(door->tile, tile);
+        if (hexGridTileIsValid(tile) && dist <= 4 + script->sp.radius) {
+            LiftFloor floor;
+            floor.tile = tile;
+            floor.radius = script->sp.radius;
+            floor.dist = dist;
+            floor.script = script_name_at(script->scr_script_idx & 0xFFFFFF);
+            floors.push_back(floor);
+        }
+        script = scr_find_next_at();
+    }
+    std::sort(floors.begin(), floors.end(), lift_floor_closer);
+    return floors;
 }
 
 // The people who would see somebody at this container: alive, not of the
@@ -2430,7 +2481,11 @@ void write_world(JsonWriter& w, const Request& request)
         // Only the nearest things are listed, but a door however far it is:
         // the ways through the map are worked out from the doors, and one
         // left out would read as a wall (the far side of a big town).
-        if (written >= maxThings && things[index].kind != "door") {
+        // The same for the other ways off the level: a ladder at the far
+        // end of the map is the thing most worth knowing about.
+        const std::string& kind = things[index].kind;
+        bool way = kind == "door" || kind == "stairs" || kind == "elevator" || kind == "ladder_up" || kind == "ladder_down";
+        if (written >= maxThings && !way) {
             continue;
         }
 
@@ -2460,6 +2515,20 @@ void write_world(JsonWriter& w, const Request& request)
                 w.vstr(area_label(*it));
             }
             w.endArray();
+            if (lift_door(obj)) {
+                // Where to step for the panel with the floors.
+                std::vector<LiftFloor> floors = lift_floors(obj);
+                w.key("lift");
+                w.beginArray();
+                for (size_t at = 0; at < floors.size(); at++) {
+                    w.beginObject();
+                    w.kint("tile", floors[at].tile);
+                    w.kint("radius", floors[at].radius);
+                    w.kstr("script", floors[at].script);
+                    w.endObject();
+                }
+                w.endArray();
+            }
         } else if (things[index].kind == "item") {
             // Some furniture counts as an item and weighs far more than
             // anybody can carry.
@@ -3046,6 +3115,26 @@ void build_observation(JsonWriter& w, const Request& request)
 
     if (mode == AGENT_MODE_LOOT && game) {
         write_steal(w);
+    }
+
+    if (mode == AGENT_MODE_ELEVATOR) {
+        // The floors of this lift by the keys of its panel, and where the
+        // car stands: not every lift counts its floors from 1.
+        char keys[ELEVATOR_LEVEL_MAX];
+        int here;
+        int count = elevator_agent_panel(keys, &here);
+        w.key("elevator");
+        w.beginObject();
+        w.key("keys");
+        w.beginArray();
+        for (int at = 0; at < count; at++) {
+            w.vstr(std::string(1, keys[at]));
+        }
+        w.endArray();
+        if (here >= 0) {
+            w.kstr("here", std::string(1, keys[here]));
+        }
+        w.endObject();
     }
 
     if (mode == AGENT_MODE_WORLDMAP) {
