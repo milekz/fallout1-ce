@@ -1703,6 +1703,28 @@ class Run:
         self.state["line_places"] = [place for place in self.state.get("line_places", self.state["seen_maps"]) if first.get(place, -1) <= step]
         self.state["place_save_waiting"] = None
 
+    def walk_goal_now(self):
+        """Where the pilot was sending the character when the fight broke out,
+        when that is a way off the level: the Elevator Door, a ladder, a way
+        out of the map. A flight goes there first (see combat.flee_step): the
+        pilot chose it knowing the plan, and the fight code on its own knows
+        only what lies nearest."""
+        goal = getattr(self, "walk_goal", None)
+        return dict((key, goal[key]) for key in ("obj", "tile") if key in goal) if goal and self.state["step"] - goal["step"] <= 1 else None
+
+    def note_walk_goal(self, call, obs):
+        """Remembers the target of a walk that is a way off the level."""
+        self.walk_goal = None
+        if call["name"] not in ("go_to", "use") or not obs.get("in_game") or obs.get("mode") != "map":
+            return
+        args = call.get("args") or {}
+        thing = next((thing for thing in obs.get("objects", []) if thing["id"] == args.get("id")), None) if args.get("id") is not None else None
+        exits = set(way["tile"] for area in obs.get("areas", []) for way in area.get("exits", []))
+        if thing is not None and combat.way_off(thing):
+            self.walk_goal = {"obj": thing["id"], "step": self.state["step"] + 1}
+        elif args.get("tile") in exits:
+            self.walk_goal = {"tile": args["tile"], "step": self.state["step"] + 1}
+
     def deaths_analysed(self):
         """A run that was stopped for its deaths in one place is resumed after
         they were looked into: they stay in the record (and in what the
@@ -1986,7 +2008,7 @@ class Run:
 
         fighting = bool(obs.get("in_game") and obs["combat"].get("active"))
         if fighting and not self.was_fighting:
-            combat.new_fight()
+            combat.new_fight(self.walk_goal_now())
             names = self.fight_started(obs)
             self.bestiary.record_fight(names)
             self.log("COMBAT: starts (%s)" % (", ".join(sorted(set(names))) or "?"), "red")
@@ -2116,6 +2138,7 @@ class Run:
         if obs.get("in_game") and not self.hud_state["enabled"]:
             self.bridge.call("note", text=ascii_only(self.words("note_pilot") + action_text)[:200])
 
+        self.note_walk_goal(call, obs)
         dialog_choice = None
         if call["name"] == "say" and obs.get("dialog"):
             chosen = next((option for option in obs["dialog"].get("options", []) if option["n"] == call["args"].get("option")), None)

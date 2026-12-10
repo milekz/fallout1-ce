@@ -26,6 +26,13 @@ CONTROLS = {
 }
 
 
+def ammo_rounds(item):
+    """The rounds in an ammunition item: all its boxes together."""
+    if "rounds_total" in item:
+        return item["rounds_total"]
+    return item.get("qty", 1) * max(1, item.get("rounds", 1))
+
+
 def clock(hour):
     return "%02d:%02d" % (hour // 100, hour % 100)
 
@@ -140,6 +147,10 @@ def render_player(player, full=True):
     items = []
     for item in player.get("inventory", []):
         text = "%s x%d (pid %d, %s" % (item["name"], item["qty"], item["pid"], item.get("type", "?"))
+        if item.get("type") == "ammo":
+            # The count of an ammunition item is boxes; read as rounds it
+            # makes a full bag look like the last few shots.
+            text = "%s: %d rounds in %d box%s (pid %d, ammo" % (item["name"], ammo_rounds(item), item["qty"], "" if item["qty"] == 1 else "es", item["pid"])
         if item.get("type") == "weapon":
             text += ": " + _weapon_text(item, player.get("melee_damage", 0))
         if item.get("equipped"):

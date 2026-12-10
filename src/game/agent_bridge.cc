@@ -1491,6 +1491,10 @@ void write_item(JsonWriter& w, Object* item, int quantity)
         if (proto_ptr(item->pid, &proto) != -1) {
             w.kint("caliber", proto->item.data.ammo.caliber);
             w.kint("rounds", item_w_curr_ammo(item));
+            // `qty` counts boxes; what matters is the rounds in all of them
+            // (the game's own inventory shows this number): every box but
+            // the one on top is full.
+            w.kint("rounds_total", item_w_max_ammo(item) * (quantity - 1) + item_w_curr_ammo(item));
         }
     } else if (type == ITEM_TYPE_ARMOR) {
         w.kint("ac", item_ar_ac(item));

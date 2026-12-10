@@ -13,6 +13,11 @@ OPPOSITE = {"N": "S", "NE": "SW", "E": "W", "SE": "NW", "S": "N", "SW": "NE", "W
 COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 # An aimed shot is harder to land but that much likelier to be a critical hit.
 CRIT_BONUS = {"eyes": 60, "head": 40, "groin": 30, "arms": 30, "legs": 20, "torso": 0}
+# For weighing a fight beforehand: what a critical hit adds to the damage, and
+# the chance below which a shot is not aimed (the same numbers the fight
+# itself uses by default: crit_value and aim_min_to_hit in the configuration).
+CRIT_VALUE = 1.5
+AIM_FLOOR = 0.5
 
 # What the combat code remembers within one fight.
 _fight = {"flares": set(), "sidesteps": 0, "swaps": 0, "flee": False, "good_turns": 0, "odds_turn": None, "odds_said": False, "melee_only": False,
@@ -27,9 +32,23 @@ def fight_was_asked_for():
     _asked_for["next"] = True
 
 
-def new_fight():
+def way_off(thing):
+    """Whether a thing on the map is a way off its level: a ladder, stairs,
+    an elevator (its door carries the name; the lift itself is a few steps
+    behind it). An ordinary door is not: it leads into the next room."""
+    kind = thing.get("kind")
+    return kind in ("ladder_up", "ladder_down", "stairs", "elevator") or (kind == "door" and "elevator" in str(thing.get("name", "")).lower())
+
+
+def new_fight(goal=None):
+    """`goal`: where the character was walking when the fight broke out, when
+    that is a way off the level ({"obj": id} or {"tile": tile}). The pilot
+    chose it; a flight goes there first."""
     _fight["asked_for"] = _asked_for["next"]
     _asked_for["next"] = False
+    _fight["goal"] = goal
+    _fight["stand"] = False    # was cornered once: no more running with nowhere to run to
+    _fight["no_return"] = False  # a flight that is not turned round whatever the odds say later
     _fight["flares"] = set()
     _fight["sidesteps"] = 0
     _fight["swaps"] = 0        # times the weapon was changed for a better one
@@ -39,6 +58,25 @@ def new_fight():
     _fight["odds_said"] = False
     _fight["melee_only"] = False  # weak enemies: no ammunition spent on them
     _fight["dropped"] = 0      # attacks the game did not carry out
+
+
+def ammo_rounds(item):
+    """The rounds in an ammunition item: all its boxes together (the count
+    of the item is boxes; every box but the one on top is full)."""
+    if "rounds_total" in item:
+        return item["rounds_total"]
+    return item.get("qty", 1) * max(1, item.get("rounds", 1))
+
+
+def rounds_for(player, pid):
+    """Rounds the character has for a gun, in it and spare; None for a
+    weapon that needs none."""
+    gun = next((item for item in player.get("inventory", []) if item["pid"] == pid and item.get("weapon")), None)
+    if gun is None or not gun["weapon"].get("ammo_max"):
+        return None
+    weapon = gun["weapon"]
+    return weapon.get("ammo", 0) + sum(ammo_rounds(item) for item in player.get("inventory", [])
+                                       if item.get("type") == "ammo" and item.get("caliber") == weapon.get("caliber"))
 
 
 def _attacks_per_turn(ap, cost):
@@ -70,7 +108,7 @@ def weapon_options(player):
         options.append({"pid": item["pid"], "name": item["name"], "ranged": ranged, "range": weapon.get("range", 1),
                         "ap": max(1, weapon.get("ap", 3)), "dmg": (weapon.get("dmg_min", 0) + dmg_max) / 2.0,
                         "skill": weapon.get("skill_level", 0), "usable": usable, "equipped": item.get("equipped"), "blast": weapon.get("blast", 0),
-                        "burst": weapon.get("burst_rounds", 0) if weapon.get("ammo", 0) > 0 else 0,
+                        "burst": weapon.get("burst_rounds", 0) if weapon.get("ammo", 0) > 0 else 0, "burst_rounds": weapon.get("burst_rounds", 0),
                         "burst_ap": max(1, weapon.get("ap2" if weapon.get("burst_mode") == "secondary" else "ap", 6))})
     for option in options:
         chance = min(95, max(5, option["skill"])) / 100.0
@@ -158,10 +196,7 @@ def road_problems(obs, cfg):
         problems.append("no gun")
     else:
         def rounds(gun):
-            weapon = gun["weapon"]
-            spare = sum(item.get("qty", 1) * max(1, item.get("rounds", 1)) for item in inventory
-                        if item.get("type") == "ammo" and item.get("caliber") == weapon.get("caliber"))
-            return weapon.get("ammo", 0) + spare
+            return rounds_for(player, gun["pid"]) or 0
         best = max(guns, key=rounds)
         if rounds(best) < int(settings.get("min_rounds", 12)):
             problems.append("only %d round%s for the %s (have at least %d)" % (rounds(best), "" if rounds(best) == 1 else "s", best["name"], int(settings.get("min_rounds", 12))))
@@ -172,23 +207,64 @@ def road_problems(obs, cfg):
 
 
 def flee_step(bridge, hostiles, steps_left, act):
-    """One turn of running away: to the nearest way off the map that does not
-    lead through the enemy, else simply away from the nearest enemy. Returns
-    False when there was nowhere to go."""
+    """One turn of running away. Where to: the way off the level the pilot
+    was walking to when the fight broke out, else the nearest way off that
+    does not lead through the enemy - a way out of the map, a ladder, stairs,
+    an elevator. With none in reach, simply away from the nearest enemy; but
+    a character that was cornered once in this fight does not run blind
+    again: on a level without a way out that is running in circles while the
+    enemy bites, and what was needed was the gun. Returns False when there
+    was nowhere to go."""
     nearest = min(hostiles, key=lambda critter: critter["dist"])
     away = OPPOSITE.get(nearest.get("dir"), "N")
     reach = max(2, steps_left)
-    full = bridge.observe()  # with the map this time: the exits are listed there
+    full = bridge.observe(max_objects=400)  # with the map this time: the ways off the level are listed there
+    things = full.get("objects", [])
+
+    def behind_enemy(way):
+        return bool(way.get("dir") == nearest.get("dir") and way.get("dist", 0) > nearest["dist"])
+
+    ways = []
+    goal = _fight.get("goal") or {}
+    wanted = next((thing for thing in things if thing["id"] == goal.get("obj")), None) if goal.get("obj") is not None else None
+    if wanted is not None:
+        ways.append({"obj": wanted["id"], "thing": wanted, "dir": wanted.get("dir"), "dist": wanted.get("dist", 0)})
+    elif goal.get("tile") is not None:
+        ways.append({"tile": goal["tile"]})
     exits = [exit_info for area in full.get("areas", []) for exit_info in area.get("exits", [])]
+    # A way behind the enemy is a last resort.
+    for exit_info in sorted(exits, key=lambda exit_info: (behind_enemy(exit_info), exit_info["dist"])):
+        ways.append({"tile": exit_info["tile"], "dir": exit_info.get("dir"), "dist": exit_info["dist"]})
+    for thing in sorted((thing for thing in things if way_off(thing) and thing is not wanted), key=lambda thing: (behind_enemy(thing), thing.get("dist", 0))):
+        ways.append({"obj": thing["id"], "thing": thing, "dir": thing.get("dir"), "dist": thing.get("dist", 0)})
+
     towards = away
-    if exits:
-        # An exit behind the enemy is a last resort.
-        goal = min(exits, key=lambda exit_info: (exit_info.get("dir") == nearest.get("dir") and exit_info["dist"] > nearest["dist"], exit_info["dist"]))
-        if act("move_to", tile=goal["tile"]).get("ok"):
+    for index, way in enumerate(ways[:4]):
+        thing = way.get("thing")
+        if thing is not None and thing.get("dist", 99) <= 1:
+            # There: through the door (the lift is behind it), up or down the ladder.
+            if thing.get("kind") == "door":
+                opened = False
+                if not thing.get("open"):
+                    if not act("use", obj=thing["id"]).get("ok"):
+                        continue
+                    opened = True
+                # Opening it may have taken the last action points: then the
+                # step through it is next turn's.
+                if act("move_dir", dir=thing.get("dir") or away, dist=max(3, reach)).get("ok") or opened:
+                    return True
+                continue
+            if act("use", obj=thing["id"]).get("ok"):
+                return True
+            continue
+        if act("move_to", **({"obj": way["obj"]} if "obj" in way else {"tile": way["tile"]})).get("ok"):
             return True
-        towards = goal.get("dir") or away
+        if index == 0:
+            towards = way.get("dir") or away
+    if _fight.get("stand"):
+        return False
     # No way plotted (a crowd in the doorway, walls): any step that takes the
-    # character nearer the exit or further from the enemy is better than none.
+    # character nearer the way off or further from the enemy is better than none.
     tried = []
     start = COMPASS.index(towards) if towards in COMPASS else 0
     for turn in (0, 1, -1, 2, -2):
@@ -311,18 +387,40 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
         weapon = best_weapon(player, far, nearest=0)
     ap = player.get("ap_max", 6)
     stimpaks = sum(item["qty"] for item in player.get("inventory", []) if item["pid"] in STIMPAK_PIDS)
+    # The fight is weighed the way it will be fought (see attack_plans): a
+    # gun that fires bursts fires them, and a shot is aimed at the eyes or
+    # the head when the skill carries it, for the critical hits. Weighed as
+    # plain single shots, a character with a submachine gun and a hundred
+    # rounds was given no chance against three ghouls it beat six times out
+    # of six. What the gun has to fire is counted: no rounds, no shots.
+    gun = weapon["ranged"] and weapon.get("pid") is not None and not weapon.get("blast")
+    rounds_have = rounds_for(player, weapon["pid"]) if gun else None
+    burst_rounds = weapon.get("burst_rounds", 0) if gun else 0
+    crit = player.get("critical_chance", 0)
+    aims = [(60, CRIT_BONUS["eyes"]), (40, CRIT_BONUS["head"])] if gun else []
 
     wins = deaths = 0
     for _ in range(trials):
         hp = player["hp"]
         heals = stimpaks
+        rounds_left = rounds_have
         foes = []
         for critter in opponents:
             threat = critter.get("threat") or {}
             # Hit chance measured now can be wrecked by distance or darkness;
             # in the fight itself the range closes, so do not go below skill/2.
             to_hit = max(critter.get("to_hit", 0), weapon["skill"] // 2 if not weapon["ranged"] else min(weapon["skill"], 60))
-            foes.append({"hp": critter["hp"], "to_hit": min(95, max(5, to_hit)) / 100.0,
+            # An aimed shot: harder to land, likelier to be a critical hit;
+            # taken when it promises more than the plain one.
+            plain = min(95, max(5, to_hit)) / 100.0
+            aimed = None
+            for penalty, bonus in aims:
+                chance = min(95, max(critter.get("to_hit", 0), weapon["skill"] - 15) - penalty) / 100.0
+                crit_chance = min(100, crit + bonus) / 100.0
+                if chance >= AIM_FLOOR and chance * (1 + crit_chance * CRIT_VALUE) > plain * (1 + crit / 100.0 * CRIT_VALUE) * 1.05:
+                    aimed = (chance, crit_chance)
+                    break
+            foes.append({"hp": critter["hp"], "to_hit": plain, "aimed": aimed,
                          "hits_you": min(95, max(5, threat.get("to_hit_you", 50))) / 100.0,
                          "dmg": (threat.get("dmg_min", 1), max(threat.get("dmg_min", 1), threat.get("dmg_max", 2))),
                          "attacks": _attacks_per_turn(critter.get("ap_max", 5), max(1, threat.get("ap_cost", 3))),
@@ -338,15 +436,36 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
                 hp = min(player["max_hp"], hp + rng.randint(10, 20))
                 heals -= 1
                 points -= 2
-            while points >= weapon["ap"] and foes:
-                points -= weapon["ap"]
+            while foes:
                 target = min(foes, key=lambda foe: foe["hp"])
                 if not weapon["ranged"] and target["arrives"] > round_index:
                     break
-                if rng.random() < target["to_hit"]:
-                    target["hp"] -= max(1, int(round(rng.uniform(0.5, 1.5) * weapon["dmg"])))
-                    if target["hp"] <= 0:
-                        foes.remove(target)
+                if rounds_left is not None and rounds_left <= 0:
+                    break  # the gun is empty
+                burst = (burst_rounds and points >= weapon.get("burst_ap", 6) and (rounds_left is None or rounds_left >= burst_rounds)
+                         and (len(foes) > 1 or target["hp"] > weapon["dmg"] * 1.5))
+                if burst:
+                    # About a third of a burst lands on the target.
+                    points -= weapon["burst_ap"]
+                    rounds_left -= burst_rounds
+                    for _hit in range(max(1, burst_rounds // 3)):
+                        if rng.random() < target["to_hit"]:
+                            target["hp"] -= max(1, int(round(rng.uniform(0.5, 1.5) * weapon["dmg"])))
+                else:
+                    cost = weapon["ap"] + (1 if target["aimed"] else 0)
+                    if points < cost:
+                        break
+                    points -= cost
+                    if rounds_left is not None:
+                        rounds_left -= 1
+                    chance, crit_chance = target["aimed"] or (target["to_hit"], crit / 100.0)
+                    if rng.random() < chance:
+                        damage = rng.uniform(0.5, 1.5) * weapon["dmg"]
+                        if rng.random() < crit_chance:
+                            damage *= 1 + CRIT_VALUE
+                        target["hp"] -= max(1, int(round(damage)))
+                if target["hp"] <= 0:
+                    foes.remove(target)
             # Companions: their skill is not known, call it an even chance.
             for ally in allies:
                 for _attack in range(ally["attacks"]):
@@ -447,7 +566,7 @@ def play_turn(bridge, cfg, log):
                 for critter in obs.get("critters", []))
             if townsfolk and not _fight.get("asked_for") and cfg.get("flee_from_towns", True) and not _fight["flee"]:
                 _fight["flee"] = True
-                _fight["good_turns"] = -10 ** 6  # never turn back in this one
+                _fight["no_return"] = True  # never turn back in this one
                 log("    combat: the people of the town attack - not fighting them, running for the way off the map")
                 done.append("the people of the town attacked: not fighting them, running for the way off the map")
             if not _fight["odds_said"]:
@@ -468,10 +587,11 @@ def play_turn(bridge, cfg, log):
             if _fight["flee"]:
                 # Once running, turn round only for a clearly better fight,
                 # and one that looks so two turns in a row: who is counted
-                # changes as enemies drop out of sight and come back.
+                # changes as enemies drop out of sight and come back. Some
+                # flights are not turned round at all.
                 good = win >= float(cfg.get("flee_return_win", 0.7)) and win > death
                 _fight["good_turns"] = _fight["good_turns"] + 1 if good else 0
-                if _fight["good_turns"] >= 2:
+                if _fight["good_turns"] >= 2 and not _fight["no_return"]:
                     _fight["flee"] = False
                     log("    combat: the odds got better (win %d%%, death %d%%) - no more running" % (round(win * 100), round(death * 100)))
             elif death > win and death >= float(cfg.get("flee_death_chance", 0.5)):
@@ -492,7 +612,12 @@ def play_turn(bridge, cfg, log):
                 if check["mode"] == "combat" and check["combat"].get("active"):
                     act("end_turn")
                 break
-            cornered = True  # nowhere to run: fight on this turn
+            # Nowhere to run: fight on this turn, and from now on run only
+            # where there is somewhere to run to.
+            cornered = True
+            if not _fight.get("stand"):
+                _fight["stand"] = True
+                log("    combat: nowhere to run - standing and fighting")
 
         # 3. Pick a target: the one most likely to go down, closest first.
         def worth(critter):
@@ -593,7 +718,7 @@ def play_turn(bridge, cfg, log):
                     _fight["dropped"] += 1
                     if _fight["dropped"] >= 2 and not _fight["flee"]:
                         _fight["flee"] = True
-                        _fight["good_turns"] = -10 ** 6  # never turn back in this one
+                        _fight["no_return"] = True  # never turn back in this one
                         log("    combat: the game does not carry out the attacks - running for the way off the map")
                         done.append("the game does not carry out the attacks: running for the way off the map")
                         continue
