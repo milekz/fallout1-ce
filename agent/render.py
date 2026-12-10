@@ -254,7 +254,7 @@ def radiation_lines(player):
         lines.append(text)
 
     scale = " | ".join("from %d: %s" % (entry["from"], "DEATH" if entry.get("kills") else (taken(entry) or "nothing")) for entry in levels)
-    lines.append("  How it works: the count never falls with time, rest or travel - only RadAway takes it off, %d a dose (25 at once, 50 after 2 hours, 75 after 4). "
+    lines.append("  How it works: the count never falls with time, rest or travel - it is taken off by RadAway, %d a dose (25 at once, 50 after 2 hours, 75 after 4), or by a doctor who treats radiation. "
                  "The game looks at the count only at a midnight that follows a new dose, and the sickness comes 4 to 18 hours later. For this character, at worst, for a week: %s. "
                  "Two Rad-X are full protection for 24 hours (code takes them at the first dose of a radioactive place)." % (RADAWAY_TAKES, scale))
     return lines
@@ -656,9 +656,15 @@ def effects(prev, cur, gvar_names=None):
             if a.get(key, 0) != b.get(key, 0):
                 text = "%s %+d (now %d)" % (label, b.get(key, 0) - a.get(key, 0), b.get(key, 0))
                 # The count never falls by itself: a fall is RadAway taken
-                # earlier (or a loaded save), not the trip or the time.
+                # earlier, or a cure just given (a doctor, a script), or a
+                # loaded save - never the trip or the time.
                 if key == "radiation" and b.get(key, 0) < a.get(key, 0) and (cur.get("time") or {}).get("ticks", 0) >= (prev.get("time") or {}).get("ticks", 0):
-                    text += ": that is the RadAway taken earlier doing its work, not the time or the road"
+                    fell = a.get(key, 0) - b.get(key, 0)
+                    due = (a.get("rad") or {}).get("coming_off", 0) - (b.get("rad") or {}).get("coming_off", 0)
+                    if due >= fell:
+                        text += ": that is the RadAway taken earlier doing its work, not the time or the road"
+                    else:
+                        text += ": a cure given just now (what was done or said here), not the time or the road"
                 out.append(text)
         for name in SKILL_ORDER:
             if a["skills"].get(name) != b["skills"].get(name):

@@ -301,6 +301,8 @@ class Script:
             add("someone may get hurt (%s)" % name.replace("_", " "))
         elif name == "critter_heal":
             add("heals")
+        elif name == "radiation_dec":
+            add("takes radiation off you")
         elif name == "party_add":
             add("they join your party")
         elif name == "party_remove":
