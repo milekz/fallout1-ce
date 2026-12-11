@@ -100,6 +100,20 @@ def fight_group(obs, firsts, cfg=None):
     return firsts, others
 
 
+def town_turned_on(obs, hostiles):
+    """True when the people of a town have turned on the character: somebody
+    who can be talked to is hostile, and others who can be talked to stand
+    about. Only on the map of a town: there the guards arrive, and the odds
+    do not count them. A gang met on the road can be talked to as well, and
+    those of it that have not swung yet are not hostile yet - but nobody
+    comes to its help, and the odds count all of it."""
+    if not (obs.get("map") or {}).get("town"):
+        return False
+    return any(critter.get("can_talk") for critter in hostiles) and any(
+        critter.get("can_talk") and not critter.get("hostile") and not critter.get("dead") and not critter.get("party_member")
+        for critter in obs.get("critters", []))
+
+
 def ammo_rounds(item):
     """The rounds in an ammunition item: all its boxes together (the count
     of the item is boxes; every box but the one on top is full)."""
@@ -632,9 +646,7 @@ def play_turn(bridge, cfg, log):
             # A fight with the people of a town that nobody asked for (they
             # caught the character at something) is not weighed at all: the
             # guards arrive, and they kill. Out, at once.
-            townsfolk = any(critter.get("can_talk") for critter in hostiles) and any(
-                critter.get("can_talk") and not critter.get("hostile") and not critter.get("dead") and not critter.get("party_member")
-                for critter in obs.get("critters", []))
+            townsfolk = town_turned_on(obs, hostiles)
             if townsfolk and not _fight.get("asked_for") and cfg.get("flee_from_towns", True) and not _fight["flee"]:
                 _fight["flee"] = True
                 _fight["no_return"] = True  # never turn back in this one

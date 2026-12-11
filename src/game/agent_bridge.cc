@@ -23,7 +23,9 @@
 
 #include <algorithm>
 #include <deque>
+#include <functional>
 #include <map>
+#include <queue>
 #include <set>
 #include <string>
 #include <vector>
@@ -70,6 +72,7 @@
 #include "game/tile.h"
 #include "game/trait.h"
 #include "game/worldmap.h"
+#include "game/worldmap_walkmask.h"
 #include "plib/color/color.h"
 #include "plib/db/db.h"
 #include "plib/gnw/gnw.h"
@@ -632,6 +635,14 @@ int g_worldmapRequest = AGENT_WM_REQUEST_NONE;
 int g_worldmapRequestX = 0;
 int g_worldmapRequestY = 0;
 
+// A walk on the world map that goes round the sea (see wm_next_leg): where
+// it is meant to end, and the corner the party is walking to now.
+bool g_wmWayActive = false;
+int g_wmFinalX = 0;
+int g_wmFinalY = 0;
+int g_wmLegX = 0;
+int g_wmLegY = 0;
+
 AgentTownmapState g_townmap;
 bool g_townmapValid = false;
 
@@ -750,6 +761,181 @@ int map_town(int mapIndex)
         return -1;
     }
     return town;
+}
+
+// ----- The way round the sea on the world map.
+//
+// The game walks the party along a straight line and stops it where the line
+// meets water (the walk mask); it never walks round. From the Cathedral the
+// line to the Glow crosses the bay: every order to go there moved the party a
+// few steps to the shore and was reported as done.
+
+bool wm_sea(int x, int y)
+{
+    return x >= 0 && x < 1064 && y > 0 && y < 1500 && ((128 >> (x % 8)) & WALKMASK_MASK_DATA[y][x / 8]) != 0;
+}
+
+// Whether the line the game would walk from one point to another stays on
+// land: the same steps as `world_move_step` takes.
+bool wm_line_clear(int x0, int y0, int x1, int y1)
+{
+    int dx = x1 - x0;
+    int dy = y1 - y0;
+    int xInc = dx < 0 ? -1 : 1;
+    int yInc = dy < 0 ? -1 : 1;
+    dx = abs(dx);
+    dy = abs(dy);
+
+    int x = x0;
+    int y = y0;
+    int error = 0;
+    if (dx <= dy) {
+        for (int index = 1; index <= dy; index++) {
+            error += dx;
+            if (error > 0) {
+                error -= dy;
+                x += xInc;
+            }
+            y += yInc;
+            if (wm_sea(x, y)) {
+                return false;
+            }
+        }
+    } else {
+        for (int index = 1; index <= dx; index++) {
+            error += dy;
+            if (error > dx) {
+                error -= dx;
+                y += yInc;
+            }
+            x += xInc;
+            if (wm_sea(x, y)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+const int kWmCell = 10;
+const int kWmCols = 1400 / kWmCell;
+const int kWmRows = 1500 / kWmCell;
+
+int wm_cell_x(int cell)
+{
+    return (cell % kWmCols) * kWmCell + kWmCell / 2;
+}
+
+int wm_cell_y(int cell)
+{
+    return (cell / kWmCols) * kWmCell + kWmCell / 2;
+}
+
+// The point to walk to next on the way from (x0, y0) to (x1, y1): the place
+// itself when the straight line stays on land, otherwise the furthest corner
+// of the shortest way round the water that a straight line reaches. False
+// when no way leads there by land.
+bool wm_next_leg(int x0, int y0, int x1, int y1, int* legX, int* legY)
+{
+    *legX = x1;
+    *legY = y1;
+    if (wm_line_clear(x0, y0, x1, y1)) {
+        return true;
+    }
+
+    // How far every cell of a coarse grid is from the place, walking from
+    // cell centre to cell centre over land; `next` is the cell to walk to
+    // from each (-1: the place itself is in a straight line from there).
+    static std::vector<int> dist;
+    static std::vector<int> next;
+    dist.assign(kWmCols * kWmRows, INT_MAX);
+    next.assign(kWmCols * kWmRows, -1);
+    std::priority_queue<std::pair<int, int>, std::vector<std::pair<int, int>>, std::greater<std::pair<int, int>>> open;
+
+    int goalCol = std::min(kWmCols - 1, std::max(0, x1 / kWmCell));
+    int goalRow = std::min(kWmRows - 1, std::max(0, y1 / kWmCell));
+    for (int row = std::max(0, goalRow - 2); row <= std::min(kWmRows - 1, goalRow + 2); row++) {
+        for (int col = std::max(0, goalCol - 2); col <= std::min(kWmCols - 1, goalCol + 2); col++) {
+            int cell = row * kWmCols + col;
+            int cx = wm_cell_x(cell);
+            int cy = wm_cell_y(cell);
+            if (!wm_sea(cx, cy) && wm_line_clear(cx, cy, x1, y1)) {
+                dist[cell] = (int)sqrt((double)((cx - x1) * (cx - x1) + (cy - y1) * (cy - y1)));
+                open.push(std::make_pair(dist[cell], cell));
+            }
+        }
+    }
+
+    while (!open.empty()) {
+        int have = open.top().first;
+        int cell = open.top().second;
+        open.pop();
+        if (have > dist[cell]) {
+            continue;
+        }
+        int col = cell % kWmCols;
+        int row = cell / kWmCols;
+        for (int dRow = -1; dRow <= 1; dRow++) {
+            for (int dCol = -1; dCol <= 1; dCol++) {
+                int nCol = col + dCol;
+                int nRow = row + dRow;
+                if ((dRow == 0 && dCol == 0) || nCol < 0 || nRow < 0 || nCol >= kWmCols || nRow >= kWmRows) {
+                    continue;
+                }
+                int other = nRow * kWmCols + nCol;
+                int cost = have + (dRow != 0 && dCol != 0 ? 14 : 10);
+                if (cost >= dist[other] || wm_sea(wm_cell_x(other), wm_cell_y(other))
+                    || !wm_line_clear(wm_cell_x(other), wm_cell_y(other), wm_cell_x(cell), wm_cell_y(cell))) {
+                    continue;
+                }
+                dist[other] = cost;
+                next[other] = cell;
+                open.push(std::make_pair(cost, other));
+            }
+        }
+    }
+
+    // The cell to start from: one near the party that a straight line
+    // reaches, on the shortest way.
+    int startCol = std::min(kWmCols - 1, std::max(0, x0 / kWmCell));
+    int startRow = std::min(kWmRows - 1, std::max(0, y0 / kWmCell));
+    int start = -1;
+    int best = INT_MAX;
+    for (int reach = 2; reach <= 6 && start == -1; reach += 2) {
+        for (int row = std::max(0, startRow - reach); row <= std::min(kWmRows - 1, startRow + reach); row++) {
+            for (int col = std::max(0, startCol - reach); col <= std::min(kWmCols - 1, startCol + reach); col++) {
+                int cell = row * kWmCols + col;
+                if (dist[cell] == INT_MAX) {
+                    continue;
+                }
+                int cx = wm_cell_x(cell);
+                int cy = wm_cell_y(cell);
+                int total = dist[cell] + (int)sqrt((double)((cx - x0) * (cx - x0) + (cy - y0) * (cy - y0)));
+                if (total < best && wm_line_clear(x0, y0, cx, cy)) {
+                    best = total;
+                    start = cell;
+                }
+            }
+        }
+    }
+    if (start == -1) {
+        return false;
+    }
+
+    // Along that way, the furthest cell a straight line from the party
+    // reaches; from a cell centre at least the cell after it.
+    int leg = start;
+    for (int cell = next[start]; cell != -1; cell = next[cell]) {
+        if (wm_line_clear(x0, y0, wm_cell_x(cell), wm_cell_y(cell))) {
+            leg = cell;
+        }
+    }
+    if (wm_cell_x(leg) == x0 && wm_cell_y(leg) == y0 && next[leg] != -1) {
+        leg = next[leg];
+    }
+    *legX = wm_cell_x(leg);
+    *legY = wm_cell_y(leg);
+    return true;
 }
 
 bool mode_in_stack(int mode)
@@ -2056,6 +2242,10 @@ void write_travel(JsonWriter& w)
         w.kint("index", town);
         w.kstr("name", kTownNames[town]);
         w.kbool("known", (known & (1 << town)) != 0);
+        // Where it lies, in the units of `x` and `y` above: which way a
+        // town is cannot be read from how long the walk takes.
+        w.kint("x", townX);
+        w.kint("y", townY);
         // 36000 ticks make an hour.
         w.kint("hours", (worldmap_travel_ticks(x, y, townX, townY, NULL) + 18000) / 36000);
         w.kint("hours_to_vault13", (worldmap_travel_ticks(townX, townY, homeX, homeY, NULL) + 18000) / 36000);
@@ -3146,6 +3336,15 @@ void write_worldmap(JsonWriter& w)
     if (g_worldmap.moving) {
         w.kint("target_x", g_worldmap.target_x);
         w.kint("target_y", g_worldmap.target_y);
+    }
+    if (g_wmWayActive) {
+        // The target above is a corner of the way round the sea; this is
+        // where the walk ends.
+        w.key("round_the_sea_to");
+        w.beginObject();
+        w.kint("x", g_wmFinalX);
+        w.kint("y", g_wmFinalY);
+        w.endObject();
     }
     if (g_worldmap.town_here >= 0 && g_worldmap.town_here < TOWN_COUNT) {
         w.kstr("town_here", kTownNames[g_worldmap.town_here]);
@@ -5210,6 +5409,7 @@ void set_human(bool human)
     key_script_clear();
     g_hasPending = false;
     g_worldmapRequest = AGENT_WM_REQUEST_NONE;
+    g_wmWayActive = false;
 
     if (human) {
         // Whatever the remote player was doing ends here.
@@ -6133,12 +6333,14 @@ void handle_request(const Request& request)
                 send_error(id, "cannot enter while travelling");
                 return;
             }
+            g_wmWayActive = false;
             g_worldmapRequest = AGENT_WM_REQUEST_ENTER;
             begin_action(request, 500, 10000, 300);
             return;
         }
 
         if (cmd == "stop") {
+            g_wmWayActive = false;
             g_worldmapRequest = AGENT_WM_REQUEST_STOP;
             begin_action(request, 300, 4000, 200);
             return;
@@ -6159,9 +6361,26 @@ void handle_request(const Request& request)
             send_error(id, "target is outside the world map (x 0-1399, y 0-1499)");
             return;
         }
+        // Where the straight line there meets the sea the party walks round
+        // it, corner by corner (the next corners are ordered as each is
+        // reached: see agent_bridge_worldmap_publish).
+        int legX = x;
+        int legY = y;
+        g_wmWayActive = false;
+        if (!wm_next_leg(g_worldmap.x, g_worldmap.y, x, y, &legX, &legY)) {
+            send_error(id, "no way there by land: the sea lies between, and the party does not cross water");
+            return;
+        }
+        if (legX != x || legY != y) {
+            g_wmWayActive = true;
+            g_wmFinalX = x;
+            g_wmFinalY = y;
+            g_wmLegX = legX;
+            g_wmLegY = legY;
+        }
         g_worldmapRequest = AGENT_WM_REQUEST_GOTO;
-        g_worldmapRequestX = x;
-        g_worldmapRequestY = y;
+        g_worldmapRequestX = legX;
+        g_worldmapRequestY = legY;
         // Long trips are cut into legs so that the player can reconsider.
         begin_action(request, 500, (unsigned int)request.num("max_ms", 20000), 300);
         return;
@@ -6883,6 +7102,27 @@ void agent_bridge_worldmap_publish(const AgentWorldmapState* state)
 {
     g_worldmap = *state;
     g_worldmapValid = true;
+
+    // A way round the sea is walked corner by corner: the party has stopped
+    // at the corner it was sent to, so the next one is ordered, until the
+    // place asked for is reached. Stopped anywhere else (an encounter, the
+    // shore after all), the walk is over.
+    if (g_wmWayActive && !state->moving && g_worldmapRequest == AGENT_WM_REQUEST_NONE) {
+        int legX = state->x;
+        int legY = state->y;
+        if (state->x == g_wmLegX && state->y == g_wmLegY
+            && wm_next_leg(state->x, state->y, g_wmFinalX, g_wmFinalY, &legX, &legY)
+            && (legX != state->x || legY != state->y)) {
+            g_wmLegX = legX;
+            g_wmLegY = legY;
+            g_wmWayActive = legX != g_wmFinalX || legY != g_wmFinalY;
+            g_worldmapRequest = AGENT_WM_REQUEST_GOTO;
+            g_worldmapRequestX = legX;
+            g_worldmapRequestY = legY;
+        } else {
+            g_wmWayActive = false;
+        }
+    }
 }
 
 bool agent_bridge_worldmap_take_request(int* type, int* x, int* y)

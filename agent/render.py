@@ -1,5 +1,6 @@
 """Turns a bridge observation into the text the models read, and compares two
 observations to tell what an action changed."""
+import math
 
 SKILL_ORDER = ["small_guns", "big_guns", "energy_weapons", "unarmed", "melee_weapons", "throwing", "first_aid", "doctor",
                "sneak", "lockpick", "steal", "traps", "science", "repair", "speech", "barter", "gambling", "outdoorsman"]
@@ -97,11 +98,23 @@ def trip_hours(obs, town=None, x=None, y=None):
     return max(abs(x - travel.get("x", x)), abs(y - travel.get("y", y))) * 24.0 / travel["steps_per_day"]
 
 
+COMPASS = ("east", "south-east", "south", "south-west", "west", "north-west", "north", "north-east")
+
+
+def compass(dx, dy):
+    """Which way a point lies that is `dx` to the east and `dy` to the south
+    of here, in words; '' for the spot itself."""
+    if not dx and not dy:
+        return ""
+    return COMPASS[int(round(math.atan2(dy, dx) / (math.pi / 4))) % 8]
+
+
 def travel_line(obs):
-    """How far every town on the map is, in days, and what the water of
-    Vault 13 has to say about going there. None when there is nothing to
-    tell."""
-    towns = [town for town in (obs.get("travel") or {}).get("towns", []) if town.get("known")]
+    """How far every town on the map is, in days, which way it lies, and
+    what the water of Vault 13 has to say about going there. None when there
+    is nothing to tell."""
+    travel = obs.get("travel") or {}
+    towns = [town for town in travel.get("towns", []) if town.get("known")]
     if not towns:
         return None
     left = water_hours(obs)
@@ -109,10 +122,11 @@ def travel_line(obs):
     marks = set()
     for town in towns:
         there, home = town.get("hours", 0), town.get("hours_to_vault13", 0)
+        way = compass(town["x"] - travel["x"], town["y"] - travel["y"]) if "x" in town and "x" in travel else ""
         if there <= 0:
             text = "%s you are here" % town["name"]
         else:
-            text = "%s %.1f" % (town["name"], there / 24.0)
+            text = "%s %.1f%s" % (town["name"], there / 24.0, " " + way if way else "")
         if home > 0:
             text += " (%.1f)" % (home / 24.0)
         if left is not None and there > 0 and there >= left:
@@ -122,7 +136,8 @@ def travel_line(obs):
             text += " NO WAY BACK"
             marks.add("NO WAY BACK: you get there, but not from there to Vault 13 before the water ends.")
         parts.append(text)
-    return "TRAVEL TIME on foot from where you are, in days (in brackets: from that town on to Vault 13): %s%s" % (
+    return "TRAVEL TIME on foot from where you are, in days%s (in brackets: from that town on to Vault 13): %s%s" % (
+        ", and which way the town lies" if any("x" in town for town in towns) and "x" in travel else "",
         " | ".join(parts), "".join(". " + mark[:-1] for mark in sorted(marks, reverse=True)))
 
 
@@ -603,14 +618,17 @@ def render(obs, world=None, opts=None):
         lines.append("WORLD MAP: you are at x=%d y=%d (the map is 1400 wide, 1500 tall; x grows east, y grows south), terrain %s%s%s" % (
             worldmap["x"], worldmap["y"], worldmap.get("terrain", "?"),
             ", at " + worldmap["town_here"] if worldmap.get("town_here") else "",
-            ", travelling" if worldmap.get("moving") else ", standing still"))
+            (", travelling" + (" round the sea (the game walks straight lines only; code walks the corners) to x=%d y=%d" % (
+                worldmap["round_the_sea_to"]["x"], worldmap["round_the_sea_to"]["y"]) if worldmap.get("round_the_sea_to") else ""))
+            if worldmap.get("moving") else ", standing still"))
         lines.append("TOWNS (travel_to accepts a town name or x,y):")
         for town in worldmap.get("towns", []):
             dx = town["x"] - worldmap["x"]
             dy = town["y"] - worldmap["y"]
             hours = trip_hours(obs, town=town)
-            lines.append("  %s at x=%d y=%d (%s%d east, %s%d south)%s%s" % (
-                town["name"], town["x"], town["y"], "+" if dx >= 0 else "", dx, "+" if dy >= 0 else "", dy,
+            way = compass(dx, dy)
+            lines.append("  %s at x=%d y=%d (%s%d east, %s%d south%s)%s%s" % (
+                town["name"], town["x"], town["y"], "+" if dx >= 0 else "", dx, "+" if dy >= 0 else "", dy, ": to the " + way if way else "",
                 "" if hours is None else ", %.1f days on foot" % (hours / 24.0), " - marked on your map" if town["known"] else " - not on your map yet"))
 
     townmap = obs.get("townmap")
