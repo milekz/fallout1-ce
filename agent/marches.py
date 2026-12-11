@@ -19,6 +19,19 @@ DEFAULTS = {
 }
 
 
+# The maps a meeting on the road is fought on, by the name the game gives
+# them. A map with no town of its own is not yet the road: the farm of a
+# quest (HUBMIS1, "Hub") has none either, and three deaths there put the
+# country round the Hub on the list of roads to shun.
+ROAD_MAPS = ("Desert", "Coast", "City Ruins", "Mountains", "Mountain", "Cavern", "Caves")
+
+
+def on_the_road(game_map):
+    """Whether a map is one of the road's: no town, a table of encounters, and a name of open country."""
+    game_map = game_map or {}
+    return not game_map.get("town") and game_map.get("encounter_table") is not None and game_map.get("name") in ROAD_MAPS
+
+
 def settings(cfg):
     merged = dict(DEFAULTS)
     given = (cfg or {}).get("marches")
@@ -46,7 +59,7 @@ def fight_started(state, obs):
     game_map = obs.get("map") or {}
     kept = book(state)
     kept["fight"] = None
-    if game_map.get("town") or game_map.get("encounter_table") is None:
+    if not on_the_road(game_map):
         return
     towns = [town for town in (obs.get("travel") or {}).get("towns", []) if town.get("hours") is not None]
     kept["fight"] = {"table": int(game_map["encounter_table"]), "map": game_map.get("file"), "step": state.get("step", 0),

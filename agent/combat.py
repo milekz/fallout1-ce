@@ -504,6 +504,20 @@ def choose_attack(player, target, ap, cfg, melee_adjacent=False):
     return max(good, key=lambda plan: (round(plan["value"], 3), -plan["cost"], plan["aim"] is None))
 
 
+def hand_to_hand(obs, opponents, trials=150):
+    """Whether the fight is as good as won by the character's own hands, so
+    that no ammunition need go into it: weighed for the character alone,
+    without its companions, and never against anybody who shoots. Weighed
+    with the companions, their guns won the fight in the count while the
+    character's fists did nothing through the enemy's armour, and the
+    character put its gun away in front of seven armed raiders.
+    Returns (win, death, weapon) or None when it is no such fight."""
+    if any((critter.get("threat") or {}).get("range", 1) > 2 for critter in opponents):
+        return None
+    alone = dict(obs, critters=[critter for critter in obs.get("critters", []) if not critter.get("party_member")])
+    return estimate(alone, opponents, trials=trials, melee_only=True)
+
+
 def companions(obs, radius=15):
     """Living companions close enough to join a fight."""
     return [critter for critter in obs.get("critters", [])
@@ -543,7 +557,15 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
     of the one hit stops for that kind of damage. Weighed without it, the
     best armour of the game changed nothing in the odds, and a minigun was
     one small hit a turn instead of the burst that killed a companion with
-    218 points."""
+    218 points.
+
+    Whom the enemy goes for is the game's own rule too (ai_danger_source,
+    combatai_check_retaliation): the one it was set on - the character - and
+    after that whoever has hit it, if that one rates higher (armour class
+    plus the most its weapon can do) than the one it is on. Weighed with the
+    enemy's attacks shared out evenly over the party, seven raiders against
+    a party of four were "win 100%, death 0%"; in the game eight of their
+    first nine hits landed on the character, and it died three times."""
     rng = random.Random(seed)
     player = obs["player"]
     friends = companions(obs)
@@ -555,6 +577,7 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
         # turn, and the enemy does not keep its distance.
         weapon = best_weapon(player, far, nearest=0, against=opponents)
     finesse = 30 if "Finesse" in (player.get("traits") or []) else 0
+    you_rate = player.get("ac", 0) + weapon.get("high", 0)
     ap = player.get("ap_max", 6)
     stimpaks = sum(item["qty"] for item in player.get("inventory", []) if item["pid"] in STIMPAK_PIDS)
     # The fight is weighed the way it will be fought (see attack_plans): a
@@ -601,13 +624,14 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
                          # weapon: the kind of damage, the rounds of a burst, the difficulty chosen.
                          "soak": (mine[0], min(90, mine[1] + finesse)), "record": critter, "kind": kind, "percent": threat.get("percent", 100),
                          "burst": threat.get("burst", 0), "burst2": threat.get("burst2", 0), "on_you": soak_of(player, kind),
+                         "on": None,  # whom it goes for: None is the character, else one of the companions below
                          # A critical hit: its own chance and a tenth of the margin the hit is made by (roll_check).
                          "crit": min(95.0, threat.get("crit", 5) + min(95, max(5, threat.get("to_hit_you", 50))) / 20.0) / 100.0})
         allies = []
         for critter in friends:
             arms = companion_arms(critter)
             allies.append({"hp": critter["hp"], "dmg": arms["dmg"], "attacks": _attacks_per_turn(critter.get("ap_max", 5), arms["ap"]), "ranged": arms["ranged"],
-                           "kind": arms.get("kind", "normal"), "record": critter})
+                           "kind": arms.get("kind", "normal"), "record": critter, "rate": critter.get("ac", 0) + arms["dmg"][1]})
         outcome = None
         for round_index in range(rounds):
             points = ap
@@ -630,6 +654,8 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
                     for _hit in range(max(1, burst_rounds // 3)):
                         if rng.random() < target["to_hit"]:
                             target["hp"] -= through(rng.randint(weapon["low"], weapon["high"]), target["soak"])
+                            if target["on"] is not None and you_rate > target["on"]["rate"]:
+                                target["on"] = None
                 else:
                     cost = weapon["ap"] + (1 if target["aimed"] else 0)
                     if points < cost:
@@ -643,6 +669,8 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
                         if rng.random() < crit_chance:
                             damage *= 1 + CRIT_VALUE
                         target["hp"] -= through(damage, target["soak"])
+                        if target["on"] is not None and you_rate > target["on"]["rate"]:
+                            target["on"] = None
                 if target["hp"] <= 0:
                     foes.remove(target)
             # Companions: their skill is not known, call it an even chance.
@@ -654,6 +682,9 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
                     target = min(reachable, key=lambda foe: foe["hp"])
                     if rng.random() < 0.5:
                         target["hp"] -= through(rng.randint(ally["dmg"][0], ally["dmg"][1]), soak_of(target["record"], ally["kind"]))
+                        # It turns on the companion only when that one rates higher than the one it is on.
+                        if ally["rate"] > (you_rate if target["on"] is None else target["on"]["rate"]):
+                            target["on"] = ally
                         if target["hp"] <= 0:
                             foes.remove(target)
             if not foes:
@@ -662,9 +693,11 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
             for foe in foes:
                 if foe["arrives"] > round_index:
                     continue
-                # Each enemy picks somebody on our side and stays on them this round.
-                victim = rng.randrange(len(allies) + 1)
-                stops = foe["on_you"] if victim >= len(allies) else soak_of(allies[victim]["record"], foe["kind"])
+                # Each enemy stays on the one it is set on: the character,
+                # unless a companion that rates higher has hit it (and lives).
+                if foe["on"] is not None and foe["on"]["hp"] <= 0:
+                    foe["on"] = None
+                stops = foe["on_you"] if foe["on"] is None else soak_of(foe["on"]["record"], foe["kind"])
                 for attack in range(foe["attacks"]):
                     # A weapon that only bursts fires a burst every time; one
                     # that can do both does it about every other turn.
@@ -684,10 +717,10 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
                     damage = sum(through(int(rng.randint(foe["dmg"][0], foe["dmg"][1]) * worth), soaked, foe["percent"]) for _round in range(landed))
                     if not damage:
                         continue
-                    if victim >= len(allies):
+                    if foe["on"] is None:
                         hp -= damage
                     else:
-                        allies[victim]["hp"] -= damage
+                        foe["on"]["hp"] -= damage
                 allies = [ally for ally in allies if ally["hp"] > 0]
             if hp <= 0:
                 outcome = "death"
@@ -771,8 +804,11 @@ def play_turn(bridge, cfg, log):
                     round(win * 100), round(death * 100), len(hostiles), ", %d more likely to join" % len(joining) if joining else ""))
                 # Weak enemies are not worth ammunition: when the fight is as
                 # good as won hand to hand, the gun stays out of it.
+                by_hand = None
                 if cfg.get("save_ammo", True) and any(option["ranged"] for option in weapon_options(player) if option["usable"] and option["pid"] is not None):
-                    hand_win, hand_death, hand_weapon = estimate(obs, hostiles + joining, trials=150, melee_only=True)
+                    by_hand = hand_to_hand(obs, hostiles + joining)
+                if by_hand is not None:
+                    hand_win, hand_death, hand_weapon = by_hand
                     if hand_win >= float(cfg.get("save_ammo_win", 0.95)) and hand_death <= float(cfg.get("save_ammo_death", 0.02)):
                         _fight["melee_only"] = True
                         log("    combat: a weak opponent - no shooting, %s is enough (win %d%%, death %d%%)" % (
@@ -860,7 +896,14 @@ def play_turn(bridge, cfg, log):
         if wanted != holding and ap >= 2 + weapon["ap"]:
             current = next((option for option in options if (option["name"] if option["pid"] is not None else "unarmed") == holding), None)
             useless = current is None or shot == "no_ammo"
-            clear_gain = (current is not None and weapon["score"] >= current["score"] * float(cfg.get("weapon_switch_gain", 1.2))
+            # The change itself takes two action points out of this turn: the
+            # new weapon is worth what it does in the rest of this turn and
+            # in the next, against what the one in hand does in both. Rated
+            # by its full turns alone, a grenade was drawn at the start of a
+            # fight, not thrown, and the gun drawn again the turn after.
+            full = _attacks_per_turn(player.get("ap_max", ap), weapon["ap"])
+            worth = weapon["score"] * (max(0, ap - 2) // weapon["ap"] + full) / float(2 * full)
+            clear_gain = (current is not None and worth >= current["score"] * float(cfg.get("weapon_switch_gain", 1.2))
                           and _fight["swaps"] < int(cfg.get("weapon_switches", 2)))
             if useless or clear_gain:
                 answer = act("unequip") if weapon["pid"] is None else act("equip", item=weapon["pid"])
@@ -927,8 +970,22 @@ def play_turn(bridge, cfg, log):
         # 8. No good shot: get closer if that can help, otherwise hold fire.
         closing = ("ok", "out_of_range", "aim_blocked", "not_enough_ap") if melee else ("ok", "out_of_range", "aim_blocked")
         if steps_left > 0 and target["dist"] > 1 and shot in closing and moved_without_gain < 2:
+            order = {"obj": target["id"]}
+            if not melee:
+                # With a gun or a grenade in hand the walk is no further than
+                # leaves the shot it is made for, and never up to the enemy:
+                # a walk takes every action point, at none the turn is over,
+                # and the character stood among seven raiders with a grenade
+                # in its hand and no shot fired (three deaths in a row).
+                spare = steps_left - cost
+                need = target["dist"] - max(1, attack.get("range", 1)) if shot == "out_of_range" else 2
+                steps = min(spare, max(1, need), target["dist"] - 3)
+                if steps <= 0:
+                    act("end_turn")
+                    break
+                order["steps"] = steps
             before = target["dist"]
-            if act("move_to", obj=target["id"]).get("ok"):
+            if act("move_to", **order).get("ok"):
                 after = next((critter["dist"] for critter in bridge.observe(map=False).get("critters", []) if critter["id"] == target["id"]), before)
                 moved_without_gain = moved_without_gain + 1 if after >= before else 0
                 continue

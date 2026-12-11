@@ -2446,10 +2446,16 @@ void write_combat_numbers(JsonWriter& w, Object* critter)
             carried = true;
         }
     }
+    // As item_w_damage rolls it: bare hands 1 to the melee bonus plus 2; a
+    // weapon swung or worn on the fist its own range plus the melee bonus.
     int minDamage = 1;
-    int maxDamage = 1 + stat_level(critter, STAT_MELEE_DAMAGE);
+    int maxDamage = 2 + stat_level(critter, STAT_MELEE_DAMAGE);
     if (weapon != NULL) {
         item_w_damage_min_max(weapon, &minDamage, &maxDamage);
+        int subtype = item_w_subtype(weapon, HIT_MODE_RIGHT_WEAPON_PRIMARY);
+        if (subtype == ATTACK_TYPE_MELEE || subtype == ATTACK_TYPE_UNARMED) {
+            maxDamage += stat_level(critter, STAT_MELEE_DAMAGE);
+        }
         w.kstr("weapon", object_name(weapon));
         if (carried) {
             w.kbool("weapon_in_bag", true);
@@ -4511,6 +4517,20 @@ void execute_world(const Request& request)
                 fail_action("no action points left");
                 return;
             }
+            // "steps": no further than this many hexes. A walk towards an
+            // enemy takes every action point there is, and at none the turn
+            // is over: with a gun in hand that is a walk into the enemy's
+            // arms with no shot fired.
+            if (isInCombat() && request.has("steps")) {
+                int steps = request.num("steps", ap);
+                if (steps < 1) {
+                    fail_action("no steps to take");
+                    return;
+                }
+                if (steps < ap) {
+                    ap = steps;
+                }
+            }
             point_at(target);
             if (isInCombat()) {
                 // The game's own path finder may see no way there (too far,
@@ -4528,6 +4548,11 @@ void execute_world(const Request& request)
                     target->flags &= ~OBJECT_HIDDEN;
                 }
                 if (length <= 0) {
+                    if (request.has("steps")) {
+                        // A few steps for a better shot, not the long way round.
+                        fail_action("no short way towards it");
+                        return;
+                    }
                     std::string routeError;
                     if (!start_route(target->tile, false, routeError)) {
                         fail_action(routeError.empty() ? "no path to it" : routeError);

@@ -1093,8 +1093,9 @@ def request_fight(target_id, reason, ctx):
 
     # A weak opponent is not worth ammunition: when the fight is as good as
     # won hand to hand, it is opened and fought that way.
-    if cfg.get("save_ammo", True) and weapon.get("ranged"):
-        hand_win, hand_death, hand_weapon = combat.estimate(obs, opponents, trials=200, melee_only=True)
+    by_hand = combat.hand_to_hand(obs, opponents, trials=200) if cfg.get("save_ammo", True) and weapon.get("ranged") else None
+    if by_hand is not None:
+        hand_win, hand_death, hand_weapon = by_hand
         if hand_win >= float(cfg.get("save_ammo_win", 0.95)) and hand_death <= float(cfg.get("save_ammo_death", 0.02)):
             log("    fight check: a weak opponent - no shooting, %s is enough (win %d%%)" % (hand_weapon["name"], round(hand_win * 100)))
             weapon = hand_weapon

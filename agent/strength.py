@@ -20,7 +20,9 @@ This module is that measure, made of what the program already has:
   of the game.
 
 The models read it as STRENGTH. A walk to a town where the party was beaten
-is refused once while the check still gives death better odds than victory.
+is refused once while the check still gives death better odds than victory -
+a town of enemies only: where somebody trades with the party or has been
+good to it, one building of thugs does not close the town.
 """
 
 import copy
@@ -28,6 +30,7 @@ import json
 import os
 
 import combat
+import marches
 
 DEFAULTS = {
     "enabled": True,
@@ -99,25 +102,34 @@ class Strength:
             return
         game_map = obs.get("map") or {}
         base = os.path.splitext(os.path.basename(str(game_map.get("file") or "")))[0].upper()
-        if game_map.get("town"):
-            key, town = "%s/%s" % (base, game_map.get("level", 1)), game_map["town"]
-            place = "%s (%s%s)" % (town, base, ", level %s" % game_map["level"] if game_map.get("level", 1) != 1 else "")
-        elif game_map.get("encounter_table") is not None:
+        if marches.on_the_road(game_map):
             key, town = "road/%d" % int(game_map["encounter_table"]), ""
             place = "the road near %s" % near if near else "the road"
+        elif base:
+            # A map of a town, or one that belongs to none (the farm of a quest).
+            key, town = "%s/%s" % (base, game_map.get("level", 1)), game_map.get("town") or ""
+            place = "%s (%s%s)" % (town or game_map.get("name") or "a place", base, ", level %s" % game_map["level"] if game_map.get("level", 1) != 1 else "")
         else:
             return
         player = obs["player"]
         self.pending = {"key": key, "place": place, "town": town, "foes": {}, "ac": player.get("ac", 0), "level": player.get("level", 1),
-                        "day": (obs.get("time") or {}).get("date", ""), "friends": sorted(critter["name"] for critter in combat.companions(obs, radius=99))}
+                        "day": (obs.get("time") or {}).get("date", ""), "friends": sorted(critter["name"] for critter in combat.companions(obs, radius=99)),
+                        "sides": None}
         self.fight_seen(obs)
 
     def fight_seen(self, obs):
         """Those who join a fight later belong to it as well."""
         if self.pending is None:
             return
-        for critter in obs.get("critters", []):
-            if critter.get("hostile") and not critter.get("dead") and critter.get("id") not in self.pending["foes"]:
+        hostile = [critter for critter in obs.get("critters", []) if critter.get("hostile") and not critter.get("dead")]
+        if self.pending["sides"] is None and hostile:
+            # The sides of those the fight began with. Whoever takes part
+            # later on another side - the police of a town shooting at the
+            # same thugs - did not beat the party, and counted with them a
+            # fight with four guards was kept as one against thirteen.
+            self.pending["sides"] = sorted(set(critter.get("team") for critter in hostile))
+        for critter in hostile:
+            if critter.get("id") not in self.pending["foes"] and critter.get("team") in (self.pending["sides"] or []):
                 self.pending["foes"][critter["id"]] = _trim(critter)
 
     def fight_over(self, obs, died, fled_on_odds):
@@ -138,6 +150,7 @@ class Strength:
             return None
         entry.update({"foes": list(entry["foes"].values()), "how": how})
         del entry["friends"]
+        del entry["sides"]
         old = self.book.get(entry["key"])
         if old is not None and sum(foe.get("hp", 0) for foe in old.get("foes", [])) > sum(foe["hp"] for foe in entry["foes"]):
             return None  # a bigger fight in the same place is already kept
@@ -334,13 +347,20 @@ class Strength:
             else:
                 lines.append("  Armour: %s lets through %d of 100 points of mixed fire - nothing in this game stops clearly more." % (name, now))
 
+        # The weapon is weighed against each place's own opponents: a burst
+        # of light rounds does for thugs in leather and nothing to a hide
+        # that stops five points of every round.
         best, stronger = self.stronger_weapons(player, cfg, against, state.get("traders"))
-        best_weapon = stronger[0] if stronger else None
+        arms = {}
+        for entry in relevant:
+            _carried, better = self.stronger_weapons(player, cfg, entry.get("foes"), state.get("traders"))
+            arms[entry["key"]] = better[0] if better else None
+            stronger += [weapon for weapon in better if weapon not in stronger]
         if best is not None:
             mine = "%s (%d-%d a %s%s)" % (best["name"], best["low"], best["high"], "round" if best["ranged"] else "blow", ", bursts of %d" % best["burst_rounds"] if best.get("burst_rounds") else "")
             if stronger:
                 lines.append("  Weapons: the best you carry is %s. Stronger for your skills%s: %s." % (
-                    mine, " against the hide of those below" if against else "",
+                    mine, " against the hide of some of those below" if against else "",
                     "; ".join("%s (%d-%d%s%s)" % (weapon["name"], weapon["low"], weapon["high"], ", bursts of %d" % weapon["burst"] if weapon.get("burst") else "",
                                                  (" - " + self._where(weapon, state.get("traders"))) if self._where(weapon, state.get("traders")) else "") for weapon in stronger[:4])))
             else:
@@ -365,6 +385,7 @@ class Strength:
                     dressed = self.dressed(scene, best_armour)
                     more = self.odds(dressed, entry, cfg, what_if=("armour", best_armour["pid"]))
                     said += "; in %s: win %d%%, death %d%%" % (best_armour["name"], round(more[0] * 100), round(more[1] * 100))
+                best_weapon = arms.get(entry["key"])
                 if best_weapon is not None:
                     armed = self.armed(dressed if dressed is not None else scene, best_weapon)
                     more = self.odds(armed, entry, cfg, what_if=("armour", best_armour["pid"] if best_armour else 0, "weapon", best_weapon["pid"]))
@@ -411,6 +432,12 @@ def way_in(state, cfg, town):
     kept = state.setdefault("strength", {})
     found = (kept.get("towns") or {}).get(town)
     if not found or found["death"] <= found["win"]:
+        return None
+    # A town where somebody trades with the party or has been good to it is
+    # no stronghold: one building of thugs in it does not close the town.
+    if any(trader.get("town") == town for trader in (state.get("traders") or {}).values()):
+        return None
+    if any(friend.get("town") == town and friend.get("kind") != "companion" for friend in (state.get("people") or {}).get("friends") or []):
         return None
     warned = kept.setdefault("warned", {})
     if state.get("step", 0) - warned.get(town, -999) <= int(options["warn_again_after"]):
