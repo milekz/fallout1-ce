@@ -53,6 +53,7 @@ def new_fight(goal=None):
     _fight["sidesteps"] = 0
     _fight["swaps"] = 0        # times the weapon was changed for a better one
     _fight["flee"] = False     # running for the way off the map
+    _fight["fled_on_odds"] = False  # the flight began because the odds were bad (not because a town turned on the character)
     _fight["good_turns"] = 0   # turns in a row with good odds while running
     _fight["odds_turn"] = None  # the turn in which the odds were last weighed
     _fight["odds_said"] = False
@@ -98,6 +99,16 @@ def fight_group(obs, firsts, cfg=None):
         if any(first.get("team") == critter.get("team") and hexes(critter["tile"], first["tile"]) <= far for first in firsts):
             others.append(critter)
     return firsts, others
+
+
+# Maps whose people are known enemies: they attacked on sight before and are
+# kept on the run's list (people.py). Kept current by the game loop.
+ENEMY_PLACES = set()
+
+
+def known_enemies_here(obs):
+    name = str((obs.get("map") or {}).get("file", ""))
+    return name.rsplit(".", 1)[0].upper() in ENEMY_PLACES
 
 
 def town_turned_on(obs, hostiles):
@@ -647,6 +658,13 @@ def play_turn(bridge, cfg, log):
             # caught the character at something) is not weighed at all: the
             # guards arrive, and they kill. Out, at once.
             townsfolk = town_turned_on(obs, hostiles)
+            if townsfolk and known_enemies_here(obs) and win >= float(cfg.get("flee_return_win", 0.7)) and win > death:
+                # A place of known enemies is no town that turns on the
+                # character: nobody there was at peace with it. A fight with
+                # them that is as good as won is fought like any other (the
+                # character ran from the sentries of the Military Base at
+                # win 96% while the Paladins beside it killed them).
+                townsfolk = False
             if townsfolk and not _fight.get("asked_for") and cfg.get("flee_from_towns", True) and not _fight["flee"]:
                 _fight["flee"] = True
                 _fight["no_return"] = True  # never turn back in this one
@@ -679,6 +697,7 @@ def play_turn(bridge, cfg, log):
                     log("    combat: the odds got better (win %d%%, death %d%%) - no more running" % (round(win * 100), round(death * 100)))
             elif death > win and death >= float(cfg.get("flee_death_chance", 0.5)):
                 _fight["flee"] = True
+                _fight["fled_on_odds"] = True
                 _fight["good_turns"] = 0
                 log("    combat: running for the way off the map (win %d%%, death %d%%)" % (round(win * 100), round(death * 100)))
                 done.append("the odds were bad (win %d%%, death %d%%): running for the way off the map" % (round(win * 100), round(death * 100)))

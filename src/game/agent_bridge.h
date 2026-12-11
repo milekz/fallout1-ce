@@ -131,6 +131,13 @@ typedef struct AgentWorldmapState {
     int viewport_x;
     int viewport_y;
     int terrain;
+    // The walk of the day: steps made since the world map was entered or
+    // since the last roll for an ambush, how many make a day (the roll is
+    // made when the count reaches it), and which table of encounters the
+    // place under the party draws from.
+    int day_steps;
+    int day_len;
+    int encounter_table;
 } AgentWorldmapState;
 
 enum {
@@ -142,6 +149,10 @@ enum {
 
 void agent_bridge_worldmap_publish(const AgentWorldmapState* state);
 bool agent_bridge_worldmap_take_request(int* type, int* x, int* y);
+
+// Whether the remote player does not want to be caught by the day's roll for
+// an ambush in country that draws from this table of encounters.
+bool agent_bridge_worldmap_shuns(int encounterTable);
 
 #define AGENT_TOWNMAP_MAX_ENTRANCES 8
 

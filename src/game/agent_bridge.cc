@@ -113,6 +113,7 @@ bool agent_bridge_hotkey(int scancode, bool down) { return false; }
 bool agent_bridge_click(int x, int y) { return false; }
 void agent_bridge_worldmap_publish(const AgentWorldmapState* state) { }
 bool agent_bridge_worldmap_take_request(int* type, int* x, int* y) { return false; }
+bool agent_bridge_worldmap_shuns(int encounterTable) { return false; }
 void agent_bridge_townmap_publish(const AgentTownmapState* state) { }
 void agent_bridge_choose_perk() { }
 
@@ -637,6 +638,11 @@ int g_worldmapRequestY = 0;
 
 // A walk on the world map that goes round the sea (see wm_next_leg): where
 // it is meant to end, and the corner the party is walking to now.
+// The tables of encounters the walk now going on is not to be caught by (a
+// bit for each, see agent_bridge_worldmap_shuns): set by the travel order,
+// kept while the party walks under it.
+unsigned int g_wmShun = 0;
+
 bool g_wmWayActive = false;
 int g_wmFinalX = 0;
 int g_wmFinalY = 0;
@@ -3337,6 +3343,18 @@ void write_worldmap(JsonWriter& w)
         w.kint("target_x", g_worldmap.target_x);
         w.kint("target_y", g_worldmap.target_y);
     }
+    // The walk of the day (the game rolls for an ambush when `day_steps`
+    // reaches `day_len`, and counts anew each time the world map is entered),
+    // the table of encounters the place draws from, and whether the party has
+    // halted one step short of a roll in country the travel order shuns: a
+    // camp (down to the terrain map and back) starts the day anew.
+    w.kint("day_steps", g_worldmap.day_steps);
+    w.kint("day_len", g_worldmap.day_len);
+    w.kint("encounter_table", g_worldmap.encounter_table);
+    if (!g_worldmap.moving && g_worldmap.town_here < 0 && g_worldmap.day_steps + 1 >= g_worldmap.day_len
+        && agent_bridge_worldmap_shuns(g_worldmap.encounter_table)) {
+        w.kbool("camp_due", true);
+    }
     if (g_wmWayActive) {
         // The target above is a corner of the way round the sea; this is
         // where the walk ends.
@@ -3478,6 +3496,10 @@ void build_observation(JsonWriter& w, const Request& request)
             int town = map_town(mapIndex);
             if (town >= 0 && town < TOWN_COUNT) {
                 w.kstr("town", kTownNames[town]);
+            } else if (num_game_global_vars > GVAR_WORLD_TERRAIN) {
+                // A place on the road: the table of encounters of the country
+                // it lies in (what met the party here was drawn from it).
+                w.kint("encounter_table", game_global_vars[GVAR_WORLD_TERRAIN]);
             }
         }
         w.kint("level", obj_dude->elevation + 1);
@@ -6364,6 +6386,24 @@ void handle_request(const Request& request)
         // Where the straight line there meets the sea the party walks round
         // it, corner by corner (the next corners are ordered as each is
         // reached: see agent_bridge_worldmap_publish).
+        // Country not to be caught in by the day's roll for an ambush: the
+        // tables of encounters given as "shun" (numbers, separated by commas).
+        g_wmShun = 0;
+        {
+            std::string list = request.str("shun", "");
+            size_t at = 0;
+            while (at < list.size()) {
+                size_t end = list.find(',', at);
+                if (end == std::string::npos) {
+                    end = list.size();
+                }
+                int table = atoi(list.substr(at, end - at).c_str());
+                if (end > at && table >= 0 && table < 32) {
+                    g_wmShun |= 1u << table;
+                }
+                at = end + 1;
+            }
+        }
         int legX = x;
         int legY = y;
         g_wmWayActive = false;
@@ -7123,6 +7163,11 @@ void agent_bridge_worldmap_publish(const AgentWorldmapState* state)
             g_wmWayActive = false;
         }
     }
+}
+
+bool agent_bridge_worldmap_shuns(int encounterTable)
+{
+    return !g_human && encounterTable >= 0 && encounterTable < 32 && (g_wmShun & (1u << encounterTable)) != 0;
 }
 
 bool agent_bridge_worldmap_take_request(int* type, int* x, int* y)

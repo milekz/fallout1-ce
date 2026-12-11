@@ -1167,6 +1167,9 @@ int world_map(WorldMapContext ctx)
                 agentState.viewport_x = viewport_x;
                 agentState.viewport_y = viewport_y;
                 agentState.terrain = WorldTerraTable[world_ypos / 50][world_xpos / 50];
+                agentState.day_steps = wmap_mile;
+                agentState.day_len = wmap_day;
+                agentState.encounter_table = WorldEcounTable[world_ypos / 50][world_xpos / 50];
                 agent_bridge_worldmap_publish(&agentState);
             }
 
@@ -1613,7 +1616,16 @@ int world_map(WorldMapContext ctx)
                         UpdVisualArea();
                     }
 
-                    if (++wmap_mile >= wmap_day) {
+                    // CE (agent): the roll for an ambush is made when a full
+                    // day of walking is done, with the table of the place the
+                    // party stands on then. Where the remote player does not
+                    // want to be caught, the party halts one step short of
+                    // it; the count starts anew when the world map is entered
+                    // again (see the top of this function).
+                    if (wmap_mile + 1 >= wmap_day && agent_bridge_enabled() && InCity(world_xpos, world_ypos) == -1
+                        && agent_bridge_worldmap_shuns(WorldEcounTable[world_ypos / 50][world_xpos / 50])) {
+                        is_moving = 0;
+                    } else if (++wmap_mile >= wmap_day) {
                         wmap_mile = 0;
                         partyMemberRestingHeal(24);
 

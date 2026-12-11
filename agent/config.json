@@ -185,6 +185,11 @@
     "enemies_shown": 10,
     "comment": "Two lists kept for the whole game and shown to both models as PEOPLE. ENEMIES: people of a place who attacked the character or a companion and were left alive (the character died, ran, or left the map); they attack on sight ever after, so the way to their map is refused once (the same order within warn_again_after decisions goes through) and they are struck off only when none of them is alive. FRIENDS: the companions, and whoever a conversation brought a task, a reward, experience, a gift or healing from. Loading an older save takes back what happened after it, except enemies who attacked unprovoked within on_sight_within decisions of the character's arrival on their map (they attack on sight in any case) and enemies who turn up again after having been taken back. Neither holds for a fight that starts within after_talk_within decisions of a conversation with the attacker: the talk made it, so he and those at his side are taken back with the save every time."
   },
+  "marches": {
+    "enabled": true,
+    "camps_per_order": 8,
+    "comment": "Short marches. The game rolls for an ambush on the world map when a full day of unbroken walking is done, and counts the day anew each time the world map is entered. Once an ambush on the road is lost (a death, or a flight on bad odds), code walks the country it was drawn from in short marches: the bridge halts the party one step short of the day's roll there, code steps down onto the ground and back (a camp), and the walk goes on. camps_per_order: camps made within one travel_to before the pilot is asked again."
+  },
   "road": {
     "enabled": true,
     "min_stimpaks": 2,

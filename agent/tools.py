@@ -3,6 +3,7 @@
 import time
 
 import combat
+import marches
 import medic
 import render
 
@@ -461,9 +462,13 @@ def execute(name, args, ctx):
             return Outcome(False, "NOT STARTED - not fit for the road: %s. Random encounters cannot be refused, and this is how characters die. "
                                   "Go back into the town (enter_location) and fix it: sell loot, buy stimpaks and ammunition, rest. "
                                   "If it cannot be fixed, call travel_to again to go anyway." % "; ".join(problems))
-        if town is not None:
-            return call("travel", town=town["index"], max_ms=int(cfg.get("travel_leg_ms", 20000)))
-        return call("travel", x=need_int("x"), y=need_int("y"), max_ms=int(cfg.get("travel_leg_ms", 20000)))
+        # Country where an ambush on the road was lost is walked in short
+        # marches, with a camp before each full day of walking is done (see
+        # marches.py): the game rolls for an ambush only then.
+        order = {"max_ms": int(cfg.get("travel_leg_ms", 20000))}
+        order.update({"town": town["index"]} if town is not None else {"x": need_int("x"), "y": need_int("y")})
+        answer, _camps, note = marches.walk(bridge, order, state, cfg)
+        return Outcome(bool(answer.get("ok")), _answer_text(answer) + (" (%s)" % note if note else ""))
 
     if name == "enter_location":
         return call("enter")

@@ -27,6 +27,7 @@ import bridge as bridge_module  # noqa: E402
 import combat  # noqa: E402
 import habits  # noqa: E402
 import llm  # noqa: E402
+import marches  # noqa: E402
 import medic  # noqa: E402
 import memory  # noqa: E402
 import people as people_module  # noqa: E402
@@ -68,7 +69,7 @@ How the game is run for you:
 - Getting stronger: experience comes from quests and from fights that cost nothing, and a weak character dies on the road. EASY FIGHTS HERE lists opponents on this map that the safety check rates as all but riskless, with the experience they give: take every one of them with request_fight before leaving the map (code fights weak enemies hand to hand to save ammunition, and searches the bodies). An older lesson that says to avoid such creatures was written without these numbers: the list wins. Never start a fight the check doubts just for the experience. In a town the route has brought you to, take every quest you can find and finish each one that is possible at your level before moving on; ask people for work and follow their leads. Explore the town fully: every map of it, every area, every person with a name, every container that is not somebody's shop stock (TOWN CHECKLIST shows what is left). Leave something undone only when it is too dangerous for now or truly out of reach, and put it in notes to come back to. All of this is paid in game time, and the main task has the first call on it: work in the town you are in costs hours, a walk to another town for side work costs days. Do it while TIME in ROUTE shows days to spare, and never walk to another town for work that is not worth the days of the walk.
 - Loot: what belongs to nobody is yours, and everything has a use or a price. THINGS TO TAKE HERE lists what this map still holds: containers with something inside, things lying on the ground, bodies not searched. Take all of it before leaving the map, in caves and ruins as much as in towns: search for containers and bodies, pick_up for things on the ground. Locks are picked only where nobody lives (a cave, a ruin, an abandoned vault): in a town a locked door or box belongs to somebody, picking it is a crime, and the guards who answer it kill in one shot. Code refuses a lockpick with townspeople near and leaves locked things in towns off the list. A container marked WATCHED is somebody's and its owner is looking: some owners attack at the first touch with no warning, so code refuses it and it is not on the list - never ask for it. If anybody tells the character to keep its hands off something, that thing is never touched again. Keep weapons, ammunition, stimpaks, armor, books, tools and anything a quest may want; sell the rest to a trader. A container in somebody's home or shop may have an owner. The sign: a search takes nothing although things are inside, or somebody says to leave their things alone. Such a container is never touched again, whatever it holds and whether or not the place is a shop: a second try makes the owner attack, and the whole town with them. Code drops it from the list and refuses further tries. Mind the weight carried.
 - Traders: what each trader had when last looked at is kept under TRADERS SEEN. A trader's stock does not change from one visit to the next on the same day, so never go back to one who did not have what is wanted, and never open the trade screen just to look again. When nobody in a town sells something (ammunition, a weapon, armor), stop looking for it there: write it in notes, get on with quests and the rest of the town, and buy it in the next town.
-- The road: random encounters cannot be refused and the safety check does not apply to them. NOT FIT FOR THE ROAD lists what is missing (stimpaks, ammunition, health); fix it in town before travelling. travel_to refuses once when the character is not fit; asking again accepts the risk. In a fight that is going badly code runs for the nearest way off the map on its own.
+- The road: random encounters cannot be refused and the safety check does not apply to them. NOT FIT FOR THE ROAD lists what is missing (stimpaks, ammunition, health); fix it in town before travelling. travel_to refuses once when the character is not fit; asking again accepts the risk. In a fight that is going badly code runs for the nearest way off the map on its own. Country where an ambush on the road was lost (a death, or a flight on bad odds) is walked in short marches from then on, with a camp before each full day of walking is done: the game rolls for an ambush only once a full day of unbroken walking is done, so nobody is met there. travel_to does it by itself and ROAD says where; it costs no game time, and it is no reason to seek out what the party cannot beat.
 - Game time matters: healing and travel cost hours and days, and the water deadline is counted in days.
 - ROUTE is the team's course. Code keeps it between your answers, because you remember nothing between them: the main task and the town where it is done, the next stop (a town) and what it is for. Your plan is written anew every time you are asked; the route is not. In "route" you repeat it as it stands, or change it by these rules:
   * "to" is the town to travel to next. travel_to goes there and nowhere else. While there is still business in the town you are in, "to" simply stays what it is.
@@ -79,7 +80,7 @@ How the game is run for you:
   * Putting the main task off until the character is "stronger" has no end by itself. When you do it, say in "for" exactly what is to be got (a level, an item, a companion, so many stimpaks) and where, so that it can be seen when it has been got; then go back.
   * STOPS SO FAR lists where the team has been, what it came for and what it brought. Walking between the same towns while the main task stands still is how this game is lost: when the list shows that, go for the main task.
 - Some towns do not allow drawn weapons: have the pilot holster the weapon before entering or talking to guards.
-- In conversations you see what each option requires and, when known, what it does. Their reaction to the last line and every effect (XP, items, flags) is reported after each choice.
+- In conversations you see what each option requires and, when known, what it does. Their reaction to the last line and every effect (XP, items, flags) is reported after each choice. A note "further on this may come" names what the conversation can come to a few lines after that option - a task given (a variable of the game set), an item handed over, experience - and the lines that lead there: follow them before taking leave. A person's first offer is often made once: with "Thanks, bye" one game walked past a task whose reward was the best armor of the game.
 - A conversation moves only through YOUR OPTIONS: there is no other way to end it or to walk out of it. Advice for a conversation names one listed option by its number and its words; never advise "end the talk" when no option ends it.
 - Many lines are DECIDED BY A HIDDEN ROLL of a skill or a stat: the note on the option gives your chance and what follows when the roll passes and when it fails, and the roll made is reported after the line. Such a line is a gamble with the same chance every time it is said: that it passed or failed before says nothing about the next time, so a failure is no reason to drop the line and a pass is no promise. Before taking one, weigh the chance against what a failure costs (a fight that cannot be won is a death): take the line with the best chance, follow a failed one with the next best, and when the price of failing is death look first for a way that needs no roll (another way around the person, coming back stronger).
 - A talk that ends with a threat or in anger is followed by an attack within moments, and a person who let you pass may think again (the note says when a timer of theirs starts): after such a talk the first thing is to get out of that person's sight, by the shortest way towards where you are going. Nothing else first: no loot, no second talk.
@@ -108,7 +109,7 @@ Rules:
 - ROUTE names the next stop of the journey. It is the strategist's: travel_to goes to that town and to no other. If the route looks wrong to you, call ask_strategist instead of trying another town.
 - On the road, people who do not attack (a travelling merchant and guards, a caravan, a patrol, a scout) are listed as PEOPLE MET ON THE ROAD. Talk to each kind once before leaving the map: they may have news, work or company for the road. Anybody marked TRADES can be traded with from the conversation, wherever met.
 - Act on the LESSONS listed in the state: they are conclusions from earlier fights and games.
-- In a conversation only the listed options exist, and say(option) says the words written under that number. Read them before choosing: pick the option the strategist named by its words. When the advice asks for something no option offers (such as ending the talk where no option ends it), or the number it gives carries other words than it quotes, never say a line that admits, insults or threatens by accident: pick the option whose words and note do the least harm.
+- In a conversation only the listed options exist, and say(option) says the words written under that number. Read them before choosing: pick the option the strategist named by its words. An option whose note says "further on this may come" leads, a few lines on, to a task, an item or experience: when the strategist has named no option, take such a line before any line that takes leave. When the advice asks for something no option offers (such as ending the talk where no option ends it), or the number it gives carries other words than it quotes, never say a line that admits, insults or threatens by accident: pick the option whose words and note do the least harm.
 - PEOPLE lists ENEMIES (they attack on sight: keep out of their map, and when you find yourself on it leave at once) and FRIENDS (never attack or rob them).
 - At the start of a new game you may take a ready-made character or build your own with create_character; follow the strategist's advice on which.
 - Before the tool call write one short sentence in LANGUAGE saying what you do and why."""
@@ -635,6 +636,9 @@ class Run:
         who = self.people.text(obs)
         if who:
             parts.append(who)
+        road = marches.text(self.state, self.cfg)
+        if road:
+            parts.append(road)
 
         names = [critter["name"] for critter in obs.get("critters", []) if not critter.get("dead")]
         known = self.bestiary.render(names)
@@ -2055,8 +2059,10 @@ class Run:
         self.spend_skill_points(obs)
 
         fighting = bool(obs.get("in_game") and obs["combat"].get("active"))
+        combat.ENEMY_PLACES = set(entry.get("map") for entry in self.people.enemies if entry.get("sticky") and entry.get("map"))
         if fighting and not self.was_fighting:
             combat.new_fight(self.walk_goal_now())
+            marches.fight_started(self.state, obs)
             names = self.fight_started(obs)
             self.bestiary.record_fight(names)
             self.log("COMBAT: starts (%s)" % (", ".join(sorted(set(names))) or "?"), "red")
@@ -2066,6 +2072,12 @@ class Run:
             self.log("COMBAT: over, HP %d/%d" % (obs["player"]["hp"], obs["player"]["max_hp"]) if obs.get("in_game") else "COMBAT: over", "red")
             # Those who attacked and were left alive behind are enemies now.
             self.people.fight_over(obs, died=not obs.get("in_game"), fled=bool(combat._fight.get("flee")), asked=bool(combat._fight.get("asked_for")))
+            # An ambush on the road that was lost: its country is walked in
+            # short marches from now on.
+            shunned = marches.fight_over(self.state, self.cfg, died=not obs.get("in_game"), fled_on_odds=bool(combat._fight.get("fled_on_odds")))
+            if shunned:
+                self.log("ROAD: " + shunned, "yellow")
+                self.journal.record({"type": "marches", "step": self.state["step"], "shun": self.state["marches"]["shun"][-1]})
             # The strategist is asked only about fights that cost something.
             if self.fight_ended(obs, effects):
                 self.need_strategy = "combat is over: draw conclusions"

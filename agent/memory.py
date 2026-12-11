@@ -393,14 +393,63 @@ class Knowledge:
         entry = self.dialogs.get(base, {}).get(proc.lower())
         if not entry:
             return None
+        ahead = self.further_on(base, proc.lower())
         if entry.get("roll"):
-            return roll_text(entry["roll"], player)
+            return roll_text(entry["roll"], player) + ("; " + ahead if ahead else "")
         parts = []
         if entry.get("effects"):
             parts.append("may: " + ", ".join(entry["effects"][:6]))
         if entry.get("says"):
             parts.append(answer_text(entry))
+        if ahead:
+            parts.append(ahead)
         return "; ".join(parts) or None
+
+    # What is worth knowing of a line that lies further on in a conversation.
+    AHEAD = ("sets ", "an item changes hands (given)", "gives XP", "takes radiation off you")
+
+    def further_on(self, base, proc, depth=4, shown=2):
+        """What the conversation can come to a few lines after this one: a
+        task given (a variable of the game set), an item handed over,
+        experience. The option notes look one line ahead; a task that takes
+        three more lines to reach was passed by with "Thanks a lot, bye."
+        Returns one piece of text, or None. A line shows in the game only
+        when its conditions hold, so this is what may come, not what will."""
+        nodes = self.dialogs.get(base, {})
+        start = nodes.get(proc)
+        if not start:
+            return None
+        known = set(start.get("effects") or [])
+        seen = {proc}
+        frontier = [(proc, [])]
+        found = []
+        for _ in range(depth):
+            following = []
+            for name, path in frontier:
+                for option in (nodes.get(name) or {}).get("options", []):
+                    target = (option.get("leads_to") or "").lower()
+                    if not target or target in seen or target not in nodes:
+                        continue
+                    seen.add(target)
+                    said = path + [option.get("text") or "..."]
+                    gains = [effect for effect in nodes[target].get("effects") or []
+                             if effect.startswith(self.AHEAD) and effect not in known]
+                    if gains:
+                        known.update(gains)
+                        found.append((said, gains))
+                    following.append((target, said))
+            frontier = following
+            if len(found) >= shown or not frontier:
+                break
+        if not found:
+            return None
+        texts = []
+        for said, gains in found[:shown]:
+            text = "%s, after %s" % (", ".join(gains[:3]), " > ".join("'%s'" % line[:60] for line in said))
+            if texts and len("; ".join(texts + [text])) > 300:
+                break
+            texts.append(text)
+        return "further on this may come: " + "; ".join(texts)
 
 
 def static_roll(notes):
