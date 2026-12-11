@@ -45,6 +45,7 @@
 #include "game/anim.h"
 #include "game/art.h"
 #include "game/combat.h"
+#include "game/combatai.h"
 #include "game/endgame.h"
 #include "game/critter.h"
 #include "game/display.h"
@@ -52,6 +53,7 @@
 #include "game/elevator.h"
 #include "game/game.h"
 #include "game/game_vars.h"
+#include "game/gconfig.h"
 #include "game/gdialog.h"
 #include "game/gmouse.h"
 #include "game/intface.h"
@@ -1589,6 +1591,32 @@ bool entry_closer(const WorldEntry& a, const WorldEntry& b)
     return a.dist < b.dist;
 }
 
+// The kinds of damage, in the game's order.
+const char* const kDamageKinds[DAMAGE_TYPE_COUNT] = { "normal", "laser", "fire", "plasma", "electrical", "emp", "explosion" };
+
+// What a critter's armour and hide take off a hit, for every kind of damage:
+// first so many points (dt), then so many percent of the rest (dr). A fight
+// weighed without it gives a man in the best armour of the game the same
+// chances as a naked one.
+void write_soak(JsonWriter& w, Object* critter)
+{
+    w.key("soak");
+    w.beginObject();
+    w.key("dt");
+    w.beginArray();
+    for (int kind = 0; kind < DAMAGE_TYPE_COUNT; kind++) {
+        w.vint(stat_level(critter, STAT_DAMAGE_THRESHOLD + kind));
+    }
+    w.endArray();
+    w.key("dr");
+    w.beginArray();
+    for (int kind = 0; kind < DAMAGE_TYPE_COUNT; kind++) {
+        w.vint(stat_level(critter, STAT_DAMAGE_RESISTANCE + kind));
+    }
+    w.endArray();
+    w.endObject();
+}
+
 int critter_hit_mode(Object* critter)
 {
     Object* weapon = inven_right_hand(critter);
@@ -1630,6 +1658,9 @@ void write_weapon(JsonWriter& w, Object* item)
         }
     }
     w.kint("min_st", data.minStrength);
+    if (data.damageType >= 0 && data.damageType < DAMAGE_TYPE_COUNT) {
+        w.kstr("dmg_kind", kDamageKinds[data.damageType]);
+    }
     w.kbool("two_handed", item_w_is_2handed(item) != 0);
     // An explosion hurts everybody near where it lands, the one who caused
     // it included: 2 hexes around for what is thrown (grenades), 3 for the
@@ -1695,6 +1726,18 @@ void write_item(JsonWriter& w, Object* item, int quantity)
         w.kint("ac", item_ar_ac(item));
         w.kint("dr", item_ar_dr(item, DAMAGE_TYPE_NORMAL));
         w.kint("dt", item_ar_dt(item, DAMAGE_TYPE_NORMAL));
+        w.key("dt_all");
+        w.beginArray();
+        for (int kind = 0; kind < DAMAGE_TYPE_COUNT; kind++) {
+            w.vint(item_ar_dt(item, kind));
+        }
+        w.endArray();
+        w.key("dr_all");
+        w.beginArray();
+        for (int kind = 0; kind < DAMAGE_TYPE_COUNT; kind++) {
+            w.vint(item_ar_dr(item, kind));
+        }
+        w.endArray();
     }
     w.endObject();
 }
@@ -2158,8 +2201,15 @@ void write_player(JsonWriter& w, bool full)
             }
             w.kint("dmg_min", minDamage);
             w.kint("dmg_max", maxDamage);
+            int damageKind = weapon != NULL ? item_w_damage_type(weapon) : DAMAGE_TYPE_NORMAL;
+            if (damageKind >= 0 && damageKind < DAMAGE_TYPE_COUNT) {
+                w.kstr("dmg_kind", kDamageKinds[damageKind]);
+            }
             w.endObject();
         }
+        write_soak(w, dude);
+        // Added to every round of a ranged weapon that lands (a perk).
+        w.kint("ranged_bonus", 2 * perk_level(PERK_BONUS_RANGED_DAMAGE));
 
         write_attack_modes(w);
         w.kint("critical_chance", stat_level(dude, STAT_CRITICAL_CHANCE));
@@ -2381,22 +2431,86 @@ void write_combat_numbers(JsonWriter& w, Object* critter)
     w.kint("ac", stat_level(critter, STAT_ARMOR_CLASS));
     w.kint("ap_max", stat_level(critter, STAT_MAXIMUM_ACTION_POINTS));
 
-    // What it can do to the player.
+    // What it can do to the player. Many carry their weapon in the bag and
+    // draw it in their first turn (ai_switch_weapons): a patrol of super
+    // mutants met on the road stands there with empty hands, and judged by
+    // its fists it is no danger at all. So a critter with nothing in hand is
+    // judged by the weapon the game's own choice would have it draw.
     int enemyMode = critter_hit_mode(critter);
     Object* weapon = item_hit_with(critter, enemyMode);
+    bool carried = false;
+    if (weapon == NULL && !critter_is_dead(critter)) {
+        Object* best = ai_search_inven(critter, 0);
+        if (best != NULL) {
+            weapon = best;
+            carried = true;
+        }
+    }
     int minDamage = 1;
     int maxDamage = 1 + stat_level(critter, STAT_MELEE_DAMAGE);
     if (weapon != NULL) {
         item_w_damage_min_max(weapon, &minDamage, &maxDamage);
         w.kstr("weapon", object_name(weapon));
+        if (carried) {
+            w.kbool("weapon_in_bag", true);
+        }
     }
+    write_soak(w, critter);
     w.key("threat");
     w.beginObject();
-    w.kint("to_hit_you", determine_to_hit_no_range(critter, dude, HIT_LOCATION_UNCALLED, enemyMode));
+    int toHitYou = determine_to_hit_no_range(critter, dude, HIT_LOCATION_UNCALLED, enemyMode);
+    int reach = item_w_range(critter, enemyMode);
+    int attackCost = item_w_mp_cost(critter, enemyMode, false);
+    if (carried) {
+        // As it will be once drawn: the skill of that weapon in place of the
+        // skill of its fists, the weapon's own reach and cost.
+        Proto* weaponProto;
+        if (proto_ptr(weapon->pid, &weaponProto) != -1) {
+            toHitYou += skill_level(critter, item_w_skill(weapon, HIT_MODE_RIGHT_WEAPON_PRIMARY)) - skill_level(critter, SKILL_UNARMED);
+            if (toHitYou > 95) toHitYou = 95;
+            if (toHitYou < 0) toHitYou = 0;
+            reach = weaponProto->item.data.weapon.maxRange1;
+            attackCost = item_w_primary_mp_cost(weapon);
+        }
+    }
+    w.kint("to_hit_you", toHitYou);
     w.kint("dmg_min", minDamage);
     w.kint("dmg_max", maxDamage);
-    w.kint("range", item_w_range(critter, enemyMode));
-    w.kint("ap_cost", item_w_mp_cost(critter, enemyMode, false));
+    w.kint("range", reach);
+    w.kint("ap_cost", attackCost);
+    // The kind of damage: armour stops each kind differently (see "soak").
+    int damageKind = weapon != NULL ? item_w_damage_type(weapon) : DAMAGE_TYPE_NORMAL;
+    if (damageKind >= 0 && damageKind < DAMAGE_TYPE_COUNT) {
+        w.kstr("kind", kDamageKinds[damageKind]);
+    }
+    // A weapon that fires bursts: every round that lands is stopped by the
+    // armour on its own (see compute_damage), so a minigun is nothing to
+    // heavy armour and death to a bare skin. "burst" is the weapon's first
+    // way of firing (the only one a minigun or a flamer has), "burst2" its
+    // second, used some of the time.
+    if (weapon != NULL) {
+        for (int which = 0; which < 2; which++) {
+            int mode = enemyMode == HIT_MODE_LEFT_WEAPON_PRIMARY
+                ? (which == 0 ? HIT_MODE_LEFT_WEAPON_PRIMARY : HIT_MODE_LEFT_WEAPON_SECONDARY)
+                : (which == 0 ? HIT_MODE_RIGHT_WEAPON_PRIMARY : HIT_MODE_RIGHT_WEAPON_SECONDARY);
+            int anim = item_w_anim_weap(weapon, mode);
+            if ((anim == ANIM_FIRE_BURST || anim == ANIM_FIRE_CONTINUOUS) && item_w_rounds(weapon) > 0) {
+                w.kint(which == 0 ? "burst" : "burst2", item_w_rounds(weapon));
+            }
+        }
+    }
+    // Its chance of a critical hit, before what the roll adds (a tenth of
+    // the margin the hit was made by): on the character a critical does
+    // half as much again or twice the damage, and more often than not goes
+    // past the armour altogether - the one way a minigun kills a man in
+    // powered armour, and how one burst took 218 points off a companion.
+    w.kint("crit", stat_level(critter, STAT_CRITICAL_CHANCE));
+    // Enemies hit harder or softer by the difficulty chosen in the settings.
+    {
+        int difficulty = COMBAT_DIFFICULTY_NORMAL;
+        config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_COMBAT_DIFFICULTY_KEY, &difficulty);
+        w.kint("percent", difficulty == COMBAT_DIFFICULTY_EASY ? 75 : difficulty == COMBAT_DIFFICULTY_HARD ? 125 : 100);
+    }
     w.endObject();
 }
 

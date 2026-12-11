@@ -190,6 +190,14 @@
     "camps_per_order": 8,
     "comment": "Short marches. The game rolls for an ambush on the world map when a full day of unbroken walking is done, and counts the day anew each time the world map is entered. Once an ambush on the road is lost (a death, or a flight on bad odds), code walks the country it was drawn from in short marches: the bridge halts the party one step short of the day's roll there, code steps down onto the ground and back (a camp), and the walk goes on. camps_per_order: camps made within one travel_to before the pilot is asked again."
   },
+  "strength": {
+    "enabled": true,
+    "show": 4,
+    "trials": 150,
+    "skill_floor": 75,
+    "warn_again_after": 12,
+    "comment": "STRENGTH: what the party is, against the best the game holds and against what has beaten it. Armour and weapons come from the game's item files (knowledge/catalog.json, written by knowledge_build.py): the armours that would stop clearly more than the one worn, the weapons the character's skills (from skill_floor percent) could use that would do clearly more than anything carried, with the people in whose conversations a thing is handed over and the traders seen selling it. Fights that were lost (a death, a companion killed, a flight on bad odds) are kept between games with their opponents (knowledge/garrisons.json); the safety check is run again against them (trials fights each) with the party as it stands, rested, and as it would stand in the best armour and with the strongest weapon. show: places shown, those on the route first. A walk to a town where the party was beaten is refused once while the check gives death better odds than victory (the same order within warn_again_after decisions goes through)."
+  },
   "road": {
     "enabled": true,
     "min_stimpaks": 2,

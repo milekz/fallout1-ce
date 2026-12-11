@@ -8,7 +8,9 @@
 It starts the game in agent mode, reads every dialog script (.int) and its
 texts (.msg) through the game's file system, and writes
 agent/knowledge/dialogs.json: for each dialog option, what it requires and
-what the script behind it may do. Then it loads every map and writes
+what the script behind it may do; and agent/knowledge/catalog.json: the
+armour and the weapons of the game from its item files, with the people in
+whose conversations each is handed over. Then it loads every map and writes
 agent/knowledge/maps.json: where the exits lead, who lives there.
 
 The game it starts works in a throwaway folder of its own, with its own copy
@@ -249,8 +251,20 @@ class Script:
         elif name == "set_global_var":
             if number(args[0]) is not None:
                 add(("gvar", args[0], number(args[1])))
+        elif name == "create_object_sid":
+            # An item made by the script (items are the kind of thing whose
+            # number has nothing in its top byte): what is handed over next.
+            pid = number(args[0])
+            if pid is not None and 0 < pid < 0x01000000:
+                info.setdefault("made", []).append(pid)
+            return None
         elif name in ("add_obj_to_inven", "add_mult_objs_to_inven"):
-            add("an item changes hands (given)")
+            made = info.get("made") or []
+            if made:
+                add(("given", tuple(made)))
+                info["made"] = []
+            else:
+                add("an item changes hands (given)")
         elif name in ("rm_obj_from_inven", "rm_mult_objs_from_inven"):
             add("an item changes hands (taken)")
         elif name == "item_caps_adjust":
@@ -357,6 +371,8 @@ def effect_text(effect, gvars):
         return effect
     if effect[0] == "item":
         return "depends on whether you carry: %s" % item_name(effect[1])
+    if effect[0] == "given":
+        return "an item changes hands (given: %s)" % ", ".join(item_name(pid) for pid in effect[1])
     return "sets %s%s" % (gvars.get(effect[1], "flag %d" % effect[1]), " = %d" % effect[2] if effect[2] is not None else "")
 
 
@@ -458,6 +474,7 @@ def build(bridge, out_path):
         ITEM_NAMES.update((number // 100, text) for number, text in parse_messages(base64.b64decode(items["base64"])).items() if number % 100 == 0 and text)
     result = {}
     options = 0
+    GIVEN.clear()
     for name in sorted(files):
         answer = bridge.call("read_file", path="scripts\\" + name)
         if not answer.get("ok"):
@@ -479,6 +496,11 @@ def build(bridge, out_path):
 
         procs = {}
         for proc, info in zip(script.procs, infos):
+            if proc["name"].lower() not in OWN_BUSINESS:
+                for effect in info["effects"]:
+                    if isinstance(effect, tuple) and effect[0] == "given":
+                        for pid in effect[1]:
+                            GIVEN.setdefault(pid, set()).add(base)
             effects, reply = describe(script, infos, proc["index"], messages, gvars)
             entry = {}
             if effects:
@@ -512,6 +534,77 @@ def build(bridge, out_path):
     with open(out_path, "w") as stream:
         json.dump(result, stream, indent=0, sort_keys=True)
     return len(result), options
+
+
+# Procedures the game runs by itself (a person arming itself when its map is
+# entered, a trader filling its shelves): what they make is not handed to
+# the character in a conversation.
+OWN_BUSINESS = ("start", "map_enter_p_proc", "map_update_p_proc", "map_exit_p_proc", "critter_p_proc", "destroy_p_proc",
+                "damage_p_proc", "combat_p_proc", "timed_event_p_proc", "pickup_p_proc", "look_at_p_proc", "description_p_proc")
+# Item number -> the dialog scripts in whose conversations it is made and
+# handed over; filled by `build`.
+GIVEN = {}
+
+DAMAGE_KINDS = ("normal", "laser", "fire", "plasma", "electrical", "emp", "explosion")
+# The ways an item can be used to attack (the low four bits of a weapon's
+# extended flags are its first way, the next four its second) and the skill
+# each goes by; see item_w_skill in the engine.
+ATTACK_SKILLS = (None, "unarmed", "unarmed", "melee_weapons", "melee_weapons", "throwing", "small_guns", "small_guns", "small_guns")
+BURST_WAYS = (7, 8)
+
+
+def catalog(bridge, out_path):
+    """The armour and the weapons of the game, read from its item files
+    (proto\\items): what each armour stops of every kind of damage, what each
+    weapon does and which skill it goes by, and in whose conversations the
+    thing is handed over. This is what "the best the game holds" is measured
+    by. Run after `build` (the names of the items and GIVEN come from it)."""
+    listing = bridge.call("read_file", path="proto\\items\\items.lst")
+    if not listing.get("ok"):
+        raise SystemExit("cannot read the list of the game's items")
+    armour, weapons = [], []
+    for line in base64.b64decode(listing["base64"]).decode("latin-1").splitlines():
+        file_name = line.strip()
+        if not file_name:
+            continue
+        answer = bridge.call("read_file", path="proto\\items\\" + file_name)
+        raw = base64.b64decode(answer["base64"]) if answer.get("ok") else b""
+        if len(raw) < 57:
+            continue
+        # See proto_read_protoSubNode: fourteen numbers and one byte, then what belongs to the kind of item.
+        pid, message, _fid, _light, _glow, _flags, extended, _sid, kind, _material, _size, weight, cost, _picture = struct.unpack(">14i", raw[:56])
+        body = raw[57:]
+        name = ITEM_NAMES.get(message // 100)
+        if not name or extended & 0x08000000:  # nameless, or the teeth and claws of a creature
+            continue
+        entry = {"pid": pid, "name": name, "weight": weight, "cost": cost}
+        if GIVEN.get(pid):
+            entry["given_by"] = sorted(GIVEN[pid])
+        if kind == 0 and len(body) >= 60:
+            numbers = struct.unpack(">15i", body[:60])
+            entry.update({"ac": numbers[0], "dr": list(numbers[1:8]), "dt": list(numbers[8:15])})
+            armour.append(entry)
+        elif kind == 3 and len(body) >= 64:
+            (_anim, low, high, damage, reach, reach2, _projectile, strength, cost1, cost2, _fumble, _perk, rounds, caliber, _ammo, capacity) = struct.unpack(">16i", body[:64])
+            first, second = extended & 0xF, (extended >> 4) & 0xF
+            skill = ATTACK_SKILLS[first] if first < len(ATTACK_SKILLS) else None
+            if skill == "small_guns":
+                if damage in (1, 3, 4):
+                    skill = "energy_weapons"
+                elif extended & 0x100:
+                    skill = "big_guns"
+            if skill is None or high <= 0:
+                continue
+            entry.update({"low": low, "high": high, "kind": DAMAGE_KINDS[damage] if 0 <= damage < len(DAMAGE_KINDS) else "normal",
+                          "range": reach, "ap": cost1, "skill": skill, "min_st": strength, "two_handed": bool(extended & 0x200)})
+            if first in BURST_WAYS or second in BURST_WAYS:
+                entry.update({"burst": rounds, "burst_ap": cost1 if first in BURST_WAYS else cost2, "burst_only": first in BURST_WAYS})
+            if capacity > 0:
+                entry.update({"capacity": capacity, "caliber": caliber})
+            weapons.append(entry)
+    with open(out_path, "w") as stream:
+        json.dump({"armor": armour, "weapons": weapons}, stream, indent=0, sort_keys=True)
+    return len(armour), len(weapons)
 
 
 def survey_maps(bridge, out_path):
@@ -591,9 +684,9 @@ def check_private(bridge):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Builds agent/knowledge/dialogs.json and maps.json from the game's own files.")
+    parser = argparse.ArgumentParser(description="Builds agent/knowledge/dialogs.json, catalog.json and maps.json from the game's own files.")
     parser.add_argument("--maps-only", action="store_true", help="rebuild only the atlas of maps (maps.json)")
-    parser.add_argument("--dialogs-only", action="store_true", help="rebuild only the dialogs (dialogs.json): no map is loaded")
+    parser.add_argument("--dialogs-only", action="store_true", help="rebuild only the dialogs and the catalogue of armour and weapons (dialogs.json, catalog.json): no map is loaded")
     parser.add_argument("--port", type=int, default=bridge_module.DEFAULT_PORT + 1, help="port for the game started by this script")
     parser.add_argument("--check-only", action="store_true", help="only check that the game can be started in a throwaway folder, then stop")
     args = parser.parse_args()
@@ -616,6 +709,10 @@ def main():
             scripts, options = build(bridge, out_path + ".new")
             os.replace(out_path + ".new", out_path)
             print("%d dialog scripts, %d options -> %s" % (scripts, options, out_path))
+            out_path = os.path.join(knowledge_dir, "catalog.json")
+            armour, weapons = catalog(bridge, out_path + ".new")
+            os.replace(out_path + ".new", out_path)
+            print("%d kinds of armour, %d weapons -> %s" % (armour, weapons, out_path))
         if not args.dialogs_only:
             out_path = os.path.join(knowledge_dir, "maps.json")
             maps = survey_maps(bridge, out_path + ".new")

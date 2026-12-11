@@ -34,6 +34,7 @@ import people as people_module  # noqa: E402
 import render  # noqa: E402
 import route as route_module  # noqa: E402
 import saves as saves_module  # noqa: E402
+import strength  # noqa: E402
 import tools  # noqa: E402
 
 STRATEGIST_SYSTEM = """You are the STRATEGIST of a two-model team playing Fallout (1997). You never touch the controls. A second model, the PILOT, reads your advice and operates the character through tools. Everything you both know about the game world comes from the text you are given: it is read straight from the game's map data, not from the screen.
@@ -42,7 +43,7 @@ Goal: finish the main quest and stay alive. The first task is to find a replacem
 
 How the game is run for you:
 - The game is frozen while you think.
-- Fighting is done by code. The pilot may call request_fight(id); a safety check allows the fight only when winning is likelier than dying, then code plays every turn (it picks the weapon, holds fire on bad odds, drinks stimpaks, aims at the eyes or head when that pays off, fires bursts from automatic weapons unless a companion or a bystander stands in the spray). Enemies may also attack first.
+- Fighting is done by code. The pilot may call request_fight(id); a safety check allows the fight only when winning is likelier than dying, then code plays every turn (it picks the weapon, holds fire on bad odds, drinks stimpaks, aims at the eyes or head when that pays off, fires bursts from automatic weapons unless a companion or a bystander stands in the spray). Enemies may also attack first. The check counts armour the way the game does - what each side's armour stops of each kind of damage, every round of a burst on its own - and judges an enemy with empty hands by the weapon it carries and will draw: better armour and a weapon that gets through the enemy's hide change the odds at once.
 - Companions (listed under YOUR COMPANIONS) follow the character, fight on their own and count in the safety check. They use what they carry: give_item hands them a better weapon, ammo or stimpaks, take_item takes things back, and they can carry loot. Heal them with use_skill first_aid/doctor or use_item_on. To make one wait, leave or change how it fights, talk to it. They cannot be pushed around by hand, but go_to makes one step aside when it blocks a doorway.
 - Stealing: steal(id) opens a person's pockets (code approaches from behind, and saves the game first); each item shows the chance of being caught. Being caught usually means a fight with the owner and often the whole town, so steal only what is worth it (caps, ammo, stimpaks, quest items). Small items are safer; each further item in one attempt is riskier.
 - Object ids (#12) are valid on the current map only.
@@ -70,6 +71,7 @@ How the game is run for you:
 - Loot: what belongs to nobody is yours, and everything has a use or a price. THINGS TO TAKE HERE lists what this map still holds: containers with something inside, things lying on the ground, bodies not searched. Take all of it before leaving the map, in caves and ruins as much as in towns: search for containers and bodies, pick_up for things on the ground. Locks are picked only where nobody lives (a cave, a ruin, an abandoned vault): in a town a locked door or box belongs to somebody, picking it is a crime, and the guards who answer it kill in one shot. Code refuses a lockpick with townspeople near and leaves locked things in towns off the list. A container marked WATCHED is somebody's and its owner is looking: some owners attack at the first touch with no warning, so code refuses it and it is not on the list - never ask for it. If anybody tells the character to keep its hands off something, that thing is never touched again. Keep weapons, ammunition, stimpaks, armor, books, tools and anything a quest may want; sell the rest to a trader. A container in somebody's home or shop may have an owner. The sign: a search takes nothing although things are inside, or somebody says to leave their things alone. Such a container is never touched again, whatever it holds and whether or not the place is a shop: a second try makes the owner attack, and the whole town with them. Code drops it from the list and refuses further tries. Mind the weight carried.
 - Traders: what each trader had when last looked at is kept under TRADERS SEEN. A trader's stock does not change from one visit to the next on the same day, so never go back to one who did not have what is wanted, and never open the trade screen just to look again. When nobody in a town sells something (ammunition, a weapon, armor), stop looking for it there: write it in notes, get on with quests and the rest of the town, and buy it in the next town.
 - The road: random encounters cannot be refused and the safety check does not apply to them. NOT FIT FOR THE ROAD lists what is missing (stimpaks, ammunition, health); fix it in town before travelling. travel_to refuses once when the character is not fit; asking again accepts the risk. In a fight that is going badly code runs for the nearest way off the map on its own. Country where an ambush on the road was lost (a death, or a flight on bad odds) is walked in short marches from then on, with a camp before each full day of walking is done: the game rolls for an ambush only once a full day of unbroken walking is done, so nobody is met there. travel_to does it by itself and ROAD says where; it costs no game time, and it is no reason to seek out what the party cannot beat.
+- Strongholds: once the water is safe, what is left of the main quest is done inside the enemy's own strongholds. Nobody there can be refused, the safety check is not asked, and whoever walks in weak does not walk out: one game took three companions into the mutants' base at level 7 and lost all three in the first turns, then circled for nine hundred decisions, too weak for the only task left. Nothing presses then (TIME shows whether a clock runs), so the walk into a stronghold is the LAST thing done, not the next one: the party goes as strong as this game can make it - level, armour, weapons, companions, stimpaks. STRENGTH is the measure, and it is counted, not guessed: the armour worn against the best armour of the game, the best weapon carried against the strongest the character's skills can use, what each companion fights with, and for every place where a party was beaten the safety check's odds against those same opponents today - and what they would be in the best armour and with the strongest weapon. While those odds give death the better chance, the stops of the route are the places where what STRENGTH misses is got, one thing a stop, named in "for": the person in whose conversation the armour or the weapon is handed over (find them, ask what they want for it and do that task), the trader seen selling it, a town with quests and easy fights for levels, a better weapon for each companion's hands (give_item). The armour comes first: it is what turns the odds, and it protects from the first shot on. Go in when the odds have turned, or when STRENGTH shows nothing more to be had. Standing at the edge of a stronghold's first map without going near its guards is no assault, and a task may ask for it.
 - Game time matters: healing and travel cost hours and days, and the water deadline is counted in days.
 - ROUTE is the team's course. Code keeps it between your answers, because you remember nothing between them: the main task and the town where it is done, the next stop (a town) and what it is for. Your plan is written anew every time you are asked; the route is not. In "route" you repeat it as it stands, or change it by these rules:
   * "to" is the town to travel to next. travel_to goes there and nowhere else. While there is still business in the town you are in, "to" simply stays what it is.
@@ -77,8 +79,8 @@ How the game is run for you:
   * Giving up a stop that has not been reached, or moving the main task to another town, is a change of mind. It needs a fact in "change": something learned in the game since the stop was chosen that makes it pointless or impossible. It is taken only when you still ask for it at a later decision. A failed action, a locked door, an unfriendly person or one bad fight is a reason to try another way to the same end, not to go to another town.
   * Leaving the town of the main task with the task undone is the dearest decision in the game: the walk away and the walk back are both paid for. A stronger model is asked before it is taken.
   * TIME in ROUTE counts the days: the walk by the route to the town of the main task and from there to Vault 13, against the water left. The days to spare are what everything else is paid with: side quests, shopping trips, getting stronger, resting. A stop that leaves no days for the main task is refused.
-  * Putting the main task off until the character is "stronger" has no end by itself. When you do it, say in "for" exactly what is to be got (a level, an item, a companion, so many stimpaks) and where, so that it can be seen when it has been got; then go back.
-  * STOPS SO FAR lists where the team has been, what it came for and what it brought. Walking between the same towns while the main task stands still is how this game is lost: when the list shows that, go for the main task.
+  * Putting the main task off until the character is "stronger" has no end by itself. When you do it, say in "for" exactly what is to be got (a level, an item, a companion, so many stimpaks) and where, so that it can be seen when it has been got; then go back. STRENGTH gives the list when the task is in a stronghold: its better armour, its stronger weapons, its odds.
+  * STOPS SO FAR lists where the team has been, what it came for and what it brought. Walking between the same towns while the main task stands still is how this game is lost: when the list shows that, go for the main task - or, when STRENGTH gives the party no chance there yet, for the one thing STRENGTH names that has not been tried.
 - Some towns do not allow drawn weapons: have the pilot holster the weapon before entering or talking to guards.
 - In conversations you see what each option requires and, when known, what it does. Their reaction to the last line and every effect (XP, items, flags) is reported after each choice. A note "further on this may come" names what the conversation can come to a few lines after that option - a task given (a variable of the game set), an item handed over, experience - and the lines that lead there: follow them before taking leave. A person's first offer is often made once: with "Thanks, bye" one game walked past a task whose reward was the best armor of the game.
 - A conversation moves only through YOUR OPTIONS: there is no other way to end it or to walk out of it. Advice for a conversation names one listed option by its number and its words; never advise "end the talk" when no option ends it.
@@ -107,6 +109,7 @@ Rules:
 - EASY FIGHTS HERE are free experience: take them with request_fight unless the strategist says otherwise.
 - In a town work through TOWN CHECKLIST (open quests, people not spoken to, places not entered) rather than leaving early: quests are where experience comes from.
 - ROUTE names the next stop of the journey. It is the strategist's: travel_to goes to that town and to no other. If the route looks wrong to you, call ask_strategist instead of trying another town.
+- A walk that is refused as NOT STARTED because the party is not fit for that town (it was beaten there, and the odds say it would be again) is the strategist's to weigh: call ask_strategist, and give the same order again only when the strategist says to go anyway.
 - On the road, people who do not attack (a travelling merchant and guards, a caravan, a patrol, a scout) are listed as PEOPLE MET ON THE ROAD. Talk to each kind once before leaving the map: they may have news, work or company for the road. Anybody marked TRADES can be traded with from the conversation, wherever met.
 - Act on the LESSONS listed in the state: they are conclusions from earlier fights and games.
 - In a conversation only the listed options exist, and say(option) says the words written under that number. Read them before choosing: pick the option the strategist named by its words. An option whose note says "further on this may come" leads, a few lines on, to a task, an item or experience: when the strategist has named no option, take such a line before any line that takes leave. When the advice asks for something no option offers (such as ending the talk where no option ends it), or the number it gives carries other words than it quotes, never say a line that admits, insults or threatens by accident: pick the option whose words and note do the least harm.
@@ -318,6 +321,8 @@ class Run:
                                       int((self.cfg.get("lessons") or {}).get("per_creature", 3)), int((self.cfg.get("lessons") or {}).get("per_run", 20)))
         # Read from the game's own files, not learned: always available.
         self.knowledge = memory.Knowledge(os.path.join(knowledge_dir, "dialogs.json"), os.path.join(knowledge_dir, "maps.json"))
+        # The armour and weapons of the game from its own files, and the fights that were lost (kept like the journal about creatures).
+        self.strength = strength.Strength(os.path.join(knowledge_dir, "catalog.json"), os.path.join(memory_dir, "garrisons.json"))
         self.gvar_names = load_gvar_names()
         self.fight = None          # what is known about the fight in progress
         self.fight_report_topics = None
@@ -627,6 +632,14 @@ class Run:
         lines.append("  what it brought: " + ("; ".join(gains[-10:]) if gains else "NOTHING - no experience, no quest, no caps, no item"))
         return "\n".join(lines)
 
+    def strength_over(self, obs, died):
+        """A fight that was lost is kept with its opponents, to be weighed
+        again as the party grows (see strength.py)."""
+        kept = self.strength.fight_over(obs, died=died, fled_on_odds=bool(combat._fight.get("fled_on_odds")))
+        if kept:
+            self.log("STRENGTH: " + kept, "yellow")
+            self.journal.record({"type": "strength", "step": self.state["step"], "kept": kept})
+
     def context_text(self, obs, for_pilot, history=None):
         opts = {"ascii_map": not self.args.no_ascii_map, "combat_detail": self.cfg["combat"]["played_by"] == "model", "seen_maps": self.state.get("seen_maps")}
         if obs.get("dialog"):
@@ -639,6 +652,10 @@ class Run:
         road = marches.text(self.state, self.cfg)
         if road:
             parts.append(road)
+        # Counted for both (the walk to a stronghold is weighed by it), shown to the one who plans.
+        strong = self.strength.text(obs, self.state, self.cfg, self.state.get("route"))
+        if strong and not for_pilot:
+            parts.append(strong)
 
         names = [critter["name"] for critter in obs.get("critters", []) if not critter.get("dead")]
         known = self.bestiary.render(names)
@@ -2040,6 +2057,7 @@ class Run:
         if "YOU DIED" in effects:
             # Whoever did it is still there, and will do it again.
             self.people.fight_over(obs, died=True, asked=bool(self.was_fighting and combat._fight.get("asked_for")))
+            self.strength_over(obs, died=True)
         if "YOU DIED" in effects and self.note_death(obs):
             # Dying again and again in one place is no accident: it is looked
             # into before the game goes on.
@@ -2063,11 +2081,13 @@ class Run:
         if fighting and not self.was_fighting:
             combat.new_fight(self.walk_goal_now())
             marches.fight_started(self.state, obs)
+            self.strength.fight_started(obs, near=((self.state.get("marches") or {}).get("fight") or {}).get("near", ""))
             names = self.fight_started(obs)
             self.bestiary.record_fight(names)
             self.log("COMBAT: starts (%s)" % (", ".join(sorted(set(names))) or "?"), "red")
         if fighting:
             self.fight_seen(obs)
+            self.strength.fight_seen(obs)
         if not fighting and self.was_fighting:
             self.log("COMBAT: over, HP %d/%d" % (obs["player"]["hp"], obs["player"]["max_hp"]) if obs.get("in_game") else "COMBAT: over", "red")
             # Those who attacked and were left alive behind are enemies now.
@@ -2078,6 +2098,7 @@ class Run:
             if shunned:
                 self.log("ROAD: " + shunned, "yellow")
                 self.journal.record({"type": "marches", "step": self.state["step"], "shun": self.state["marches"]["shun"][-1]})
+            self.strength_over(obs, died=not obs.get("in_game"))
             # The strategist is asked only about fights that cost something.
             if self.fight_ended(obs, effects):
                 self.need_strategy = "combat is over: draw conclusions"

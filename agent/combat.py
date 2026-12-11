@@ -148,14 +148,70 @@ def _attacks_per_turn(ap, cost):
     return max(1, ap // cost) if cost > 0 else 1
 
 
-def weapon_options(player):
-    """Every way the character can attack, with a rough damage rating."""
+# The kinds of damage in the game's order: armour stops each differently.
+DAMAGE_KINDS = ("normal", "laser", "fire", "plasma", "electrical", "emp", "explosion")
+
+
+def soak_of(record, kind):
+    """What the armour and hide of `record` (the player or a critter of an
+    observation) take off one hit of that kind: (points, percent)."""
+    soak = record.get("soak") or {}
+    index = DAMAGE_KINDS.index(kind) if kind in DAMAGE_KINDS else 0
+    points, share = soak.get("dt") or [], soak.get("dr") or []
+    return (points[index] if index < len(points) else 0, share[index] if index < len(share) else 0)
+
+
+def through(damage, soak, percent=100):
+    """One hit - one round of a burst - after armour, as the game counts it
+    (compute_damage): the points come off first, then the share of the rest.
+    Every round of a burst is stopped on its own, which is why a minigun is
+    nothing to heavy armour and death to a bare skin."""
+    damage = int(damage) * percent // 100 - soak[0]
+    if damage <= 0:
+        return 0
+    return damage - damage * soak[1] // 100
+
+
+def rounds_landed(rounds, chance, rng):
+    """How many rounds of one attack land on the one it is aimed at. A single
+    shot lands or not. Of a burst a third goes at the target: half of those
+    are rolled one by one, the rest land one after another until one misses
+    (compute_spray, shoot_along_path)."""
+    if rounds <= 1:
+        return 1 if rng.random() < chance else 0
+    centre = max(1, rounds // 3)
+    hits = sum(1 for _round in range(max(1, centre // 2)) if rng.random() < chance)
+    left = centre - hits
+    while left > 0 and rng.random() < chance:
+        hits += 1
+        left -= 1
+    return hits
+
+
+def mean_through(low, high, soaks):
+    """The mean of one hit of low..high points after armour, over the
+    opponents whose armour is given (no armour known: the plain mean)."""
+    if not soaks:
+        return (low + high) / 2.0
+    high = max(low, high)
+    total = 0.0
+    for soak in soaks:
+        total += sum(through(points, soak) for points in range(low, high + 1)) / float(high - low + 1)
+    return total / len(soaks)
+
+
+def weapon_options(player, against=None):
+    """Every way the character can attack, with a rough damage rating.
+    `against` are the opponents (critters of an observation): with them the
+    rating counts what gets through their armour, so that a weapon whose
+    every round their hide stops is not the one picked."""
     melee_bonus = player.get("melee_damage", 0)
     ap = player.get("ap_max", 6)
+    finesse = 30 if "Finesse" in (player.get("traits") or []) else 0
     options = []
 
     unarmed = player["skills"].get("unarmed", 0)
-    options.append({"pid": None, "name": "bare hands", "ranged": False, "range": 1, "ap": 3,
+    options.append({"pid": None, "name": "bare hands", "ranged": False, "range": 1, "ap": 3, "low": 1, "high": 1 + melee_bonus, "kind": "normal",
                     "dmg": (1 + 1 + melee_bonus) / 2.0, "skill": unarmed, "usable": True})
 
     for item in player.get("inventory", []):
@@ -170,28 +226,34 @@ def weapon_options(player):
             usable = any(other.get("type") == "ammo" and other.get("caliber") == caliber for other in player["inventory"])
         if weapon.get("min_st", 0) > player["special"]["ST"] + 2:
             usable = False
+        bonus = player.get("ranged_bonus", 0) if ranged else 0
         options.append({"pid": item["pid"], "name": item["name"], "ranged": ranged, "range": weapon.get("range", 1),
-                        "ap": max(1, weapon.get("ap", 3)), "dmg": (weapon.get("dmg_min", 0) + dmg_max) / 2.0,
+                        "ap": max(1, weapon.get("ap", 3)), "dmg": (weapon.get("dmg_min", 0) + dmg_max) / 2.0 + bonus,
+                        "low": weapon.get("dmg_min", 0) + bonus, "high": max(weapon.get("dmg_min", 0), dmg_max) + bonus, "kind": weapon.get("dmg_kind", "normal"),
                         "skill": weapon.get("skill_level", 0), "usable": usable, "equipped": item.get("equipped"), "blast": weapon.get("blast", 0),
                         "burst": weapon.get("burst_rounds", 0) if weapon.get("ammo", 0) > 0 else 0, "burst_rounds": weapon.get("burst_rounds", 0),
                         "burst_ap": max(1, weapon.get("ap2" if weapon.get("burst_mode") == "secondary" else "ap", 6))})
     for option in options:
         chance = min(95, max(5, option["skill"])) / 100.0
-        option["rating"] = option["dmg"] * chance * _attacks_per_turn(ap, option["ap"])
+        # What one hit is worth: the plain mean, or with the opponents known
+        # what their armour lets through.
+        soaks = [(points, min(90, share + finesse)) for points, share in (soak_of(critter, option["kind"]) for critter in against or [])]
+        option["lands"] = mean_through(option["low"], option["high"], soaks)
+        option["rating"] = option["lands"] * chance * _attacks_per_turn(ap, option["ap"])
         # A burst puts about a third of its rounds on the target.
         if option.get("burst") and option["burst_ap"] <= ap:
-            burst = option["dmg"] * chance * max(1, option["burst"] // 3) * _attacks_per_turn(ap, option["burst_ap"])
+            burst = option["lands"] * chance * max(1, option["burst"] // 3) * _attacks_per_turn(ap, option["burst_ap"])
             option["rating"] = max(option["rating"], burst)
     return options
 
 
-def scored_weapons(player, enemies_far, ranged_bias=1.6, nearest=None):
+def scored_weapons(player, enemies_far, ranged_bias=1.6, nearest=None, against=None):
     """The usable ways to attack, each with a score for the situation.
     `nearest` is the distance to the nearest enemy: what explodes is left out
     when that enemy stands inside the blast or a hex from its edge (a throw
     that misses lands somewhere near), because the blast does not tell the
-    thrower from the target."""
-    options = [option for option in weapon_options(player) if option["usable"]]
+    thrower from the target. `against`: see weapon_options."""
+    options = [option for option in weapon_options(player, against) if option["usable"]]
     if nearest is not None:
         options = [option for option in options if not option.get("blast") or nearest > option["blast"] + 1]
     for option in options:
@@ -199,8 +261,8 @@ def scored_weapons(player, enemies_far, ranged_bias=1.6, nearest=None):
     return options
 
 
-def best_weapon(player, enemies_far, ranged_bias=1.6, nearest=None):
-    return max(scored_weapons(player, enemies_far, ranged_bias, nearest), key=lambda option: option["score"])
+def best_weapon(player, enemies_far, ranged_bias=1.6, nearest=None, against=None):
+    return max(scored_weapons(player, enemies_far, ranged_bias, nearest, against), key=lambda option: option["score"])
 
 
 def easy_fights(obs, cfg, limit=6):
@@ -453,7 +515,7 @@ def companion_arms(critter):
     carries (it draws one when a fight starts)."""
     threat = critter.get("threat") or {}
     best = {"name": critter.get("weapon", "bare hands"), "dmg": (threat.get("dmg_min", 1), max(threat.get("dmg_min", 1), threat.get("dmg_max", 2))),
-            "ap": max(1, threat.get("ap_cost", 3)), "ranged": threat.get("range", 1) > 2}
+            "ap": max(1, threat.get("ap_cost", 3)), "ranged": threat.get("range", 1) > 2, "kind": threat.get("kind", "normal")}
     calibers = set(item.get("caliber") for item in critter.get("carries", []) if item.get("type") == "ammo")
     for item in critter.get("carries", []):
         weapon = item.get("weapon")
@@ -463,7 +525,7 @@ def companion_arms(critter):
             continue
         if weapon.get("dmg_min", 0) + weapon.get("dmg_max", 0) > best["dmg"][0] + best["dmg"][1]:
             best = {"name": item["name"], "dmg": (weapon.get("dmg_min", 0), max(weapon.get("dmg_min", 0), weapon.get("dmg_max", 1))),
-                    "ap": max(1, weapon.get("ap", 4)), "ranged": weapon.get("range", 1) > 2}
+                    "ap": max(1, weapon.get("ap", 4)), "ranged": weapon.get("range", 1) > 2, "kind": weapon.get("dmg_kind", "normal")}
     return best
 
 
@@ -474,17 +536,25 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
     every enemy closes in within a round, the character keeps using its best
     weapon and drinks stimpaks when badly hurt, companions fight along and
     draw their share of the enemy's attacks. With `melee_only` the fight is
-    weighed as fought hand to hand, with no ammunition spent."""
+    weighed as fought hand to hand, with no ammunition spent.
+
+    Armour is counted the way the game counts it, on both sides: every hit
+    and every round of a burst loses the points and the share that the armour
+    of the one hit stops for that kind of damage. Weighed without it, the
+    best armour of the game changed nothing in the odds, and a minigun was
+    one small hit a turn instead of the burst that killed a companion with
+    218 points."""
     rng = random.Random(seed)
     player = obs["player"]
     friends = companions(obs)
     far = any(critter["dist"] > 2 for critter in opponents)
     if melee_only:
-        weapon = max((option for option in scored_weapons(player, False, nearest=0) if not option["ranged"]), key=lambda option: option["score"])
+        weapon = max((option for option in scored_weapons(player, False, nearest=0, against=opponents) if not option["ranged"]), key=lambda option: option["score"])
     else:
         # Weighed without what explodes: a grenade is one throw, not one a
         # turn, and the enemy does not keep its distance.
-        weapon = best_weapon(player, far, nearest=0)
+        weapon = best_weapon(player, far, nearest=0, against=opponents)
+    finesse = 30 if "Finesse" in (player.get("traits") or []) else 0
     ap = player.get("ap_max", 6)
     stimpaks = sum(item["qty"] for item in player.get("inventory", []) if item["pid"] in STIMPAK_PIDS)
     # The fight is weighed the way it will be fought (see attack_plans): a
@@ -520,15 +590,24 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
                 if chance >= AIM_FLOOR and chance * (1 + crit_chance * CRIT_VALUE) > plain * (1 + crit / 100.0 * CRIT_VALUE) * 1.05:
                     aimed = (chance, crit_chance)
                     break
+            kind = threat.get("kind", "normal")
+            mine = soak_of(critter, weapon["kind"])
             foes.append({"hp": critter["hp"], "to_hit": plain, "aimed": aimed,
                          "hits_you": min(95, max(5, threat.get("to_hit_you", 50))) / 100.0,
                          "dmg": (threat.get("dmg_min", 1), max(threat.get("dmg_min", 1), threat.get("dmg_max", 2))),
                          "attacks": _attacks_per_turn(critter.get("ap_max", 5), max(1, threat.get("ap_cost", 3))),
-                         "arrives": 0 if (threat.get("range", 1) > 2 or critter["dist"] <= 2) else max(1, critter["dist"] // max(1, critter.get("ap_max", 5)))})
+                         "arrives": 0 if (threat.get("range", 1) > 2 or critter["dist"] <= 2) else max(1, critter["dist"] // max(1, critter.get("ap_max", 5))),
+                         # Its armour against the character's weapon and against each companion's; its own
+                         # weapon: the kind of damage, the rounds of a burst, the difficulty chosen.
+                         "soak": (mine[0], min(90, mine[1] + finesse)), "record": critter, "kind": kind, "percent": threat.get("percent", 100),
+                         "burst": threat.get("burst", 0), "burst2": threat.get("burst2", 0), "on_you": soak_of(player, kind),
+                         # A critical hit: its own chance and a tenth of the margin the hit is made by (roll_check).
+                         "crit": min(95.0, threat.get("crit", 5) + min(95, max(5, threat.get("to_hit_you", 50))) / 20.0) / 100.0})
         allies = []
         for critter in friends:
             arms = companion_arms(critter)
-            allies.append({"hp": critter["hp"], "dmg": arms["dmg"], "attacks": _attacks_per_turn(critter.get("ap_max", 5), arms["ap"]), "ranged": arms["ranged"]})
+            allies.append({"hp": critter["hp"], "dmg": arms["dmg"], "attacks": _attacks_per_turn(critter.get("ap_max", 5), arms["ap"]), "ranged": arms["ranged"],
+                           "kind": arms.get("kind", "normal"), "record": critter})
         outcome = None
         for round_index in range(rounds):
             points = ap
@@ -550,7 +629,7 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
                     rounds_left -= burst_rounds
                     for _hit in range(max(1, burst_rounds // 3)):
                         if rng.random() < target["to_hit"]:
-                            target["hp"] -= max(1, int(round(rng.uniform(0.5, 1.5) * weapon["dmg"])))
+                            target["hp"] -= through(rng.randint(weapon["low"], weapon["high"]), target["soak"])
                 else:
                     cost = weapon["ap"] + (1 if target["aimed"] else 0)
                     if points < cost:
@@ -560,10 +639,10 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
                         rounds_left -= 1
                     chance, crit_chance = target["aimed"] or (target["to_hit"], crit / 100.0)
                     if rng.random() < chance:
-                        damage = rng.uniform(0.5, 1.5) * weapon["dmg"]
+                        damage = rng.randint(weapon["low"], weapon["high"])
                         if rng.random() < crit_chance:
                             damage *= 1 + CRIT_VALUE
-                        target["hp"] -= max(1, int(round(damage)))
+                        target["hp"] -= through(damage, target["soak"])
                 if target["hp"] <= 0:
                     foes.remove(target)
             # Companions: their skill is not known, call it an even chance.
@@ -574,7 +653,7 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
                         break
                     target = min(reachable, key=lambda foe: foe["hp"])
                     if rng.random() < 0.5:
-                        target["hp"] -= rng.randint(ally["dmg"][0], ally["dmg"][1])
+                        target["hp"] -= through(rng.randint(ally["dmg"][0], ally["dmg"][1]), soak_of(target["record"], ally["kind"]))
                         if target["hp"] <= 0:
                             foes.remove(target)
             if not foes:
@@ -585,10 +664,26 @@ def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False)
                     continue
                 # Each enemy picks somebody on our side and stays on them this round.
                 victim = rng.randrange(len(allies) + 1)
-                for _attack in range(foe["attacks"]):
-                    if rng.random() >= foe["hits_you"]:
+                stops = foe["on_you"] if victim >= len(allies) else soak_of(allies[victim]["record"], foe["kind"])
+                for attack in range(foe["attacks"]):
+                    # A weapon that only bursts fires a burst every time; one
+                    # that can do both does it about every other turn.
+                    fired = foe["burst"] or (foe["burst2"] if attack == 0 and foe["burst2"] and rng.random() < 0.5 else 1)
+                    landed = rounds_landed(fired, foe["hits_you"], rng)
+                    if not landed:
                         continue
-                    damage = rng.randint(foe["dmg"][0], foe["dmg"][1])
+                    # A critical hit on the body (the game's table for hits on
+                    # the character): half as much again, one time in ten
+                    # twice; and 55 times in a hundred past the armour, every
+                    # round of the burst with it.
+                    worth, soaked = 1.0, stops
+                    if rng.random() < foe["crit"]:
+                        worth = 2.0 if rng.random() < 0.1 else 1.5
+                        if rng.random() < 0.55:
+                            soaked = (0, 0)
+                    damage = sum(through(int(rng.randint(foe["dmg"][0], foe["dmg"][1]) * worth), soaked, foe["percent"]) for _round in range(landed))
+                    if not damage:
+                        continue
                     if victim >= len(allies):
                         hp -= damage
                     else:
@@ -757,7 +852,7 @@ def play_turn(bridge, cfg, log):
         # and not back and forth: an enemy stepping away or closing in is no
         # reason to swap a knife for a pistol and back every turn.
         far = all(critter["dist"] > 2 for critter in hostiles)
-        options = scored_weapons(player, far, float(cfg.get("ranged_bias", 1.6)), nearest=min(critter["dist"] for critter in hostiles))
+        options = scored_weapons(player, far, float(cfg.get("ranged_bias", 1.6)), nearest=min(critter["dist"] for critter in hostiles), against=hostiles)
         if _fight["melee_only"]:
             options = [option for option in options if not option["ranged"]] or options
         weapon = max(options, key=lambda option: option["score"])

@@ -406,7 +406,7 @@ class Knowledge:
         return "; ".join(parts) or None
 
     # What is worth knowing of a line that lies further on in a conversation.
-    AHEAD = ("sets ", "an item changes hands (given)", "gives XP", "takes radiation off you")
+    AHEAD = ("sets ", "an item changes hands (given", "gives XP", "+", "takes radiation off you")
 
     def further_on(self, base, proc, depth=4, shown=2):
         """What the conversation can come to a few lines after this one: a
