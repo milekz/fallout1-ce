@@ -412,7 +412,10 @@ def _combat_detail(critter):
     return "; ".join(parts)
 
 
-def _critter_line(critter, area_alias, combat, detail=False):
+def _critter_line(critter, area_alias, combat, detail=False, note=None):
+    told = note(critter) if note and not critter.get("dead") else None
+    if told:
+        return _critter_line(critter, area_alias, combat, detail) + " | " + told
     if critter.get("dead"):
         return "#%d %s (dead, %d items to search), %d hexes %s%s" % (
             critter["id"], critter["name"], critter.get("items", 0), critter["dist"], critter["dir"], area_alias(critter.get("area")))
@@ -470,8 +473,13 @@ def _exit_target(exit_info, here_file, seen):
     return target
 
 
-def _object_line(obj, area_alias, learned=None):
+def _object_line(obj, area_alias, learned=None, note=None):
     kind = obj["kind"]
+    told = note(obj) if note else None
+    if told:
+        # A thing the game's files know something about: what a skill used
+        # on it may bring (see knowledge/things.json).
+        return "#%d %s (%s), %d hexes %s%s - THE GAME'S FILES: %s" % (obj["id"], obj["name"], kind.replace("_", " "), obj["dist"], obj["dir"], area_alias(obj.get("area")), told)
     if kind == "item" and obj.get("weight", 0) >= FURNITURE_LBS:
         return "#%d %s (furniture: it cannot be picked up, searched or used), %d hexes %s%s" % (obj["id"], obj["name"], obj["dist"], obj["dir"], area_alias(obj.get("area")))
     # A ladder is named by the way it goes: "ladder up" was read as a way
@@ -566,7 +574,13 @@ def render(obs, world=None, opts=None):
             lines += ["  " + _companion_line(c, obs.get("player")) for c in friends]
         if critters:
             lines.append("CRITTERS (nearest first, %d in total):" % len(critters))
-            lines += ["  " + _critter_line(c, area_alias, combat.get("active"), opts.get("combat_detail", False)) for c in critters[:limit]]
+            lines += ["  " + _critter_line(c, area_alias, combat.get("active"), opts.get("combat_detail", False), opts.get("critter_note")) for c in critters[:limit]]
+            # Somebody who takes a thing the character carries is worth
+            # knowing about however far down the list he stands.
+            takers = [c for c in critters[limit:] if opts.get("critter_note") and not c.get("dead") and opts["critter_note"](c)]
+            if takers:
+                lines.append("PEOPLE TO KEEP AWAY FROM, farther than that list reaches:")
+                lines += ["  " + _critter_line(c, area_alias, combat.get("active"), False, opts["critter_note"]) for c in takers]
         else:
             lines.append("CRITTERS: none in sight")
 
@@ -574,7 +588,8 @@ def render(obs, world=None, opts=None):
         limit = int(opts.get("max_objects", 24))
         if objects:
             lines.append("OBJECTS (nearest first, %d in total):" % len(objects))
-            lines += ["  " + _object_line(o, area_alias, learned) for o in objects[:limit]]
+            note = opts.get("thing_note")
+            lines += ["  " + _object_line(o, area_alias, learned, note) for o in objects[:limit]]
             # The list is cut, and a way off the level is worth knowing about
             # however far it is: a lift at the other end of a vault level was
             # never seen in the list, and the level read as a dead end.
@@ -582,6 +597,11 @@ def render(obs, world=None, opts=None):
             if far:
                 lines.append("WAYS OFF THIS LEVEL farther than that list reaches:")
                 lines += ["  " + _object_line(o, area_alias, learned) for o in far]
+            # So is a thing that makes an item when a skill is used on it.
+            things = [o for o in objects[limit:] if note and note(o)]
+            if things:
+                lines.append("THINGS ON THIS LEVEL A SKILL GETS SOMETHING FROM, farther than that list reaches:")
+                lines += ["  " + _object_line(o, area_alias, learned, note) for o in things]
 
         opened = obs.get("open") or {}
         if opened:

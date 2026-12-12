@@ -328,10 +328,38 @@ def execute(name, args, ctx):
 
     if name == "use_skill":
         target = need_int("id") or 0
+        skill = str(args.get("skill", ""))
         thing = next((item for item in obs.get("critters", []) + obs.get("objects", []) if item["id"] == target), None)
         if target and thing is not None and thing["dist"] > 4 and obs["mode"] == "map":
             walk(ctx, {"obj": target}, thing.get("area"))
-        return call("use_skill", skill=str(args.get("skill", "")), obj=target)
+        # A roll the game may not let be repeated (a failed repair shuts the
+        # broken armour until the skill is much higher): a person saves first.
+        known = ctx["knowledge"].thing(thing.get("script")) if ctx.get("knowledge") is not None and thing is not None else None
+        one_try = bool(known and known.get("roll") and skill.replace("_", " ") in (known.get("skills") or []))
+        if one_try and ctx.get("saves") is not None:
+            ctx["saves"].before_risk("before a %s roll on %s that may not be repeatable" % (skill, thing.get("name", "a thing")), bridge.observe())
+        answer = bridge.call("use_skill", skill=skill, obj=target)
+        if known and known.get("says"):
+            # A thing known to answer every try with a line: no line, no try
+            # (companions crowd the one hex beside a worktable, and the game
+            # then drops the action without a word). Stepped up to again and
+            # tried again, a few times.
+            for _again in range(4):
+                if not answer.get("ok") or answer.get("timeout") or answer.get("messages") or bridge.observe(map=False)["mode"] != "map":
+                    break
+                bridge.call("wait", ms=700)
+                bridge.call("move_to", obj=target)
+                answer = bridge.call("use_skill", skill=skill, obj=target)
+        outcome = Outcome(bool(answer.get("ok")), _answer_text(answer))
+        if answer.get("ok") and not answer.get("timeout") and not answer.get("messages") and target and thing is not None and thing.get("kind") != "critter":
+            # The game answers every skill used on a thing with a line. None
+            # means the skill was not used at all: the character did not get
+            # to it (somebody in the way, no path to the hex beside it).
+            outcome.text = ("done, but the game said NOTHING: the skill was most likely not used at all (the character did not reach #%d, or somebody stood "
+                            "in the way). Stand next to it (go_to) and use the skill again; this was no failed try." % target)
+        elif one_try and outcome.ok:
+            outcome.text += (" [a roll that may not be repeatable: if it FAILED and the item is needed, load_game now - the save from before the try is the latest]")
+        return outcome
 
     if name == "use_item":
         return call("use_item", item=need_int("pid"))

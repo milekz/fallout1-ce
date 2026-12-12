@@ -8,10 +8,14 @@
 It starts the game in agent mode, reads every dialog script (.int) and its
 texts (.msg) through the game's file system, and writes
 agent/knowledge/dialogs.json: for each dialog option, what it requires and
-what the script behind it may do; and agent/knowledge/catalog.json: the
-armour and the weapons of the game from its item files, with the people in
-whose conversations each is handed over. Then it loads every map and writes
-agent/knowledge/maps.json: where the exits lead, who lives there.
+what the script behind it may do; agent/knowledge/things.json: the things of
+the game that make an item when a skill, an item or a hand is used on them
+(a broken suit of armour that the Repair skill mends), with what has to be
+done first and by whom; and agent/knowledge/catalog.json: the armour and the
+weapons of the game from its item files, with the people in whose
+conversations each is handed over and the things that make it. Then it loads
+every map and writes agent/knowledge/maps.json: where the exits lead, who
+lives there, and on which level those things stand.
 
 The game it starts works in a throwaway folder of its own, with its own copy
 of the application. The engine keeps the state of every visited map as a file
@@ -46,6 +50,7 @@ import bridge as bridge_module  # noqa: E402
 
 PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC = 0xC001, 0x9001, 0xA001, 0x9801
 OP_CALL = 0x8005
+OP_FETCH_GLOBAL, OP_STORE_GLOBAL, OP_ADD = 0x8012, 0x8013, 0x8039   # a variable of the script read and written; a sum
 OP_JUMP, OP_IF, OP_NOT, OP_NEGATE = 0x8004, 0x802F, 0x8045, 0x8046
 # A count compared with a number (how many of an item the character carries):
 # opcode -> whether the test holds for a count of 0 and for a count of 1.
@@ -75,7 +80,7 @@ OPS = {
     "game_time_hour": (0, True), "cur_map_index": (0, True), "has_trait": (3, True), "random": (2, True), "get_pc_stat": (1, True),
     "difficulty_level": (0, True), "combat_difficulty": (0, True), "elevation": (1, True), "obj_pid": (1, True), "tile_num": (1, True),
     "play_gmovie": (1, False), "endgame_slideshow": (0, False), "endgame_movie": (0, False), "terminate_combat": (0, False),
-    "game_ticks": (1, True), "add_timer_event": (3, False),
+    "game_ticks": (1, True), "add_timer_event": (3, False), "obj_carrying_pid_obj": (2, True),
 }
 
 
@@ -119,6 +124,32 @@ class Script:
         for proc in self.procs:
             later = [body for body in bodies if body > proc["body"]]
             proc["end"] = later[0] if later else len(data)
+        self.var_items = self.carried_in_variables()
+
+    def carried_in_variables(self):
+        """Variables of the script that hold an item found in the bag:
+        `variable := obj_carrying_pid_obj(dude_obj, item)`. One line of a
+        conversation finds the thing, the next one takes it away - and what
+        is taken is then known by its name."""
+        found = {}
+        lookup = dict((name, code) for code, name in self.names.items()).get("obj_carrying_pid_obj")
+        for proc in self.procs:
+            if proc["body"] <= 0:
+                continue
+            position, recent = proc["body"], []
+            while position + 2 <= proc["end"]:
+                opcode = struct.unpack(">H", self.data[position:position + 2])[0]
+                position += 2
+                value = None
+                if opcode in (PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC):
+                    value = struct.unpack(">i", self.data[position:position + 4])[0] if opcode == PUSH_INT else None
+                    position += 4
+                recent = (recent + [(opcode, value)])[-4:]
+                # push item, look it up, push variable, store
+                if (len(recent) == 4 and opcode == OP_STORE_GLOBAL and recent[2][0] == PUSH_INT and recent[1][0] == lookup
+                        and recent[0][0] == PUSH_INT and recent[0][1] and recent[2][1] is not None):
+                    found.setdefault(recent[2][1], set()).add(recent[0][1])
+        return dict((variable, sorted(pids)[0]) for variable, pids in found.items() if len(pids) == 1)
 
     def cstring(self, offset):
         if offset < 0 or offset >= len(self.data):
@@ -167,6 +198,10 @@ class Script:
             if opcode == OP_NEGATE:
                 if stack:
                     stack[-1] = -stack[-1] if isinstance(stack[-1], int) else None
+                continue
+            if opcode == OP_FETCH_GLOBAL and stack and isinstance(stack[-1], int) and stack[-1] in self.var_items:
+                # A variable that holds an item found in the bag.
+                stack[-1] = ("carried", self.var_items[stack[-1]])
                 continue
             if opcode == OP_NOT:
                 if stack:
@@ -231,6 +266,112 @@ class Script:
             roll["passed"], roll["failed"] = (other, then) if roll["negated"] else (then, other)
         return info
 
+    def walk(self, proc):
+        """A second, more careful pass over one procedure, for what is done
+        to the THING a script belongs to (see `things`): it keeps track of
+        the variables of the script, of what is compared with what, of the
+        skill a roll is made with and of the lines shown on the screen.
+        Returns a list of events; values that are not plain numbers are
+        tuples naming where they come from."""
+        events = []
+        if proc["body"] <= 0:
+            return events
+        data, stack = self.data, []
+        position = proc["body"]
+
+        def pop():
+            return stack.pop() if stack else None
+
+        while position + 2 <= proc["end"]:
+            opcode = struct.unpack(">H", data[position:position + 2])[0]
+            position += 2
+            if opcode in (PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC):
+                value = struct.unpack(">i", data[position:position + 4])[0]
+                position += 4
+                stack.append(value if opcode == PUSH_INT else None)
+                continue
+            if opcode == OP_CALL:
+                target = pop()
+                if isinstance(target, int) and 0 <= target < len(self.procs):
+                    events.append(("call", target))
+                stack = []
+                continue
+            if opcode == OP_FETCH_GLOBAL:
+                index = pop()
+                stack.append(("var", index) if isinstance(index, int) else None)
+                continue
+            if opcode == OP_STORE_GLOBAL:
+                index, value = pop(), pop()
+                if isinstance(index, int):
+                    events.append(("store", index, value))
+                continue
+            if opcode == OP_ADD:
+                right, left = pop(), pop()
+                stack.append(("sum", left, right))
+                continue
+            if opcode in COMPARE:
+                right, left = pop(), pop()
+                events.append(("compare", opcode, left, right))
+                stack.append(None)
+                continue
+            if opcode == OP_IF:
+                condition = pop()
+                if condition is not None:
+                    events.append(("if", condition))
+                stack = []
+                continue
+            if opcode == OP_NEGATE:
+                if stack:
+                    stack[-1] = -stack[-1] if isinstance(stack[-1], int) else None
+                continue
+            if opcode == OP_NOT:
+                continue
+            name = self.names.get(opcode)
+            if name == "action_being_used":
+                stack.append(("action",))
+                continue
+            if name == "obj_being_used_with":
+                stack.append(("used_with",))
+                continue
+            if name == "script_overrides":
+                continue
+            if name not in OPS:
+                stack = []
+                continue
+            arity, pushes = OPS[name]
+            args = ([None] * arity + stack)[-arity:] if arity else []
+            del stack[len(stack) - min(arity, len(stack)):]
+            result = None
+            if name == "dude_obj":
+                result = ("who", "dude")
+            elif name == "obj_pid":
+                result = ("pid_of", args[0])
+            elif name == "global_var" and isinstance(args[0], int):
+                result = ("gvar", args[0])
+            elif name == "has_skill":
+                result = ("has_skill", args[1])
+            elif name == "roll_vs_skill":
+                events.append(("roll", args[1], args[2]))
+            elif name == "create_object_sid":
+                if isinstance(args[0], int) and 0 < args[0] < 0x01000000:
+                    events.append(("made", args[0]))
+                    result = ("made", args[0])
+            elif name in ("add_obj_to_inven", "add_mult_objs_to_inven"):
+                events.append(("given", args[1]))
+            elif name == "set_global_var" and isinstance(args[0], int):
+                events.append(("set", args[0], args[1]))
+            elif name == "give_exp_points":
+                events.append(("xp", args[0]))
+            elif name == "message_str":
+                result = ("msg", args[1])
+            elif name == "display_msg":
+                events.append(("says", args[0]))
+            elif name in ("obj_is_carrying_obj_pid", "obj_carrying_pid_obj") and isinstance(args[1], int):
+                events.append(("carries", args[1]))
+            if pushes:
+                stack.append(result)
+        return events
+
     def proc_ref(self, value):
         if isinstance(value, int) and 0 <= value < len(self.procs):
             return value
@@ -266,7 +407,11 @@ class Script:
             else:
                 add("an item changes hands (given)")
         elif name in ("rm_obj_from_inven", "rm_mult_objs_from_inven"):
-            add("an item changes hands (taken)")
+            what = args[1] if len(args) > 1 else None
+            if isinstance(what, tuple) and what[0] == "carried" and args[0] == ("who", "dude"):
+                add(("taken", (what[1],)))
+            else:
+                add("an item changes hands (taken)")
         elif name == "item_caps_adjust":
             add("caps %+d" % args[1] if number(args[1]) is not None else "caps change hands")
         elif name == "roll_vs_skill":
@@ -281,9 +426,10 @@ class Script:
                                    " (%+d)" % args[2] if number(args[2]) else ""))
             info["rolls"].append({"kind": "stat", "name": STATS[stat] if stat is not None and 0 <= stat < len(STATS) else None, "mod": number(args[2])})
             return ("roll", len(info["rolls"]) - 1)
-        elif name == "obj_is_carrying_obj_pid":
+        elif name in ("obj_is_carrying_obj_pid", "obj_carrying_pid_obj"):
             # What follows depends on an item in the bag: told like a roll,
-            # with both ways (a count, so true when the item is carried).
+            # with both ways (a count or the thing itself, so true when the
+            # item is carried).
             pid = number(args[1])
             if pid is not None and pid > 0 and args[0] == ("who", "dude"):
                 add(("item", pid))
@@ -373,6 +519,8 @@ def effect_text(effect, gvars):
         return "depends on whether you carry: %s" % item_name(effect[1])
     if effect[0] == "given":
         return "an item changes hands (given: %s)" % ", ".join(item_name(pid) for pid in effect[1])
+    if effect[0] == "taken":
+        return "an item changes hands (taken: %s)" % ", ".join(item_name(pid) for pid in effect[1])
     return "sets %s%s" % (gvars.get(effect[1], "flag %d" % effect[1]), " = %d" % effect[2] if effect[2] is not None else "")
 
 
@@ -452,7 +600,14 @@ def decided_by_roll(script, infos, index, messages, gvars):
     roll mixed with other conditions."""
     rolls = infos[index]["rolls"]
     # A test of what is carried beside a real roll leaves the roll its note.
-    rolls = [roll for roll in rolls if roll["kind"] != "item"] or rolls
+    real = [roll for roll in rolls if roll["kind"] != "item"]
+    if not real and len(rolls) > 1:
+        # An item asked about and then fetched from the bag to be taken away
+        # is one question, not two: the look that an `if` tests is the one.
+        tested = [roll for roll in rolls if "if_at" in roll]
+        if len(set(roll["name"] for roll in rolls)) == 1 and tested:
+            rolls = tested[:1]
+    rolls = real or rolls
     if len(rolls) != 1 or "if_at" not in rolls[0] or rolls[0]["name"] is None:
         return None
     roll = rolls[0]
@@ -536,6 +691,244 @@ def build(bridge, out_path):
     return len(result), options
 
 
+# What the character does to a thing: a skill used on it, an item used on
+# it, a hand laid on it. The game runs these procedures of the thing's script.
+THING_PROCS = {"use_skill_on_p_proc": "skill", "use_obj_on_p_proc": "item", "use_p_proc": "hand"}
+COMPARE_SIGNS = {0x8033: "==", 0x8034: "!=", 0x8035: "<=", 0x8036: ">=", 0x8037: "<", 0x8038: ">"}
+
+
+def thing_of(script, messages):
+    """What using a skill, an item or a hand on the thing this script belongs
+    to may bring, when that is an ITEM made by the script: a broken suit of
+    armour the Repair skill mends, a trophy that hides something. None for a
+    script that makes nothing that way.
+
+    Like the rest of the analysis it is static: every way the script can go
+    is read, none is followed, so what comes out is what the thing may do,
+    not what it will. Told: the items, where they land, the skills and the
+    items the script asks about, the roll, the experience, the flags of the
+    game it reads (somebody else sets those first: see `things`) and the
+    lines it can put on the screen."""
+    walked = dict((proc["index"], script.walk(proc)) for proc in script.procs)
+    stored = {}
+    for events in walked.values():
+        for event in events:
+            if event[0] == "store":
+                stored.setdefault(event[1], []).append(event[2])
+
+    def values(value, depth=0):
+        """Every plain number or source a value can stand for."""
+        if isinstance(value, tuple) and value[0] == "var" and depth < 4:
+            found = set()
+            for other in stored.get(value[1], []):
+                found |= values(other, depth + 1)
+            return found
+        return {value} if value is not None else set()
+
+    def numbers(value):
+        return sorted(number for number in values(value) if isinstance(number, int))
+
+    def reach(index, seen):
+        if index in seen or len(seen) > 40:
+            return
+        seen.add(index)
+        for event in walked[index]:
+            if event[0] == "call":
+                reach(event[1], seen)
+
+    out = {}
+    ways = {}
+    for proc in script.procs:
+        way = THING_PROCS.get(proc["name"].lower())
+        if way is None or proc["body"] <= 0:
+            continue
+        seen = set()
+        reach(proc["index"], seen)
+        events = [event for index in sorted(seen) for event in walked[index]]
+        made = [event[1] for event in events if event[0] == "made"]
+        if not made:
+            continue
+        if way == "item" and any(THING_PROCS.get(script.procs[index]["name"].lower()) == "skill" for index in seen):
+            # An item used on the thing that only hands over to the
+            # procedure for a skill: there the skill in use decides, and no
+            # skill is in use. (A Tool used on the broken armour of the
+            # Brotherhood is answered with "That does nothing." - played.)
+            continue
+        ways[way] = events
+    if not ways:
+        return None
+    events = [event for way in sorted(ways) for event in ways[way]]
+    handed = any(event[0] == "given" for event in events)
+    out["makes"] = [{"pid": pid, "item": item_name(pid), "lands": "in your bag" if handed else "on the ground by it"}
+                    for pid in sorted(set(event[1] for event in events if event[0] == "made"))]
+    out["ways"] = sorted(ways)
+    skills, items, flags, needs, carried = set(), set(), {}, [], set()
+    for event in events:
+        if event[0] == "roll":
+            skills.update(number for number in numbers(event[1]) if 0 <= number < len(SKILLS))
+        elif event[0] == "carries":
+            carried.add(event[1])
+        elif event[0] in ("compare", "if"):
+            sides = (event[2], event[3]) if event[0] == "compare" else (event[1], 1)
+            sign = COMPARE_SIGNS[event[1]] if event[0] == "compare" else "!="
+            for left, right in (sides, sides[::-1]):
+                if not isinstance(right, int):
+                    continue
+                if event[0] == "if":
+                    right, sign = 0, "!="
+                sources = values(left)
+                if ("action",) in sources and sign == "==" and 0 <= right < len(SKILLS):
+                    skills.add(right)
+                if any(isinstance(source, tuple) and source[0] == "pid_of" for source in sources) and sign == "==" and right > 0:
+                    items.add(right)
+                for source in sources:
+                    if isinstance(source, tuple) and source[0] == "gvar":
+                        flags.setdefault(source[1], []).append((sign if (left, right) == sides or event[0] == "if" else {"<": ">", ">": "<", "<=": ">=", ">=": "<="}.get(sign, sign), right))
+                    if isinstance(source, tuple) and source[0] == "has_skill" and isinstance(source[1], int) and 0 <= source[1] < len(SKILLS):
+                        needs.append({"skill": SKILLS[source[1]], "against": right})
+    if skills:
+        out["skills"] = sorted(SKILLS[number] for number in skills)
+    if items:
+        out["items"] = [{"pid": pid, "item": item_name(pid)} for pid in sorted(items)]
+    if carried:
+        out["carried"] = [{"pid": pid, "item": item_name(pid)} for pid in sorted(carried)]
+    if any(event[0] == "roll" for event in events):
+        out["roll"] = True
+    if needs:
+        out["compares_skill"] = [dict(pair) for pair in sorted(set(tuple(sorted(need.items())) for need in needs))]
+    experience = sorted(set(number for event in events if event[0] == "xp" for number in numbers(event[1]) if number > 0))
+    if experience:
+        out["xp"] = experience[-1]
+    if flags:
+        out["reads"] = dict((str(flag), sorted(set(tests))) for flag, tests in flags.items())
+        out["sets"] = dict((str(flag), numbers_set) for flag, numbers_set in (
+            (flag, sorted(set(number for event in events if event[0] == "set" and event[1] == flag for number in numbers(event[2])))) for flag in flags) if numbers_set)
+
+    def lines(value, depth=0):
+        if isinstance(value, tuple) and value[0] == "msg" and isinstance(value[1], int):
+            return [value[1]]
+        if isinstance(value, tuple) and value[0] == "sum" and depth < 6:
+            return lines(value[1], depth + 1) + lines(value[2], depth + 1)
+        return []
+    said = []
+    for event in events:
+        if event[0] == "says":
+            text = " ... ".join(messages[number] for number in lines(event[1]) if number in messages)
+            if text and text not in said:
+                said.append(text)
+    if said:
+        out["says"] = [text[:110] for text in said[:8]]
+    return out
+
+
+def holds(test, value):
+    sign, number = test
+    return {"==": value == number, "!=": value != number, "<": value < number, ">": value > number, "<=": value <= number, ">=": value >= number}[sign]
+
+
+def things(bridge, dialogs, out_path):
+    """Things that make an item when a skill or an item is used on them (or
+    a hand): agent/knowledge/things.json, by the name of the thing's script.
+    For each: `thing_of`, the thing's own description from the list of the
+    game's scripts, and - when the script reads a flag of the game before it
+    does anything - who sets that flag first: the conversation and the line
+    of it, with what that line takes and gives. That is how a part carried
+    to a mechanic and the suit of armour on his worktable belong together.
+    Run after `build` (it reads the dialogs built there). Returns the count."""
+    names = opcode_names()
+    gvars = gvar_names()
+    listing = bridge.call("read_file", path="scripts\\scripts.lst")
+    described = {}
+    if listing.get("ok"):
+        for line in base64.b64decode(listing["base64"]).decode("latin-1").splitlines():
+            if ";" in line:
+                described[os.path.splitext(line.split(";")[0].strip())[0].lower()] = line.split(";", 1)[1].split("#")[0].strip()
+    files = bridge.call("list_files", pattern="scripts\\*.int").get("files") or []
+    found = {}
+    setters = {}   # flag -> [(script, procedure, value)]
+    for name in sorted(files):
+        answer = bridge.call("read_file", path="scripts\\" + name)
+        if not answer.get("ok"):
+            continue
+        try:
+            script = Script(base64.b64decode(answer["base64"]), names)
+        except (ValueError, struct.error):
+            continue
+        base = os.path.splitext(name)[0].lower()
+        for proc in script.procs:
+            for event in script.walk(proc):
+                if event[0] == "set" and isinstance(event[2], int):
+                    setters.setdefault(event[1], []).append((base, proc["name"].lower(), event[2]))
+        if not any(proc["name"].lower() in THING_PROCS for proc in script.procs):
+            continue
+        messages = {}
+        text = bridge.call("read_file", path="text\\english\\dialog\\%s.msg" % base)
+        if text.get("ok"):
+            messages = parse_messages(base64.b64decode(text["base64"]))
+        entry = thing_of(script, messages)
+        if entry:
+            entry["thing"] = described.get(base, base)
+            found[base] = entry
+
+    for base, entry in found.items():
+        first = []
+        for flag, tests in (entry.get("reads") or {}).items():
+            flag = int(flag)
+            entry.setdefault("flags", {})[str(flag)] = gvars.get(flag, "flag %d" % flag)
+            for other, proc, value in setters.get(flag, []):
+                # Somebody else's doing that lets this thing go on: a value
+                # that passes a test the thing makes of the flag.
+                if other == base or not any(holds(test, value) for test in tests if test[0] != "!=" or test[1] == 0):
+                    continue
+                step = {"who": other, "sets": value}
+                step.update(line_to(dialogs.get(other) or {}, proc))
+                if step not in first:
+                    first.append(step)
+        if first:
+            # The furthest step first: the one that hands something over.
+            entry["first"] = sorted(first, key=lambda step: (-len(step.get("takes") or []), -step["sets"]))[:4]
+        entry.pop("reads", None)
+    with open(out_path, "w") as stream:
+        json.dump(found, stream, indent=0, sort_keys=True)
+    return len(found)
+
+
+def line_to(nodes, proc, depth=4):
+    """The line of a conversation that leads to the procedure `proc`, looked
+    for a few lines back past the ones that say nothing ("[more]"), and what
+    is taken and given on the way."""
+    path, target, seen = [], proc, set()
+    takes, gives = [], []
+
+    def note(name):
+        for effect in (nodes.get(name) or {}).get("effects") or []:
+            for mark, kept in (("an item changes hands (taken: ", takes), ("an item changes hands (given: ", gives)):
+                if effect.startswith(mark):
+                    kept += [name.strip() for name in effect[len(mark):-1].split(",") if name.strip() not in kept]
+    note(target)
+    for _ in range(depth):
+        seen.add(target)
+        source = next(((name, option) for name, node in sorted(nodes.items()) for option in node.get("options") or []
+                       if (option.get("leads_to") or "").lower() == target and name not in seen), None)
+        if source is None:
+            break
+        name, option = source
+        note(name)
+        text = (option.get("text") or "").strip()
+        if text and not text.startswith("["):
+            path.append(text)
+            break
+        target = name
+    out = {}
+    if path:
+        out["line"] = path[0]
+    if takes:
+        out["takes"] = takes
+    if gives:
+        out["gives"] = gives
+    return out
+
+
 # Procedures the game runs by itself (a person arming itself when its map is
 # entered, a trader filling its shelves): what they make is not handed to
 # the character in a conversation.
@@ -553,12 +946,18 @@ ATTACK_SKILLS = (None, "unarmed", "unarmed", "melee_weapons", "melee_weapons", "
 BURST_WAYS = (7, 8)
 
 
-def catalog(bridge, out_path):
+def catalog(bridge, out_path, made=None):
     """The armour and the weapons of the game, read from its item files
     (proto\\items): what each armour stops of every kind of damage, what each
-    weapon does and which skill it goes by, and in whose conversations the
-    thing is handed over. This is what "the best the game holds" is measured
-    by. Run after `build` (the names of the items and GIVEN come from it)."""
+    weapon does and which skill it goes by, in whose conversations the thing
+    is handed over, and which thing of the game makes it when a skill is used
+    on it (`made`: what `things` found). This is what "the best the game
+    holds" is measured by. Run after `build` (the names of the items and
+    GIVEN come from it)."""
+    makers = {}
+    for base, thing in (made or {}).items():
+        for item in thing.get("makes") or []:
+            makers.setdefault(item["pid"], []).append(base)
     listing = bridge.call("read_file", path="proto\\items\\items.lst")
     if not listing.get("ok"):
         raise SystemExit("cannot read the list of the game's items")
@@ -580,6 +979,8 @@ def catalog(bridge, out_path):
         entry = {"pid": pid, "name": name, "weight": weight, "cost": cost}
         if GIVEN.get(pid):
             entry["given_by"] = sorted(GIVEN[pid])
+        if makers.get(pid):
+            entry["made_by"] = sorted(makers[pid])
         if kind == 0 and len(body) >= 60:
             numbers = struct.unpack(">15i", body[:60])
             entry.update({"ac": numbers[0], "dr": list(numbers[1:8]), "dt": list(numbers[8:15])})
@@ -607,11 +1008,14 @@ def catalog(bridge, out_path):
     return len(armour), len(weapons)
 
 
-def survey_maps(bridge, out_path):
+def survey_maps(bridge, out_path, wanted=()):
     """Loads every map of the game (with its scripts switched off) and notes
-    where its exits lead, who lives there and what is locked."""
+    where its exits lead, who lives there and what is locked - and on which
+    level the things stand whose scripts are `wanted` (those that make an
+    item when a skill is used on them)."""
     bridge.call("key", key="n")
     bridge.call("key", key="t")
+    wanted = set(wanted)
     result = {}
     for index in range(0, 80):
         answer = bridge.call("kb_load_map", index=index, timeout=60)
@@ -629,11 +1033,43 @@ def survey_maps(bridge, out_path):
             continue
         # Encounter maps belong to no town; a visited map is reported as .SAV.
         wild = survey.get("name", "") in ("Desert", "Coast", "City Ruins", "Mountains", "Mountain", "Cavern", "Caves")
+        for level in survey["levels"]:
+            # Every scripted thing of a level is far too much for the atlas:
+            # only the ones worth walking to are kept.
+            scripted = level.pop("scripted", None) or {}
+            things_here = sorted(set(os.path.splitext(name)[0].lower() for name in scripted) & wanted)
+            if things_here:
+                level["things"] = things_here
         result[str(index)] = {"file": survey["file"].replace(".SAV", ".MAP"), "name": survey.get("name", ""),
                               "town": "" if wild else survey.get("town", ""), "levels": survey["levels"]}
     with open(out_path, "w") as stream:
         json.dump(result, stream, indent=0, sort_keys=True)
     return len(result)
+
+
+def place_things(things_path, maps_path):
+    """Writes into things.json where each thing stands, from the atlas."""
+    if not (os.path.exists(things_path) and os.path.exists(maps_path)):
+        return 0
+    with open(things_path) as stream:
+        found = json.load(stream)
+    with open(maps_path) as stream:
+        maps = json.load(stream)
+    placed = 0
+    for base, entry in found.items():
+        spots = [{"file": one["file"], "name": one.get("name", ""), "town": one.get("town", ""), "level": level["level"]}
+                 for one in sorted(maps.values(), key=lambda one: one.get("file", "")) for level in one.get("levels", []) if base in (level.get("things") or [])]
+        if spots:
+            entry["at"] = spots
+            placed += 1
+        elif not any("things" in level for one in maps.values() for level in one.get("levels", [])):
+            pass  # an atlas from before the things were surveyed: what is known stays
+        else:
+            entry.pop("at", None)
+    with open(things_path + ".new", "w") as stream:
+        json.dump(found, stream, indent=0, sort_keys=True)
+    os.replace(things_path + ".new", things_path)
+    return placed
 
 
 WORKING_FILES = (".SAV", ".DB", ".TMP", ".BAK")
@@ -709,15 +1145,38 @@ def main():
             scripts, options = build(bridge, out_path + ".new")
             os.replace(out_path + ".new", out_path)
             print("%d dialog scripts, %d options -> %s" % (scripts, options, out_path))
+            things_path = os.path.join(knowledge_dir, "things.json")
+            before = {}
+            if os.path.exists(things_path):
+                with open(things_path) as stream:
+                    before = json.load(stream)
+            with open(os.path.join(knowledge_dir, "dialogs.json")) as stream:
+                dialogs = json.load(stream)
+            count = things(bridge, dialogs, things_path + ".new")
+            with open(things_path + ".new") as stream:
+                made = json.load(stream)
+            for base, entry in made.items():
+                if (before.get(base) or {}).get("at"):
+                    entry["at"] = before[base]["at"]   # where it stands is the map survey's to say
+            with open(things_path + ".new", "w") as stream:
+                json.dump(made, stream, indent=0, sort_keys=True)
+            os.replace(things_path + ".new", things_path)
+            print("%d things that make an item when a skill, an item or a hand is used on them -> %s" % (count, things_path))
             out_path = os.path.join(knowledge_dir, "catalog.json")
-            armour, weapons = catalog(bridge, out_path + ".new")
+            armour, weapons = catalog(bridge, out_path + ".new", made)
             os.replace(out_path + ".new", out_path)
             print("%d kinds of armour, %d weapons -> %s" % (armour, weapons, out_path))
         if not args.dialogs_only:
+            things_path = os.path.join(knowledge_dir, "things.json")
+            wanted = ()
+            if os.path.exists(things_path):
+                with open(things_path) as stream:
+                    wanted = tuple(json.load(stream))
             out_path = os.path.join(knowledge_dir, "maps.json")
-            maps = survey_maps(bridge, out_path + ".new")
+            maps = survey_maps(bridge, out_path + ".new", wanted)
             os.replace(out_path + ".new", out_path)
             print("%d maps -> %s" % (maps, out_path))
+            print("%d of the things found on a map" % place_things(things_path, out_path))
     finally:
         bridge.close()
         process.terminate()

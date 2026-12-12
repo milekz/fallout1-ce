@@ -2951,6 +2951,15 @@ void write_world(JsonWriter& w, const Request& request)
                     w.kbool("trades", true);
                 }
             }
+            {
+                // The script a person runs: what the game's files know of
+                // it beyond its conversation (one man of the Brotherhood
+                // takes a certain part from whoever carries it past him).
+                std::string script = object_script_name(obj);
+                if (!script.empty()) {
+                    w.kstr("script", script);
+                }
+            }
             if (isPartyMember(obj)) {
                 w.kbool("party_member", true);
                 Object* armor = inven_worn(obj);
@@ -3093,10 +3102,20 @@ void write_world(JsonWriter& w, const Request& request)
                 }
                 w.endArray();
             }
-        } else if (things[index].kind == "item") {
-            // Some furniture counts as an item and weighs far more than
-            // anybody can carry.
-            w.kint("weight", item_weight(obj));
+        } else if (things[index].kind == "item" || things[index].kind == "scenery") {
+            if (things[index].kind == "item") {
+                // Some furniture counts as an item and weighs far more than
+                // anybody can carry.
+                w.kint("weight", item_weight(obj));
+            }
+            // A thing that runs a script may answer to a skill or an item
+            // used on it (a broken suit of armour that the Repair skill
+            // mends): the script is named, and what it may do is in the
+            // knowledge built from the game's files (knowledge/things.json).
+            std::string script = object_script_name(obj);
+            if (!script.empty()) {
+                w.kstr("script", script);
+            }
         } else if (things[index].kind == "container") {
             w.kbool("locked", obj_is_locked(obj));
             w.kint("items", obj->data.inventory.length);
@@ -3445,12 +3464,28 @@ void write_survey(JsonWriter& w)
         }
         if (count > 0) obj_delete_list(list);
 
+        // The things of the level that run a script, by the script: where
+        // a thing stands that a skill or an item can be used on.
+        std::map<std::string, int> scripted;
         count = obj_create_list(-1, elevation, OBJ_TYPE_ITEM, &list);
         for (int index = 0; index < count; index++) {
             if (item_get_type(list[index]) == ITEM_TYPE_CONTAINER) {
                 containers++;
             } else {
                 items++;
+            }
+            std::string script = object_script_name(list[index]);
+            if (!script.empty()) {
+                scripted[script]++;
+            }
+        }
+        if (count > 0) obj_delete_list(list);
+
+        count = obj_create_list(-1, elevation, OBJ_TYPE_SCENERY, &list);
+        for (int index = 0; index < count; index++) {
+            std::string script = object_script_name(list[index]);
+            if (!script.empty()) {
+                scripted[script]++;
             }
         }
         if (count > 0) obj_delete_list(list);
@@ -3491,6 +3526,12 @@ void write_survey(JsonWriter& w)
         w.kint("locked_doors", lockedDoors);
         w.kint("containers", containers);
         w.kint("loose_items", items);
+        w.key("scripted");
+        w.beginObject();
+        for (std::map<std::string, int>::iterator it = scripted.begin(); it != scripted.end(); ++it) {
+            w.kint(it->first.c_str(), it->second);
+        }
+        w.endObject();
         w.endObject();
     }
     w.endArray();
@@ -4524,11 +4565,30 @@ void execute_world(const Request& request)
 
     if (cmd == "kb_load_map") {
         // Knowledge building only: look at a map without living through it.
+        // The cursor is parked on the interface bar first. While a map is
+        // read the game keeps the cursor alive, and for a cursor over the
+        // map that means redrawing the hexes under it - with pictures that
+        // are being read at that very moment (the game closed on the ninth
+        // map of the survey, deep in drawing within reading within drawing).
+        mouse_set_position((scr_size.ulx + scr_size.lrx) / 2, scr_size.lry - 8);
+        if (isInCombat()) {
+            // A map cannot be changed under a fight in progress: everything
+            // the fight holds on to would be gone.
+            fail_action("a fight is on: no map can be loaded for a look now");
+            return;
+        }
         scr_disable();
         if (map_load_idx(request.num("index", -1)) == -1) {
             fail_action("cannot load that map");
             return;
         }
+        // Loading a map switches its scripts back on and runs the ones for
+        // entering it, and on some maps those start a fight at once (a camp
+        // of raiders on the coast): the next map was then loaded in the
+        // middle of that fight, and the game closed. Off again, and what
+        // the scripts asked for while they were on is dropped.
+        scr_disable();
+        scripts_clear_state();
         tile_set_center(obj_dude->tile, TILE_SET_CENTER_REFRESH_WINDOW);
         return;
     }

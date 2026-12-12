@@ -359,9 +359,49 @@ class Lessons:
 class Knowledge:
     """Offline knowledge built by knowledge_build.py from the game's scripts."""
 
-    def __init__(self, path, maps_path=None):
+    def __init__(self, path, maps_path=None, things_path=None):
         self.dialogs = _load(path, {})
         self.maps = _load(maps_path, {}) if maps_path else {}
+        self.things = _load(things_path, {}) if things_path else {}
+
+    def thing(self, script):
+        """What is known of the thing that runs `script` (the name the game
+        gives for an object's script), or None."""
+        if not script:
+            return None
+        return self.things.get(os.path.splitext(os.path.basename(str(script).replace("\\", "/")))[0].lower())
+
+    # Procedures a person's script runs by itself, with nobody talking to it.
+    UNASKED = ("critter_p_proc", "map_update_p_proc", "timed_event_p_proc")
+
+    def taker_note(self, script, player=None):
+        """A warning for a person whose script, by itself and without a word
+        of conversation, takes away a thing the character carries right now
+        (a man of the Brotherhood and the part of a suit of armour: carried
+        past him it was lost, and the party thrown out). None otherwise."""
+        if not script or not player:
+            return None
+        nodes = self.dialogs.get(os.path.splitext(os.path.basename(str(script).replace("\\", "/")))[0].lower()) or {}
+        carried = set(item.get("name") for item in player.get("inventory") or [])
+        mark = "an item changes hands (taken: "
+        taken = []
+        for name in self.UNASKED:
+            for effect in (nodes.get(name) or {}).get("effects") or []:
+                if effect.startswith(mark):
+                    taken += [item.strip() for item in effect[len(mark):-1].split(",") if item.strip() in carried and item.strip() not in taken]
+        if not taken:
+            return None
+        return "THE GAME'S FILES: takes %s from whoever carries it within his sight, with no talk first - keep out of his sight while it is in your bag" % ", ".join(taken)
+
+    def thing_note(self, script, player=None):
+        """One line for a thing that makes an item when a skill is used on
+        it (or a hand laid on it): what, how, what has to be done first and
+        by whom, and what the game can answer. From the game's own files -
+        what may happen, not what will."""
+        entry = self.thing(script)
+        if not entry or not entry.get("makes"):
+            return None
+        return thing_text(entry, player)
 
     def atlas(self, town, everything):
         """Lines describing the maps of the game: the current town in detail,
@@ -459,6 +499,46 @@ class Knowledge:
                 break
             texts.append(text)
         return "further on this may come: " + "; ".join(texts)
+
+
+def thing_text(entry, player=None, place=False):
+    """The words for one entry of things.json (see knowledge_build.things)."""
+    ways = []
+    for skill in entry.get("skills") or []:
+        level = ((player or {}).get("skills") or {}).get(skill.replace(" ", "_"))
+        ways.append("the %s skill used on it%s" % (skill.capitalize(), " (yours: %d%%)" % level if level is not None else ""))
+    if "hand" in (entry.get("ways") or []):
+        ways.append("a hand laid on it (use)")
+    made = " and ".join(sorted(set(item["item"] for item in entry["makes"])))
+    text = "%s makes %s (it lands %s)" % (" or ".join(ways) or "using it", made, entry["makes"][0].get("lands", "by it"))
+    if entry.get("roll"):
+        text += " when a roll of the skill passes"
+    if entry.get("xp"):
+        text += ", +%d XP" % entry["xp"]
+    first = []
+    for step in (entry.get("first") or [])[:2]:
+        words = "%s's conversation" % step["who"].split("~")[0].capitalize()
+        if step.get("line"):
+            words += ", the line '%s'" % step["line"][:60]
+        deeds = (["takes " + ", ".join(step["takes"])] if step.get("takes") else []) + (["gives " + ", ".join(step["gives"])] if step.get("gives") else [])
+        if deeds:
+            words += " (%s)" % "; ".join(deeds)
+        first.append(words)
+    if first:
+        text += ". FIRST, or it does nothing: " + "; or ".join(first)
+    for need in (entry.get("compares_skill") or [])[:2]:
+        text += ". It compares your %s with %d" % (need["skill"].capitalize(), need["against"])
+    if entry.get("roll") and entry.get("compares_skill"):
+        text += ". A failed roll may shut it until the skill is that high: code saves before the try, load_game takes a failed one back"
+    elif entry.get("roll"):
+        text += ". A roll that fails may cost something: code saves before the try"
+    says = [line for line in entry.get("says") or [] if line != "That does nothing." and "experience points" not in line][:4]
+    if says:
+        text += ". It can say: " + " / ".join("\"%s\"" % line[:90] for line in says)
+    if place and entry.get("at"):
+        text = "%s (%s) - %s" % (entry.get("thing", "a thing"), "; ".join("%s, %s level %d" % (spot.get("town") or spot.get("name") or "?", os.path.splitext(spot["file"])[0], spot["level"])
+                                                                              for spot in entry["at"][:2]), text)
+    return text
 
 
 def static_roll(notes):

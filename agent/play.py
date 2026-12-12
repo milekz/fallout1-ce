@@ -54,6 +54,8 @@ How the game is run for you:
 - Places are connected through EXITS; travelling between towns happens on the world map. A town has several maps. Its town map offers only the entrances the character has already walked into, so a part of the town not visited yet is NOT reached from the town map: it is reached on foot, through the EXIT of a neighbouring map that names it. Leave by "town map" only to go to a part already known or out of the town.
 - The pilot can rest (hours, or until healed) where no enemies are near: it heals but costs game time.
 - Trading: in a conversation the pilot can call barter, then trade(give, take). Caps are pid 41. Sell loot you do not need; buy stimpaks, ammo, better weapons and armor.
+- Things a skill gets something from: an OBJECTS line that ends with "THE GAME'S FILES: ..." is a thing that makes an item when a skill is used on it (a broken suit of armour that the Repair skill mends) - with what has to be done FIRST and by whom (a part carried to a mechanic, a line of his conversation), the roll, and what the thing can answer. STRENGTH names such a thing as "MADE, not handed over" where the best armour or a better weapon comes from one. It is read from the game's own files: what may happen, not a promise. A CRITTERS line that ends with "THE GAME'S FILES: takes ..." is somebody who takes a thing the character carries as soon as he sees it, with no conversation: plan the way so that he never sees the character while the thing is in the bag (another entrance, another lift, the far side of a wall). Such a roll may be allowed only once, so raise the skill first where that costs little (a book that teaches it is read by code), and when the try fails load_game takes it back - code saves before the try.
+
 - Spare things: throwing a thing away is throwing money away. What the character has no use for goes, in this order: 1) to a companion it makes stronger - a weapon it can use that hits harder than the one it fights with, ammunition for the weapon it fights with, stimpaks (YOUR COMPANIONS says what each fights with, what it carries and how much room it has) - or to one with room, to carry it to a trader; 2) to a trader, sold - and what the companions carry and do not fight with is sold too (take_item it back at the trader's); 3) on the ground with drop_item, only when neither is at hand and the weight stops the party. What is dropped is written down with its place under THINGS LEFT BEHIND: when the party passes there with room in the bag, it is fetched and sold. Never advise throwing away what can be given or sold.
 - Levelling is automatic: code spends skill points and picks perks by a plan made before the game.
 - Habits done by code: the best armor the character carries is put on; after a fight that was won the best weapon goes back in hand and is reloaded, and the bodies nearby are searched. So a weapon is drawn after every fight: in a town that does not allow drawn weapons have the pilot holster it again.
@@ -110,6 +112,7 @@ Rules:
 - Do not save as a routine: code saves at sensible moments (see SAVED GAMES). save_game is for a moment you judge special.
 - Do not go back to a trader listed under TRADERS SEEN without the thing you want: looking again changes nothing.
 - Take what THINGS TO TAKE HERE lists (search, pick_up) when nothing more urgent is at hand, and before leaving a map.
+- An OBJECTS line that ends with "THE GAME'S FILES: ..." is a thing that makes an item when a skill is used on it: do first what it says has to be done FIRST (a line of somebody's conversation, a thing handed over), then use_skill on the thing itself. When the answer is that the game said nothing, the skill was not used: stand next to the thing and try again. When the roll fails and the item matters, load_game at once (code saved before the try) and try again. A CRITTERS line that ends with "THE GAME'S FILES: takes ..." is somebody who takes that thing from your bag on sight: never walk where he can see you while you carry it.
 - A thing you do not need is never just thrown away: first give_item it to a companion it makes stronger or who has room for it, then sell it to a trader; drop_item is the last resort (its first call names those two ways, the same call again leaves the thing and writes the place down). Pick up what THINGS LEFT BEHIND lists on the map you are on when there is room in the bag.
 - EASY FIGHTS HERE are free experience: take them with request_fight unless the strategist says otherwise.
 - In a town work through TOWN CHECKLIST (open quests, people not spoken to, places not entered) rather than leaving early: quests are where experience comes from.
@@ -331,7 +334,8 @@ class Run:
         self.lessons = memory.Lessons(os.path.join(memory_dir, "lessons.json"), int((self.cfg.get("lessons") or {}).get("max", 60)),
                                       int((self.cfg.get("lessons") or {}).get("per_creature", 3)), int((self.cfg.get("lessons") or {}).get("per_run", 20)))
         # Read from the game's own files, not learned: always available.
-        self.knowledge = memory.Knowledge(os.path.join(knowledge_dir, "dialogs.json"), os.path.join(knowledge_dir, "maps.json"))
+        self.knowledge = memory.Knowledge(os.path.join(knowledge_dir, "dialogs.json"), os.path.join(knowledge_dir, "maps.json"),
+                                          os.path.join(knowledge_dir, "things.json"))
         # The armour and weapons of the game from its own files, and the fights that were lost (kept like the journal about creatures).
         self.strength = strength.Strength(os.path.join(knowledge_dir, "catalog.json"), os.path.join(memory_dir, "garrisons.json"))
         self.gvar_names = load_gvar_names()
@@ -675,7 +679,9 @@ class Run:
         return self.cfg["combat"]["played_by"] == "model" or combat.stalled()
 
     def context_text(self, obs, for_pilot, history=None):
-        opts = {"ascii_map": not self.args.no_ascii_map, "combat_detail": self.pilot_fights(), "seen_maps": self.state.get("seen_maps")}
+        opts = {"ascii_map": not self.args.no_ascii_map, "combat_detail": self.pilot_fights(), "seen_maps": self.state.get("seen_maps"),
+                "thing_note": lambda thing: self.knowledge.thing_note(thing.get("script"), obs.get("player")),
+                "critter_note": lambda critter: self.knowledge.taker_note(critter.get("script"), obs.get("player"))}
         if obs.get("dialog"):
             self.dialogs.annotate(obs["dialog"], self.knowledge, obs.get("player"))
         parts = [render.render(obs, self.world, opts)]
@@ -2099,7 +2105,7 @@ class Run:
     def search_body(self, body_id):
         """Walks up to a body and takes what it carries: (ok, text)."""
         ctx = {"bridge": self.bridge, "obs": self.bridge.observe(), "cfg": merge(self.cfg, self.cfg["combat"]), "world": self.world,
-               "log": lambda text: self.log(text, "red"), "saves": self.saves, "state": self.state, "people": self.people}
+               "log": lambda text: self.log(text, "red"), "saves": self.saves, "state": self.state, "people": self.people, "knowledge": self.knowledge}
         try:
             outcome = tools.execute("search", {"id": body_id}, ctx)
         except bridge_module.BridgeError:
@@ -2321,7 +2327,7 @@ class Run:
                 self.log("  said: \"%s\"" % chosen["text"].lstrip("* ").strip(), "yellow")
 
         ctx = {"bridge": self.bridge, "obs": obs, "cfg": merge(self.cfg, self.cfg["combat"]), "world": self.world, "log": lambda text: self.log(text, "red"),
-               "saves": self.saves, "state": self.state, "people": self.people}
+               "saves": self.saves, "state": self.state, "people": self.people, "knowledge": self.knowledge}
         guarded = self.owned_container(call, obs)
         aimed = self.aimed_at(call, obs)
         crime = self.crime(call, obs)

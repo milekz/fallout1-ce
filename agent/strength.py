@@ -79,6 +79,9 @@ def _trim(critter):
 class Strength:
     def __init__(self, catalog_path, book_path):
         self.catalog = _load(catalog_path, {})
+        # The things of the game that make an item when a skill is used on
+        # them (knowledge_build.things): where an armour is MADE.
+        self.things = _load(os.path.join(os.path.dirname(catalog_path), "things.json"), {})
         self.book_path = book_path
         self.book = _load(book_path, {})   # place -> the opponents that beat the party there
         self.pending = None                # the fight in progress
@@ -322,10 +325,14 @@ class Strength:
         rated.sort(key=lambda row: row[:2])
         return best, [row[2] for row in rated]
 
-    @staticmethod
-    def _where(entry, traders):
+    def _where(self, entry, traders):
         """Where a thing of the catalogue is to be had, as far as is known."""
         parts = []
+        for base in entry.get("made_by") or []:
+            thing = self.things.get(base)
+            if thing:
+                import memory
+                parts.append("MADE, not handed over: " + memory.thing_text(dict(thing, says=[]), None, place=True))
         if entry.get("given_by"):
             # The names are those of the game's script files, cut to eight letters ("michae~1" is a second Michael).
             names = []
