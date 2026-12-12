@@ -35,6 +35,7 @@ import render  # noqa: E402
 import route as route_module  # noqa: E402
 import review  # noqa: E402
 import saves as saves_module  # noqa: E402
+import spare  # noqa: E402
 import strength  # noqa: E402
 import tools  # noqa: E402
 
@@ -53,6 +54,7 @@ How the game is run for you:
 - Places are connected through EXITS; travelling between towns happens on the world map. A town has several maps. Its town map offers only the entrances the character has already walked into, so a part of the town not visited yet is NOT reached from the town map: it is reached on foot, through the EXIT of a neighbouring map that names it. Leave by "town map" only to go to a part already known or out of the town.
 - The pilot can rest (hours, or until healed) where no enemies are near: it heals but costs game time.
 - Trading: in a conversation the pilot can call barter, then trade(give, take). Caps are pid 41. Sell loot you do not need; buy stimpaks, ammo, better weapons and armor.
+- Spare things: throwing a thing away is throwing money away. What the character has no use for goes, in this order: 1) to a companion it makes stronger - a weapon that hits harder than the one it fights with, ammunition for that weapon, stimpaks (YOUR COMPANIONS says what each fights with, what it carries and how much room it has) - or to one with room, to carry it to a trader; 2) to a trader, sold - and what the companions carry and do not fight with is sold too (take_item it back at the trader's); 3) on the ground with drop_item, only when neither is at hand and the weight stops the party. What is dropped is written down with its place under THINGS LEFT BEHIND: when the party passes there with room in the bag, it is fetched and sold. Never advise throwing away what can be given or sold.
 - Levelling is automatic: code spends skill points and picks perks by a plan made before the game.
 - Habits done by code: the best armor the character carries is put on; after a fight that was won the best weapon goes back in hand and is reloaded, and the bodies nearby are searched. So a weapon is drawn after every fight: in a town that does not allow drawn weapons have the pilot holster it again.
 - Books that teach a skill (Big Book of Science, Dean's Electronics, First Aid Book, Scout Handbook, Guns and Bullets) are read by code as soon as the character has them: each raises its skill for good and costs a few hours. Never sell one unread; one that is still in the inventory afterwards has nothing left to teach and may be sold. They are worth buying when there is money to spare.
@@ -108,6 +110,7 @@ Rules:
 - Do not save as a routine: code saves at sensible moments (see SAVED GAMES). save_game is for a moment you judge special.
 - Do not go back to a trader listed under TRADERS SEEN without the thing you want: looking again changes nothing.
 - Take what THINGS TO TAKE HERE lists (search, pick_up) when nothing more urgent is at hand, and before leaving a map.
+- A thing you do not need is never just thrown away: first give_item it to a companion it makes stronger or who has room for it, then sell it to a trader; drop_item is the last resort (its first call names those two ways, the same call again leaves the thing and writes the place down). Pick up what THINGS LEFT BEHIND lists on the map you are on when there is room in the bag.
 - EASY FIGHTS HERE are free experience: take them with request_fight unless the strategist says otherwise.
 - In a town work through TOWN CHECKLIST (open quests, people not spoken to, places not entered) rather than leaving early: quests are where experience comes from.
 - ROUTE names the next stop of the journey. It is the strategist's: travel_to goes to that town and to no other. If the route looks wrong to you, call ask_strategist instead of trying another town.
@@ -261,6 +264,12 @@ def advice_of(reply):
     text = (reply.text or "").strip()
     broken = reply.finish == "length" or text.startswith(("{", "```"))
     return data, "" if broken else text[:600]
+
+
+STANDSTILL = ("THE FIGHT STANDS STILL: nobody has struck a blow for many turns. The code that plays fights tried to call this one off and to leave the map, "
+              "and neither worked: it has no move left. The turns of this fight are the pilot's until somebody is hit again (then the code fights on). "
+              "Ways out: go_to towards the enemy by another way or towards a way off the map (the fight ends when the map is left), end_combat "
+              "(works once no enemy wants to fight), end_turn to let the enemy come, or load_game when nothing else is left.")
 
 
 class Run:
@@ -563,8 +572,14 @@ class Run:
         if perks:
             self.bridge.call("perk_plan", names=",".join(perks))
         if self.args.resume and self.saves.newest():
-            ok, text = self.saves.load(0)
-            self.log("Loading the save of the previous run: %s" % ("ok" if ok else text), "dim")
+            if self.args.attach and self.bridge.observe(map=False).get("in_game"):
+                # The game that is open stands further than any save: a person
+                # has played it, or the models did until they were stopped.
+                # (Loading here threw away whatever the person had played.)
+                self.log("The open game is taken as it stands: no save is loaded.", "dim")
+            else:
+                ok, text = self.saves.load(0)
+                self.log("Loading the save of the previous run: %s" % ("ok" if ok else text), "dim")
 
     def observe(self):
         obs = self.bridge.observe()
@@ -642,11 +657,18 @@ class Run:
             self.log("STRENGTH: " + kept, "yellow")
             self.journal.record({"type": "strength", "step": self.state["step"], "kept": kept})
 
+    def pilot_fights(self):
+        """Whether the turns of a fight are the pilot's: by configuration, or
+        because the fight stands still and the code has no move left in it."""
+        return self.cfg["combat"]["played_by"] == "model" or combat.stalled()
+
     def context_text(self, obs, for_pilot, history=None):
-        opts = {"ascii_map": not self.args.no_ascii_map, "combat_detail": self.cfg["combat"]["played_by"] == "model", "seen_maps": self.state.get("seen_maps")}
+        opts = {"ascii_map": not self.args.no_ascii_map, "combat_detail": self.pilot_fights(), "seen_maps": self.state.get("seen_maps")}
         if obs.get("dialog"):
             self.dialogs.annotate(obs["dialog"], self.knowledge, obs.get("player"))
         parts = [render.render(obs, self.world, opts)]
+        if combat.stalled() and obs.get("in_game") and obs["combat"].get("active"):
+            parts.append(STANDSTILL)
 
         who = self.people.text(obs)
         if who:
@@ -654,6 +676,9 @@ class Run:
         road = marches.text(self.state, self.cfg)
         if road:
             parts.append(road)
+        left = spare.text(self.state, self.cfg, obs)
+        if left:
+            parts.append(left)
         # Counted for both (the walk to a stronghold is weighed by it), shown to the one who plans.
         strong = self.strength.text(obs, self.state, self.cfg, self.state.get("route"))
         if strong and not for_pilot:
@@ -853,9 +878,13 @@ class Run:
             # A full bag takes nothing more: say so instead of offering loot.
             heavy = sorted((item for item in player.get("inventory", []) if not item.get("equipped")),
                            key=lambda item: -item.get("weight", 0) * item.get("qty", 1))[:5]
+            rooms = ["%s %d lbs" % (critter["name"], spare.room(critter)) for critter in obs.get("critters", [])
+                     if critter.get("party_member") and not critter.get("dead") and spare.room(critter)]
             return ("YOU CARRY ALL YOU CAN (%d of %d lbs): nothing more can be picked up or taken from a container until the load is lighter. "
-                    "Sell what is not needed to a trader, hand heavy things to a companion (give_item), or leave the rest of this map's loot for later. "
-                    "Heaviest in the bag: %s." % (weight, most, ", ".join("%dx %s (%d lbs)" % (item.get("qty", 1), item["name"], item.get("weight", 0) * item.get("qty", 1)) for item in heavy)))
+                    "In this order: hand things to a companion they make stronger or who has room (give_item%s); sell what is not needed to a trader; "
+                    "leave the rest of this map's loot for later; drop_item only as the last resort (the place is written down). "
+                    "Heaviest in the bag: %s." % (weight, most, " - room: " + ", ".join(rooms) if rooms else "",
+                                                 ", ".join("%dx %s (%d lbs)" % (item.get("qty", 1), item["name"], item.get("weight", 0) * item.get("qty", 1)) for item in heavy)))
         found.sort()
         limit = int((self.cfg.get("loot_list") or {}).get("shown", 12))
         lines = ["  " + text for _dist, text in found[:limit]]
@@ -1342,7 +1371,7 @@ class Run:
         self.check_models()
         system = PILOT_SYSTEM.replace("LANGUAGE", self.language)
         user = self.context_text(obs, for_pilot=True)
-        tool_list = tools.tools_for(obs, self.cfg["combat"]["played_by"] == "model")
+        tool_list = tools.tools_for(obs, self.pilot_fights(), standstill=combat.stalled())
         reply = None
         for attempt in range(2):
             reply = self.ask("pilot", system, user if attempt == 0 else user + "\n\nYou must call exactly one tool now.", tools=tool_list, force_tool=True, images=self.frame("pilot"))
@@ -2200,8 +2229,10 @@ class Run:
             self.prev_obs = obs
             return
 
-        # Combat turns are played by code.
-        if obs["mode"] == "combat" and fighting and self.cfg["combat"]["played_by"] != "model":
+        # Combat turns are played by code - but for a fight that stands still
+        # with no move left for the code: its turns are the pilot's, until
+        # somebody is hit again.
+        if obs["mode"] == "combat" and fighting and self.cfg["combat"]["played_by"] != "model" and not combat.still_stalled(obs):
             if self.fight is not None:
                 self.fight["turns"] += 1
             hp_before = obs["player"]["hp"]
@@ -2209,6 +2240,10 @@ class Run:
             if self.bridge.call("ping").get("human"):
                 self.prev_obs = obs
                 return
+            if combat.stalled():
+                self.log("THE FIGHT STANDS STILL: the code has no move left in it - the pilot plays its turns", "bold")
+                self.need_strategy = ("the fight stands still: nobody has struck a blow for many turns, and the code could neither call the fight off nor "
+                                      "leave the map. The pilot plays the turns of this fight now - say how to get out of it")
             self.state["history"].append({"step": self.state["step"], "mode": "combat", "action": "(code) combat turn %d" % obs["combat"].get("turn", 0),
                                           "result": "; ".join(done)[:500] or "nothing to do", "effects": [], "ok": True})
             self.pending = self.state["history"][-1]
@@ -2307,6 +2342,9 @@ class Run:
                 raise
             except Exception as exc:  # a bad argument from the model must not end the run
                 outcome = tools.Outcome(False, "FAILED: %s" % exc)
+            if call["name"] == "pick_up" and outcome.ok and aimed is not None:
+                # What was left on the ground and is taken again is no longer left behind.
+                spare.picked_up(self.state, obs, aimed[1])
             if guarded is not None and outcome.ok and "take:" not in outcome.text:
                 player = obs["player"]
                 if player.get("carry_weight", 0) < player.get("carry_max", 10 ** 6) * 0.95:

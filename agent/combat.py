@@ -21,7 +21,7 @@ AIM_FLOOR = 0.5
 
 # What the combat code remembers within one fight.
 _fight = {"flares": set(), "sidesteps": 0, "swaps": 0, "flee": False, "good_turns": 0, "odds_turn": None, "odds_said": False, "melee_only": False,
-          "dropped": 0}
+          "dropped": 0, "no_return": False, "stand": False, "seen": None, "idle": 0, "quiet": 0, "stale": 0, "struck": False, "unreachable": set()}
 
 
 _asked_for = {"next": False}
@@ -60,11 +60,90 @@ def new_fight(goal=None):
     _fight["melee_only"] = False  # weak enemies: no ammunition spent on them
     _fight["dropped"] = 0      # attacks the game did not carry out
     _fight["through"] = {}     # doors on the way out: the direction each was come to from
+    _fight["seen"] = None      # how the fight stood when the last turn of ours began
+    _fight["idle"] = 0         # turns of ours in a row with nothing changed at all
+    _fight["quiet"] = 0        # turns of ours in a row with no blow struck by anybody
+    _fight["stale"] = 0        # how far the answer to that has gone: 1 calling the fight off, 2 leaving, 3 the pilot's
+    _fight["struck"] = False   # an attack of ours was carried out in the turn before
+    _fight["unreachable"] = set()  # enemies with no shot at them and no way to them
 
 
 def fleeing():
     """Whether the fight in progress is one the code is running from."""
     return bool(_fight.get("flee"))
+
+
+def _standing(obs, hostiles):
+    """How a fight stands when a turn of ours begins: the hit points of
+    everybody alive, and where the character and its enemies are."""
+    blows = (obs["player"]["hp"], tuple(sorted((critter["id"], critter.get("hp")) for critter in obs.get("critters", []) if not critter.get("dead"))))
+    place = (obs["player"].get("tile"), tuple(sorted((critter["id"], critter.get("tile"), critter.get("dist")) for critter in hostiles)))
+    return blows, place
+
+
+def _blow(before, now):
+    """Whether somebody was hit, or went down, between two looks at a fight
+    (hit points that went up are no blow: a stimpak, a rest)."""
+    if now[0] < before[0]:
+        return True
+    current = dict(now[1])
+    return any(key not in current or (hp is not None and current[key] is not None and current[key] < hp) for key, hp in before[1])
+
+
+def _turn_begins(obs, hostiles, cfg):
+    """Counts the turns of ours in a row in which nothing happened, and says
+    how far the answer to that goes now: 0 the fight is alive, 1 try to call
+    it off, 2 leave the map, 3 the code has no move left.
+
+    A fight can stand still for ever: the last enemy far off, out of range,
+    not coming, and no way to it. The code then ended its turn 640 times in a
+    row (the Military Base, decision 4946). Nothing changing at all for a few
+    turns, or nobody striking a blow for many, is such a fight."""
+    blows, place = _standing(obs, hostiles)
+    seen = _fight.get("seen")
+    if seen is not None:
+        _fight["quiet"] = 0 if _blow(seen[0], blows) else _fight.get("quiet", 0) + 1
+        # A turn in which the character attacked and missed is no standstill.
+        _fight["idle"] = _fight.get("idle", 0) + 1 if (blows, place) == seen and not _fight.get("struck") else 0
+    _fight["seen"] = (blows, place)
+    _fight["struck"] = False
+    idle, quiet = _fight.get("idle", 0), _fight.get("quiet", 0)
+    still = max(2, int(cfg.get("stalemate_turns", 4)))
+    many = max(still + 1, int(cfg.get("quiet_turns", 20)))
+    if quiet == 0:
+        _fight["stale"] = 0  # blows again: the fight is fought as any other
+        return 0
+    stage = 0
+    if idle >= 2 or quiet >= many:
+        stage = 1
+    if idle >= still or quiet >= many:
+        stage = 2
+    if (_fight.get("stale", 0) >= 2 and idle >= still) or quiet >= 2 * many:
+        stage = 3  # leaving was tried and nothing changes all the same
+    return stage
+
+
+def stalled():
+    """Whether the fight in progress stands still and the code has no move
+    left in it: its turns are the pilot's then."""
+    return _fight.get("stale", 0) >= 3
+
+
+def still_stalled(obs):
+    """Called while the pilot plays a fight the code gave up: once somebody
+    is hit again the fight is alive, and the code's once more."""
+    if not stalled():
+        return False
+    hostiles = [critter for critter in obs.get("critters", []) if critter.get("hostile") and not critter.get("dead")]
+    seen = _fight.get("seen")
+    if seen is not None and _blow(seen[0], _standing(obs, hostiles)[0]):
+        _fight["stale"] = 0
+        _fight["idle"] = 0
+        _fight["quiet"] = 0
+        _fight["seen"] = None
+        _fight["flee"] = False
+        return False
+    return True
 
 
 def hexes(tile, other):
@@ -758,6 +837,37 @@ def play_turn(bridge, cfg, log):
             log("    combat: " + done[-1])
             return answer
 
+        if _step == 0:
+            # A fight that stands still is not sat out for ever.
+            stage = _turn_begins(obs, hostiles, cfg)
+            if stage >= 1:
+                if _fight.get("stale", 0) < 1:
+                    _fight["stale"] = 1
+                    log("    combat: nothing changes in this fight (%d turns) - trying to call it off" % max(_fight["idle"], _fight["quiet"]))
+                act("end_combat")
+                check = bridge.observe(map=False)
+                if check["mode"] != "combat" or not (check.get("combat") or {}).get("active"):
+                    done.append("nothing changed in the fight for %d turns (the enemy out of reach and not coming): it was called off" % max(_fight["idle"], _fight["quiet"]))
+                    break
+            if stage >= 3:
+                if _fight.get("stale", 0) < 3:
+                    _fight["stale"] = 3
+                    text = ("the fight stands still (%d turns without a blow): calling it off and leaving were tried and changed nothing. "
+                            "The code has no move left here - the turns of this fight are the pilot's (attack, go_to, end_turn, end_combat, load_game)" % _fight["quiet"])
+                    log("    combat: " + text)
+                    done.append(text)
+                break  # the turn is not ended: it is the pilot's
+            if stage >= 2 and hostiles and _fight.get("stale", 0) < 2:
+                _fight["stale"] = 2
+                _fight["idle"] = 0
+                if not _fight["flee"]:
+                    _fight["flee"] = True
+                    _fight["no_return"] = True  # never turn back in this one
+                    _fight["stand"] = False
+                    text = "nothing changes in this fight and the game does not let it be called off: leaving by the way off the map"
+                    log("    combat: " + text)
+                    done.append(text)
+
         if not hostiles:
             # Nobody left to fight: try to end combat, otherwise pass.
             act("end_combat")
@@ -854,7 +964,7 @@ def play_turn(bridge, cfg, log):
 
         # 3. Pick a target: the one most likely to go down, closest first.
         def worth(critter):
-            return (critter.get("shot") != "ok", -critter.get("to_hit", 0), critter["hp"], critter["dist"])
+            return (critter.get("shot") != "ok", critter["id"] in _fight.get("unreachable", ()), -critter.get("to_hit", 0), critter["hp"], critter["dist"])
 
         target = sorted(hostiles, key=worth)[0]
         shot = target.get("shot", "ok")
@@ -965,6 +1075,7 @@ def play_turn(bridge, cfg, log):
                 act("end_turn")
                 break
             _fight["dropped"] = 0
+            _fight["struck"] = True
             continue
 
         # 8. No good shot: get closer if that can help, otherwise hold fire.
@@ -979,16 +1090,30 @@ def play_turn(bridge, cfg, log):
                 # in its hand and no shot fired (three deaths in a row).
                 spare = steps_left - cost
                 need = target["dist"] - max(1, attack.get("range", 1)) if shot == "out_of_range" else 2
-                steps = min(spare, max(1, need), target["dist"] - 3)
+                # Too far for a shot this turn whatever is kept back for it:
+                # then nothing is kept back, the whole turn is walked.
+                steps = min(steps_left if shot == "out_of_range" and need > spare else spare, max(1, need), target["dist"] - 3)
                 if steps <= 0:
                     act("end_turn")
                     break
                 order["steps"] = steps
             before = target["dist"]
-            if act("move_to", **order).get("ok"):
+            answer = act("move_to", **order)
+            if not answer.get("ok") and "steps" in order and "no short way" in str(answer.get("error")) and target["dist"] - steps_left >= 3:
+                # A game older than the walk of a few steps along the long way
+                # round: the whole turn is walked then, while that still ends
+                # well short of the enemy.
+                del order["steps"]
+                answer = act("move_to", **order)
+            if answer.get("ok"):
                 after = next((critter["dist"] for critter in bridge.observe(map=False).get("critters", []) if critter["id"] == target["id"]), before)
                 moved_without_gain = moved_without_gain + 1 if after >= before else 0
                 continue
+            if target["id"] not in _fight["unreachable"] and any(critter["id"] not in _fight["unreachable"] and critter["id"] != target["id"] for critter in hostiles):
+                # No shot at this one and no way to it: the others first.
+                _fight["unreachable"].add(target["id"])
+                continue
+            _fight["unreachable"].add(target["id"])
 
         act("end_turn")
         break

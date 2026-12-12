@@ -4,6 +4,7 @@ import time
 
 import combat
 import marches
+import spare
 import strength
 import medic
 import render
@@ -74,6 +75,10 @@ MAP_TOOLS = [
           {"id": ID}, ["id"]),
     _tool("order_companion", "Give one of YOUR COMPANIONS an order; code finds the right lines in the conversation with it. In this game companions cannot be told to wait: they follow until told to leave. Not every companion knows every order.",
           {"id": ID, "order": {"type": "string", "enum": sorted(ORDERS)}}, ["id", "order"]),
+    _tool("drop_item", "Leave an item from your bag on the ground where you stand - the LAST thing to do with what you do not need: first give_item it to a "
+          "companion it makes stronger or who has room, then sell it to a trader. The first call answers with what those two offer here; the same call "
+          "again leaves the item and writes the place down (THINGS LEFT BEHIND), to be fetched and sold later. Not for what is in the hands or worn.",
+          {"pid": PID, "qty": {"type": "integer", "description": "How many (default 1)."}}, ["pid"]),
     _tool("give_item", "Hand an item from your inventory to one of YOUR COMPANIONS (a weapon, ammo, stimpaks, things to carry). Always works.",
           {"id": ID, "pid": PID, "qty": {"type": "integer"}}, ["id", "pid"]),
     _tool("take_item", "Take an item back from one of YOUR COMPANIONS (pid from what it carries). Always works.",
@@ -172,11 +177,14 @@ OTHER_TOOLS = [
 ]
 
 
-def tools_for(obs, combat_by_model=False):
+def tools_for(obs, combat_by_model=False, standstill=False):
     mode = obs["mode"]
     if mode == "map":
         return MAP_TOOLS
     if mode == "combat":
+        if standstill:
+            # A fight the code could not get out of: a saved game is a way out too.
+            return COMBAT_TOOLS + [tool for tool in MAP_TOOLS if tool["function"]["name"] == "load_game"]
         return COMBAT_TOOLS if combat_by_model else OTHER_TOOLS
     if mode == "dialog":
         return DIALOG_TOOLS
@@ -388,6 +396,9 @@ def execute(name, args, ctx):
 
     if name in ("give_item", "take_item"):
         return companion_transfer(ctx, need_int("id"), need_int("pid"), need_int("qty"), name == "give_item")
+
+    if name == "drop_item":
+        return drop_item(ctx, need_int("pid"), need_int("qty"))
 
     if name in ("take", "plant"):
         pid = need_int("pid")
@@ -826,6 +837,41 @@ def steal_move(ctx, pid, qty, planting):
     if not info.get("moved"):
         return Outcome(False, "FAILED: there is no room for it (too heavy or too bulky). " + said)
     return Outcome(True, "%s %dx %s unnoticed. %s" % ("planted" if planting else "stole", info["moved"], item["name"], said))
+
+
+def drop_item(ctx, pid, qty):
+    """Leaves a thing on the ground - after the two better ways with it were
+    named (see spare.py) - and writes the place down."""
+    bridge = ctx["bridge"]
+    obs = ctx["obs"]
+    state = ctx.get("state")
+    if pid is None:
+        return Outcome(False, "FAILED: pid is required")
+    if obs.get("mode") != "map" or obs["combat"].get("active"):
+        return Outcome(False, "FAILED: things are left on the ground on a map, outside a fight")
+    item = next((entry for entry in obs["player"].get("inventory", []) if entry["pid"] == pid and not entry.get("equipped")), None)
+    if item is None:
+        return Outcome(False, "FAILED: you do not carry that item in the bag (what is in the hands or worn is not dropped; caps never)")
+    if pid == 41:
+        return Outcome(False, "FAILED: money is not left on the ground")
+    qty = max(1, min(int(qty or 1), int(item.get("qty", 1) or 1)))
+    if state is not None:
+        go_on, text = spare.ask(state, ctx["cfg"], obs, item, qty)
+        if not go_on:
+            return Outcome(False, text)
+    answer = bridge.call("drop", item=pid, qty=qty)
+    if not answer.get("ok"):
+        if "unknown command" in str(answer.get("error")):
+            return Outcome(False, "FAILED: this game cannot leave things on the ground yet. give_item it to a companion, or sell it to a trader.")
+        return Outcome(False, "FAILED: " + answer.get("error", "?"))
+    count = int(answer.get("dropped", qty))
+    tile = answer.get("tile", obs["player"].get("tile"))
+    where = ""
+    if state is not None:
+        entry = spare.dropped(state, obs, item, count, tile)
+        where = " (%s level %d, tile %s)" % (entry["map"], entry["level"], entry["tile"])
+    return Outcome(True, "left %dx %s on the ground here%s: written down under THINGS LEFT BEHIND, to be fetched and sold when the party passes by "
+                   "with room in the bag. You carry %s lbs now." % (count, item.get("name", "item"), where, answer.get("carry_weight", "?")))
 
 
 def companion_transfer(ctx, target_id, pid, qty, giving):

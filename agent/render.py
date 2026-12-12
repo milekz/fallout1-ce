@@ -354,6 +354,8 @@ def _companion_line(critter):
         arms["name"], arms["dmg"][0], arms["dmg"][1])
     if critter.get("armor"):
         text += ", wears " + critter["armor"]
+    if critter.get("carry_max") is not None:
+        text += ", room for %d lbs more" % max(0, critter["carry_max"] - critter.get("carry_weight", 0))
     if critter.get("knocked_out"):
         text += " [knocked out]"
     if critter["hp"] < critter["max_hp"] * 0.5:

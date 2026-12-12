@@ -2957,6 +2957,9 @@ void write_world(JsonWriter& w, const Request& request)
                 if (armor != NULL) {
                     w.kstr("armor", object_name(armor));
                 }
+                // How much more it can be given to carry.
+                w.kint("carry_weight", item_total_weight(obj));
+                w.kint("carry_max", stat_level(obj, STAT_CARRY_WEIGHT));
                 w.key("carries");
                 w.beginArray();
                 Inventory* carried = &(obj->data.inventory);
@@ -4106,8 +4109,9 @@ bool plan_route(int goal, std::vector<int>& route, int throughParty = 0, bool ac
 }
 
 // Walks along a planned route as far as the engine can path in one go.
-// Reports whether that leg ends at the destination.
-bool start_route(int goal, bool run, std::string& error)
+// Reports whether that leg ends at the destination. In a fight `maxSteps`
+// (when above zero) is the most hexes the leg may take.
+bool start_route(int goal, bool run, std::string& error, int maxSteps = 0)
 {
     Object* dude = obj_dude;
     std::vector<int> route;
@@ -4209,6 +4213,7 @@ bool start_route(int goal, bool run, std::string& error)
     Object* goalExit = exit_grid_at(goal, dude->elevation);
     int last = (int)route.size() - 1;
     int chosen = -1;
+    int chosenLength = 0;
     for (int index = last; index >= 1; index -= (index > 12 ? 4 : 1)) {
         int length = make_path(dude, dude->tile, route[index], legRotations, 1);
         if (length <= 0) {
@@ -4231,6 +4236,7 @@ bool start_route(int goal, bool run, std::string& error)
 
         if (!crosses) {
             chosen = index;
+            chosenLength = length;
             break;
         }
     }
@@ -4240,11 +4246,25 @@ bool start_route(int goal, bool run, std::string& error)
         return false;
     }
 
+    // In a fight a leg is as long as the action points allow, or as short as
+    // the order says. The game walks to a free hex for as long as there are
+    // action points, whatever number comes with the order: the leg itself is
+    // cut to the hex that many steps along it.
+    int legEnd = route[chosen];
+    int cutOff = 0;
+    if (isInCombat() && maxSteps > 0 && maxSteps < chosenLength) {
+        int tile = dude->tile;
+        for (int step = 0; step < maxSteps && step < (int)sizeof(legRotations); step++) {
+            tile = tile_num_in_direction(tile, legRotations[step], 1);
+        }
+        legEnd = tile;
+        cutOff = chosenLength - maxSteps;
+    }
+
     register_clear(dude);
     register_begin(ANIMATION_REQUEST_RESERVED);
     if (isInCombat()) {
-        // In a fight a leg is as long as the action points allow.
-        register_object_move_to_tile(dude, route[chosen], dude->elevation, available_ap(), 0);
+        register_object_move_to_tile(dude, legEnd, dude->elevation, available_ap(), 0);
     } else if (run) {
         register_object_run_to_tile(dude, route[chosen], dude->elevation, -1, 0);
     } else {
@@ -4256,7 +4276,7 @@ bool start_route(int goal, bool run, std::string& error)
         return false;
     }
 
-    g_action.extra = std::string("{\"arrived\":") + (chosen == last ? "true" : "false") + ",\"remaining\":" + std::to_string(last - chosen) + "}";
+    g_action.extra = std::string("{\"arrived\":") + (chosen == last && cutOff == 0 ? "true" : "false") + ",\"remaining\":" + std::to_string(last - chosen + cutOff) + "}";
     return true;
 }
 
@@ -4548,13 +4568,13 @@ void execute_world(const Request& request)
                     target->flags &= ~OBJECT_HIDDEN;
                 }
                 if (length <= 0) {
-                    if (request.has("steps")) {
-                        // A few steps for a better shot, not the long way round.
-                        fail_action("no short way towards it");
-                        return;
-                    }
+                    // With "steps" the long way round is walked no further
+                    // than that. (It used to be refused as "no short way":
+                    // with the last enemy 46 hexes off, out of range and not
+                    // coming, the fight code asked for six steps and ended
+                    // its turn 640 times in a row.)
                     std::string routeError;
-                    if (!start_route(target->tile, false, routeError)) {
+                    if (!start_route(target->tile, false, routeError, request.has("steps") ? ap : 0)) {
                         fail_action(routeError.empty() ? "no path to it" : routeError);
                     }
                     return;
@@ -6042,6 +6062,79 @@ void handle_request(const Request& request)
         w.beginObject();
         w.kint("id", id);
         w.kbool("ok", true);
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "drop") {
+        // {"cmd": "drop", "item": pid, "qty": n}: things from the bag go on
+        // the ground at the character's feet, one by one as from the
+        // inventory screen. Not what is in the hands or worn, and not money.
+        if (!in_game() || mode != AGENT_MODE_MAP || isInCombat()) {
+            send_error(id, "things are left on the ground on a map, outside a fight, with no other screen open");
+            return;
+        }
+        int pid = request.num("item", -1);
+        int wanted = request.num("qty", 1);
+        if (wanted < 1) {
+            wanted = 1;
+        }
+        if (pid == PROTO_ID_MONEY) {
+            send_error(id, "money is not left on the ground");
+            return;
+        }
+
+        int dropped = 0;
+        std::string name;
+        while (dropped < wanted) {
+            Inventory* inventory = &(obj_dude->data.inventory);
+            Object* item = NULL;
+            int before = 0;
+            for (int index = 0; index < inventory->length; index++) {
+                Object* candidate = inventory->items[index].item;
+                if (candidate->pid == pid && (candidate->flags & OBJECT_EQUIPPED) == 0) {
+                    if (item == NULL) {
+                        item = candidate;
+                    }
+                    before += inventory->items[index].quantity;
+                }
+            }
+            if (item == NULL) {
+                break;
+            }
+            if (name.empty()) {
+                name = object_name(item);
+            }
+            obj_drop(obj_dude, item);
+            // A script of the item may keep it where it is.
+            int after = 0;
+            for (int index = 0; index < inventory->length; index++) {
+                Object* candidate = inventory->items[index].item;
+                if (candidate->pid == pid && (candidate->flags & OBJECT_EQUIPPED) == 0) {
+                    after += inventory->items[index].quantity;
+                }
+            }
+            if (after >= before) {
+                break;
+            }
+            dropped++;
+        }
+
+        if (dropped == 0) {
+            send_error(id, name.empty() ? "you do not carry that item in the bag (what is in the hands or worn is not dropped)" : "the game does not let go of that item");
+            return;
+        }
+        intface_update_items(false);
+        tile_refresh_display();
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kint("dropped", dropped);
+        w.kstr("name", name);
+        w.kint("tile", obj_dude->tile);
+        w.kint("carry_weight", item_total_weight(obj_dude));
         w.endObject();
         net_send(w.s);
         return;

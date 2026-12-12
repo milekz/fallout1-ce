@@ -204,6 +204,12 @@
     "warn_again_after": 12,
     "comment": "STRENGTH: what the party is, against the best the game holds and against what has beaten it. Armour and weapons come from the game's item files (knowledge/catalog.json, written by knowledge_build.py): the armours that would stop clearly more than the one worn, the weapons the character's skills (from skill_floor percent) could use that would do clearly more than anything carried, with the people in whose conversations a thing is handed over and the traders seen selling it. Fights that were lost (a death, a companion killed, a flight on bad odds) are kept between games with their opponents (knowledge/garrisons.json); the safety check is run again against them (trials fights each) with the party as it stands, rested, and as it would stand in the best armour and with the strongest weapon. show: places shown, those on the route first. A walk to a town where the party was beaten is refused once while the check gives death better odds than victory (the same order within warn_again_after decisions goes through)."
   },
+  "spare": {
+    "enabled": true,
+    "ask_again_within": 30,
+    "shown": 8,
+    "comment": "SPARE THINGS. Throwing a thing away is throwing money away: what the character has no use for goes first to a companion it makes stronger or who has room for it (give_item), then to a trader (sold), and only then on the ground (drop_item). The order is kept by code: the first drop_item for a thing is refused with what the first two ways offer on the spot - which companion, and why; which traders are known - and the same order within ask_again_within decisions is carried out. What is dropped is written down with its map, level and tile and shown to both models as THINGS LEFT BEHIND (shown: at most this many, those on the map the party stands on first) until it is picked up again."
+  },
   "road": {
     "enabled": true,
     "min_stimpaks": 2,
@@ -250,7 +256,10 @@
     "save_ammo_win": 0.95,
     "save_ammo_death": 0.02,
     "comment": "aimed_shots: code aims at body parts when that deals more damage; aim_min_to_hit: the lowest chance to hit for an aimed shot; crit_value: how much more a critical hit is worth; burst: auto or never (a burst is never fired when a companion or a bystander stands in the spray). flee: at the start of each of its turns code weighs the odds, also in a fight it did not ask for, and when dying is likelier than winning and at least flee_death_chance it runs for the nearest way off the map; it turns back only when winning reaches flee_return_win. weapon_switch_gain: the weapon in hand is changed mid-fight only when another is this many times better (or the one in hand cannot be used), at most weapon_switches times a fight. easy_win, easy_death: a fight counts as easy (free experience, listed for the models) when the check gives at least this chance of winning and at most this chance of dying. save_ammo: against enemies that can be beaten hand to hand with at least save_ammo_win and at most save_ammo_death, no gun is used.",
-    "flee_from_towns": true
+    "flee_from_towns": true,
+    "stalemate_turns": 4,
+    "quiet_turns": 20,
+    "stalemate_comment": "A fight that stands still is not sat out for ever (the last enemy far off, out of range, not coming, no way to it: at the Military Base the code ended its turn 640 times in a row). Code counts its turns in a row in which nothing changed at all - nobody's hit points, nobody's place, no attack of its own - and those in which nobody was hit. After two turns of nothing it tries to call the fight off at the start of every turn; after stalemate_turns of nothing, or quiet_turns without a blow, it leaves by the way off the map; when that changes nothing for stalemate_turns more (or after twice quiet_turns without a blow) the turns of the fight are the pilot's (attack, go_to, end_turn, end_combat, load_game) until somebody is hit again."
   },
   "loop_guard": {
     "warn_after": 5
