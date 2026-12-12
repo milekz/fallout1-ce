@@ -571,8 +571,20 @@ class Run:
         perks = (self.cfg.get("perk_plan") or [])
         if perks:
             self.bridge.call("perk_plan", names=",".join(perks))
+        open_game = bool(self.args.attach and self.bridge.observe(map=False).get("in_game"))
+        if self.args.attach:
+            # A game that was open before this player joined has a past: the
+            # game keeps its last few hundred messages and events and hands
+            # them all to whoever asks first. They are not this player's
+            # doing. (A death of the morning, long counted, was counted a
+            # second time on joining in the afternoon, and every blow of the
+            # day went into the book of creatures twice.)
+            past = self.bridge.drain()
+            if past["messages"] or past["events"]:
+                self.log("The game's past is set aside: %d messages and %d events from before this player joined." % (
+                    len(past["messages"]), len(past["events"])), "dim")
         if self.args.resume and self.saves.newest():
-            if self.args.attach and self.bridge.observe(map=False).get("in_game"):
+            if open_game:
                 # The game that is open stands further than any save: a person
                 # has played it, or the models did until they were stopped.
                 # (Loading here threw away whatever the person had played.)
