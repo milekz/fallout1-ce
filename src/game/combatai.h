@@ -50,6 +50,8 @@ int combat_ai_num();
 char* combat_ai_name(int packetNum);
 Object* ai_danger_source(Object* critter);
 Object* ai_search_inven(Object* critter, int check_action_points);
+bool ai_weapon_fits(Object* critter, Object* weapon, int* why);
+Object* ai_choice_of_weapons(Object* critter);
 void combat_ai_begin(int critters_count, Object** critters);
 void combat_ai_over();
 Object* combat_ai(Object* critter, Object* target);

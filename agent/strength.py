@@ -138,8 +138,13 @@ class Strength:
         entry, self.pending = self.pending, None
         if not entry or not entry["foes"]:
             return None
-        alive = set(critter["name"] for critter in combat.companions(obs, radius=99)) if obs.get("in_game") else set()
-        lost = [name for name in entry["friends"] if name not in alive] if obs.get("in_game") else []
+        # Who of the companions is missing can be told only on a map: a look
+        # at the world map shows nobody, and a fight the character walked
+        # away from to the world map was kept as "Katja and Tycho died" while
+        # both stood there alive, having won it.
+        on_a_map = bool(obs.get("in_game") and obs.get("mode") in ("map", "combat") and obs.get("map"))
+        alive = set(critter["name"] for critter in combat.companions(obs, radius=99)) if on_a_map else set()
+        lost = [name for name in entry["friends"] if name not in alive] if on_a_map else []
         if died:
             how = "the character died"
         elif lost:
@@ -157,6 +162,25 @@ class Strength:
         self.book[entry["key"]] = entry
         self.save()
         return "%s: %s against %s - kept, and weighed again from now on with the party as it stands" % (entry["place"], how, _crowd(entry["foes"]))
+
+    def enemy_ground(self, state):
+        """Where a party was beaten: ({map: names of those who did it}, the
+        towns that are strongholds). Whoever of them attacks is no townsman
+        who has turned on the character: they were never at peace with it.
+        A town is a stronghold when a party was beaten in it and nobody in
+        it trades with this party or has been good to it (the same test as
+        for the walk there: `way_in`)."""
+        maps, towns = {}, set()
+        traders = set(trader.get("town") for trader in ((state or {}).get("traders") or {}).values())
+        friends = set(friend.get("town") for friend in (((state or {}).get("people") or {}).get("friends") or []) if friend.get("kind") != "companion")
+        for key, entry in self.book.items():
+            if key.startswith("road/"):
+                continue
+            maps.setdefault(key.split("/")[0].upper(), set()).update(foe.get("name") for foe in entry.get("foes", []))
+            town = entry.get("town")
+            if town and town not in traders and town not in friends:
+                towns.add(town)
+        return maps, towns
 
     # ----- the odds against them today
 
@@ -368,9 +392,12 @@ class Strength:
 
         friends = combat.companions(obs, radius=99)
         if friends:
-            lines.append("  Companions (they cannot wear armour you give them; each fights with the best weapon it carries - give_item): " + "; ".join(
-                "%s, %d hit points, %s %d-%d" % (critter["name"], critter.get("max_hp", critter.get("hp", 0)), combat.companion_arms(critter)["name"],
-                                                 combat.companion_arms(critter)["dmg"][0], combat.companion_arms(critter)["dmg"][1]) for critter in friends) + ".")
+            import render
+            lines.append("  Companions (they cannot wear armour you give them; each fights with what it holds, and the game does not let every one of them "
+                         "use every weapon - what it cannot use is cargo): " + ". ".join(
+                "%s, %d hit points, %s %d-%d%s" % (critter["name"], critter.get("max_hp", critter.get("hp", 0)), combat.companion_arms(critter)["name"],
+                                                   combat.companion_arms(critter)["dmg"][0], combat.companion_arms(critter)["dmg"][1],
+                                                   render.companion_weapons_text(critter, player)) for critter in friends) + ".")
         else:
             lines.append("  Companions: none.")
 

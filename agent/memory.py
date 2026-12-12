@@ -284,9 +284,10 @@ class Lessons:
             return a.strip().lower() == b.strip().lower()
         return len(first & second) / float(len(first | second)) >= 0.7
 
-    def add(self, texts, topics, run="", day="", creatures=()):
+    def add(self, texts, topics, run="", day="", creatures=(), death=False):
         """Adds lessons; returns the ones that were new. `creatures` are the
-        enemies a lesson from a fight is about."""
+        enemies a lesson from a fight is about. `death`: the lesson was drawn
+        right after the character died - it is the last to make room."""
         fresh = []
         topics = sorted(set(str(topic).lower() for topic in topics if topic))
         creatures = sorted(set(str(name).lower() for name in creatures if name))
@@ -298,8 +299,12 @@ class Lessons:
             if known is not None:
                 known["confirmed"] = known.get("confirmed", 0) + 1
                 known["topics"] = sorted(set(known.get("topics", [])) | set(topics))
+                if death:
+                    known["death"] = True
                 continue
             self.items.append({"text": text, "topics": topics or ["general"], "run": run, "day": day, "confirmed": 0})
+            if death:
+                self.items[-1]["death"] = True
             fresh.append(text)
             # The same thing said in other words would pile up: about one
             # kind of creature only the newest few are kept, the confirmed
@@ -308,18 +313,22 @@ class Lessons:
                 def about():
                     return [index for index, item in enumerate(self.items) if creature in item.get("topics", []) and "fight" in item.get("topics", [])]
                 while len(about()) > self.per_topic:
-                    del self.items[min(about(), key=lambda index: (self.items[index].get("confirmed", 0), index))]
+                    del self.items[min(about(), key=lambda index: (bool(self.items[index].get("death")), self.items[index].get("confirmed", 0), index))]
         # A lesson with an author ("by": written after the causes of a stop
         # were looked into and measured) is never thrown out. Of the others
         # one game holds only so many - its own oldest unconfirmed ones make
         # room for its new ones, not what earlier games learned: 35 lessons
         # from 200 decisions of one game in trouble once pushed out half the
         # memory. Then, over the limit, the oldest unconfirmed ones go.
+        # What a death taught goes last of all: "do not roll the same gamble
+        # in the place that killed you" was written after the second death
+        # in one town and pushed out within 300 decisions by eighteen
+        # lessons about empty rooms - and the third death there followed.
         def loose(of_run=None):
             return [index for index, item in enumerate(self.items) if not item.get("by") and (of_run is None or item.get("run") == of_run)]
 
         def drop(candidates):
-            del self.items[min(candidates, key=lambda index: (self.items[index].get("confirmed", 0), index))]
+            del self.items[min(candidates, key=lambda index: (bool(self.items[index].get("death")), self.items[index].get("confirmed", 0), index))]
 
         while run and self.per_run and len(loose(run)) > self.per_run:
             drop(loose(run))

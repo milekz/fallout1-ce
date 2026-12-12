@@ -2967,6 +2967,54 @@ void write_world(JsonWriter& w, const Request& request)
                     write_item(w, carried->items[item].item, carried->items[item].quantity);
                 }
                 w.endArray();
+                // What it fights with is its own choice, and the game makes
+                // it by rules of its own: it keeps what is in its hand, and
+                // with empty hands it draws the dearest gun it CAN use - a
+                // companion handed a laser rifle went on stabbing with her
+                // knife, and the odds counted her with the rifle. So, of the
+                // weapons it carries: which the game would let it fight with
+                // (and why not the others), and which it would draw.
+                w.key("weapons_it_can_use");
+                w.beginArray();
+                for (int item = 0; item < carried->length; item++) {
+                    Object* thing = carried->items[item].item;
+                    if (item_get_type(thing) == ITEM_TYPE_WEAPON && ai_weapon_fits(obj, thing, NULL)) {
+                        w.vint(thing->pid);
+                    }
+                }
+                w.endArray();
+                w.key("weapons_it_cannot_use");
+                w.beginObject();
+                for (int item = 0; item < carried->length; item++) {
+                    Object* thing = carried->items[item].item;
+                    int why = 0;
+                    if (item_get_type(thing) == ITEM_TYPE_WEAPON && !ai_weapon_fits(obj, thing, &why)) {
+                        char pidText[16];
+                        snprintf(pidText, sizeof(pidText), "%d", thing->pid);
+                        w.kstr(pidText, why == 1 ? "body" : why == 2 ? "skill" : "arms");
+                    }
+                }
+                w.endObject();
+                // The same for the weapons in the character's own bag: which
+                // of them would be of use to this companion if handed over.
+                w.key("weapons_of_yours_it_can_use");
+                w.beginArray();
+                Inventory* mine = &(dude->data.inventory);
+                for (int item = 0; item < mine->length; item++) {
+                    Object* thing = mine->items[item].item;
+                    if (item_get_type(thing) == ITEM_TYPE_WEAPON && ai_weapon_fits(obj, thing, NULL)) {
+                        w.vint(thing->pid);
+                    }
+                }
+                w.endArray();
+                Object* inHand = inven_right_hand(obj);
+                if (inHand != NULL && item_get_type(inHand) == ITEM_TYPE_WEAPON) {
+                    w.kint("holds", inHand->pid);
+                }
+                Object* wouldDraw = ai_choice_of_weapons(obj);
+                if (wouldDraw != NULL) {
+                    w.kint("would_draw", wouldDraw->pid);
+                }
             }
             w.kstr("facing", kRotationNames[obj->rotation % ROTATION_COUNT]);
             // The hex behind its back: pockets are picked best from there.

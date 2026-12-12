@@ -346,12 +346,44 @@ def _carried_text(critter):
     return "; ".join(items) if items else "nothing"
 
 
-def _companion_line(critter):
+def companion_weapons_text(critter, player=None):
+    """What the game says about the weapons in a companion's bag, in a few
+    words: which of them it cannot fight with at all, what it would draw if
+    its hands were empty, and which of the character's own weapons would
+    make it stronger. Empty when the game does not say."""
+    import combat
+    can, cannot, draws = combat.companion_weapons(critter)
+    if can is None:
+        return ""
+    text = ""
+    arms = combat.companion_arms(critter)
+    fits = set(critter.get("weapons_of_yours_it_can_use") or [])
+    better = []
+    for item in (player or {}).get("inventory", []):
+        weapon = item.get("weapon") or {}
+        if item.get("pid") in fits and weapon.get("dmg_max") is not None and item["name"] not in better \
+                and weapon.get("dmg_min", 0) + weapon["dmg_max"] > (arms["dmg"][0] + arms["dmg"][1]) * 1.15:
+            better.append(item["name"])
+    if better:
+        text += "; of YOUR weapons it could use, and they hit harder: %s" % ", ".join(better[:4])
+    if cannot:
+        text += "; CANNOT use the %s it carries (cargo for a trader)" % ", ".join(item["name"] for item, _why in cannot[:6])
+    held = critter.get("holds")
+    if held is not None and draws is not None and draws["pid"] != held:
+        # Of all it carries the game would have it draw another weapon than
+        # the one it holds - but it keeps what it holds.
+        weapon = draws.get("weapon") or {}
+        text += "; with empty hands it would draw %s (%d-%d)" % (draws["name"], weapon.get("dmg_min", 0), weapon.get("dmg_max", 0))
+    return text
+
+
+def _companion_line(critter, player=None):
     import combat
     arms = combat.companion_arms(critter)
     text = "#%d %s HP %d/%d, %d hexes %s | fights with %s (%d-%d dmg)" % (
         critter["id"], critter["name"], critter["hp"], critter["max_hp"], critter["dist"], critter["dir"],
         arms["name"], arms["dmg"][0], arms["dmg"][1])
+    text += companion_weapons_text(critter, player)
     if critter.get("armor"):
         text += ", wears " + critter["armor"]
     if critter.get("carry_max") is not None:
@@ -531,7 +563,7 @@ def render(obs, world=None, opts=None):
         friends = [c for c in critters if c.get("party_member") and not c.get("dead")]
         if friends:
             lines.append("YOUR COMPANIONS (they follow you and fight on their own; give_item / take_item move things between you; to make one wait, leave or change tactics, talk to it):")
-            lines += ["  " + _companion_line(c) for c in friends]
+            lines += ["  " + _companion_line(c, obs.get("player")) for c in friends]
         if critters:
             lines.append("CRITTERS (nearest first, %d in total):" % len(critters))
             lines += ["  " + _critter_line(c, area_alias, combat.get("active"), opts.get("combat_detail", False)) for c in critters[:limit]]

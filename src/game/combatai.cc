@@ -719,6 +719,63 @@ static bool ai_can_use_weapon(Object* critter, Object* weapon, int hitMode)
     return true;
 }
 
+// Whether the game would let `critter` fight with `weapon` - the test its own
+// choice of a weapon is made by (ai_can_use_weapon), told apart for the agent
+// bridge: `why` is 0 when it can, 1 when its body has no way of holding such a
+// weapon (no pictures of it doing so), 2 when its skill with it is below what
+// its nature asks of an attack, 3 when its arms are crippled.
+bool ai_weapon_fits(Object* critter, Object* weapon, int* why)
+{
+    int damageFlags = critter->data.critter.combat.results;
+    int reason = 0;
+    if (((damageFlags & DAM_CRIP_ARM_LEFT) != 0 && (damageFlags & DAM_CRIP_ARM_RIGHT) != 0)
+        || ((damageFlags & DAM_CRIP_ARM_ANY) != 0 && item_w_is_2handed(weapon))) {
+        reason = 3;
+    } else if (!art_exists(art_id(OBJ_TYPE_CRITTER,
+                   critter->fid & 0xFFF,
+                   item_w_anim_weap(weapon, HIT_MODE_RIGHT_WEAPON_PRIMARY),
+                   item_w_anim_code(weapon),
+                   critter->rotation + 1))) {
+        reason = 1;
+    } else if (skill_level(critter, item_w_skill(weapon, HIT_MODE_RIGHT_WEAPON_PRIMARY)) < ai_cap(critter)->min_to_hit) {
+        reason = 2;
+    }
+    if (why != NULL) {
+        *why = reason;
+    }
+    return reason == 0;
+}
+
+// The weapon the game's own choice (ai_search_inven) would settle on among
+// everything `critter` carries, the one in its hand included: what it would
+// draw if its hands were empty. For the agent bridge.
+Object* ai_choice_of_weapons(Object* critter)
+{
+    int body_type = critter_body_type(critter);
+    if (body_type != BODY_TYPE_BIPED && body_type != BODY_TYPE_ROBOTIC) {
+        return NULL;
+    }
+
+    int index = -1;
+    Object* best = NULL;
+    while (true) {
+        Object* candidate = inven_find_type(critter, ITEM_TYPE_WEAPON, &index);
+        if (candidate == NULL) {
+            break;
+        }
+        if (!ai_can_use_weapon(critter, candidate, HIT_MODE_RIGHT_WEAPON_PRIMARY)) {
+            continue;
+        }
+        if (item_w_subtype(candidate, HIT_MODE_RIGHT_WEAPON_PRIMARY) == ATTACK_TYPE_RANGED
+            && item_w_curr_ammo(candidate) == 0
+            && ai_have_ammo(critter, candidate) == NULL) {
+            continue;
+        }
+        best = ai_best_weapon(best, candidate);
+    }
+    return best;
+}
+
 // 0x4299A0
 Object* ai_search_inven(Object* critter, int check_action_points)
 {

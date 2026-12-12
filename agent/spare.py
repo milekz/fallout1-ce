@@ -66,15 +66,23 @@ def takers(obs, item):
         if free is not None and free < weight:
             continue
         gain = None
+        unfit = False
         arms = combat.companion_arms(critter)
         weapon = item.get("weapon") or {}
         if weapon and weapon.get("dmg_max") is not None:
-            # What a companion fights with is its own choice among what it
-            # carries; a thing that hits harder than that is worth a try.
+            # What a companion fights with is the game's choice, not ours: it
+            # keeps what it holds, and it never draws what it cannot use. A
+            # weapon makes it stronger only when the game says it can use it
+            # (a Laser Rifle handed to one who fights with knives was counted
+            # as her weapon, and she went on with the knife).
+            fits = critter.get("weapons_of_yours_it_can_use")
             now = sum(arms.get("dmg") or (0, 0)) / 2.0
             new = (weapon.get("dmg_min", 0) + weapon["dmg_max"]) / 2.0
-            if new > now * 1.15:
-                gain = "it hits harder than the %s it fights with" % arms.get("name", "weapon")
+            if new > now * 1.15 and (fits is None or item.get("pid") in fits):
+                gain = "it can use it, and it hits harder than the %s it fights with%s" % (
+                    arms.get("name", "weapon"), " - but it keeps that in its hand: see YOUR COMPANIONS for what it would draw" if critter.get("holds") is not None else "")
+            elif fits is not None and item.get("pid") not in fits:
+                unfit = True
         elif item.get("type") == "ammo" or item.get("caliber") is not None:
             held = next((thing for thing in critter.get("carries", []) if thing.get("equipped") and (thing.get("weapon") or {}).get("caliber") is not None), None)
             if held is not None and held["weapon"]["caliber"] == item.get("caliber"):
@@ -82,6 +90,8 @@ def takers(obs, item):
         elif item.get("pid") in combat.STIMPAK_PIDS and not any(thing.get("pid") in combat.STIMPAK_PIDS for thing in critter.get("carries", [])):
             gain = "it carries no stimpak"
         why = gain or ("it has room for %d lbs more" % free if free is not None else "it can carry it to a trader")
+        if unfit:
+            why += " - only to carry: it cannot fight with it"
         found.append((0 if gain else 1, -(free or 0), critter, why))
     found.sort(key=lambda entry: entry[:2])
     return [(critter, why) for _rank, _free, critter, why in found]

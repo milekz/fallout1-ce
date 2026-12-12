@@ -1132,6 +1132,21 @@ def request_fight(target_id, reason, ctx):
     if win <= death or win < float(cfg.get("min_win_chance", 0.5)):
         return Outcome(False, "FIGHT DENIED by the safety check: " + odds + ". Get stronger, heal, find a better weapon, or avoid it.")
 
+    # Where the character has died before, a doubtful fight is not asked for
+    # again: one death may be bad luck, the same gamble taken once more in
+    # the same place is how a game ends there (the four guards of a town
+    # killed the character at "70%", and again at "57%").
+    state = ctx.get("state") or {}
+    place = (state.get("last_place") or [None])[0]
+    # (On the map of a town: the maps of the road are shared by every
+    # encounter of a kind of country, and a death on one says nothing of the next.)
+    died_here = len((state.get("deaths") or {}).get(place) or []) if place and (obs.get("map") or {}).get("town") else 0
+    floor = float(cfg.get("min_win_where_died", 0.8))
+    if died_here and win < floor:
+        return Outcome(False, "FIGHT DENIED by the safety check: " + odds + ". The character has already died %d time(s) in this place: here a fight is taken only when "
+                              "it is as good as won (win %d%% or more), not on a gamble. Get stronger first - a level, better armour, a weapon a companion can really "
+                              "use, both companions at your side and healed - or leave these opponents alone." % (died_here, round(floor * 100)))
+
     # A person saves before a fight that may well be lost.
     saves = ctx.get("saves")
     if saves is not None and saves.doubtful(win):

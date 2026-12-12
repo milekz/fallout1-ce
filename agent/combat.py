@@ -180,14 +180,27 @@ def fight_group(obs, firsts, cfg=None):
     return firsts, others
 
 
-# Maps whose people are known enemies: they attacked on sight before and are
-# kept on the run's list (people.py). Kept current by the game loop.
-ENEMY_PLACES = set()
+# Where known enemies are, kept current by the game loop. ENEMY_PLACES: a map
+# and the names of those on it who attacked on sight before (the run's list,
+# people.py) or beat a party there (the book of lost fights, strength.py).
+# ENEMY_TOWNS: the strongholds - every map of them is the enemy's, whoever it
+# is that attacks.
+ENEMY_PLACES = {}
+ENEMY_TOWNS = set()
 
 
-def known_enemies_here(obs):
-    name = str((obs.get("map") or {}).get("file", ""))
-    return name.rsplit(".", 1)[0].upper() in ENEMY_PLACES
+def known_enemies_here(obs, hostiles=None):
+    """True when those who attack here are known enemies and not the people
+    of a town that has turned on the character: anybody in a stronghold; on
+    another map only those known by name as enemies there (in a town with
+    one building of thugs the police are still the police)."""
+    game_map = obs.get("map") or {}
+    if game_map.get("town") and game_map.get("town") in ENEMY_TOWNS:
+        return True
+    names = ENEMY_PLACES.get(str(game_map.get("file", "")).rsplit(".", 1)[0].upper())
+    if names is None:
+        return False
+    return hostiles is None or all(critter.get("name") in names for critter in hostiles if critter.get("can_talk"))
 
 
 def town_turned_on(obs, hostiles):
@@ -604,22 +617,42 @@ def companions(obs, radius=15):
 
 
 def companion_arms(critter):
-    """What a companion will fight with: what it holds, or the best weapon it
-    carries (it draws one when a fight starts)."""
+    """What a companion will fight with, as the game says it: the weapon in
+    its hand, or - with empty hands - the one the game's own choice would
+    have it draw (the bridge asks the game for both).
+
+    Not the best thing in its bag: a companion keeps what it holds, and with
+    empty hands it draws only what it can use - its body has to have the
+    moves for such a weapon and its skill has to be high enough. Katja,
+    handed a Laser Rifle and a Plasma Pistol, went on stabbing with her
+    knife; counted with the rifle, a fight against four guards read 77% and
+    was really an even one, and the party walked into it."""
     threat = critter.get("threat") or {}
-    best = {"name": critter.get("weapon", "bare hands"), "dmg": (threat.get("dmg_min", 1), max(threat.get("dmg_min", 1), threat.get("dmg_max", 2))),
+    return {"name": critter.get("weapon", "bare hands"), "dmg": (threat.get("dmg_min", 1), max(threat.get("dmg_min", 1), threat.get("dmg_max", 2))),
             "ap": max(1, threat.get("ap_cost", 3)), "ranged": threat.get("range", 1) > 2, "kind": threat.get("kind", "normal")}
-    calibers = set(item.get("caliber") for item in critter.get("carries", []) if item.get("type") == "ammo")
-    for item in critter.get("carries", []):
-        weapon = item.get("weapon")
-        if item.get("type") != "weapon" or not weapon:
+
+
+def companion_weapons(critter):
+    """What the game says about the weapons a companion carries: (those it
+    could fight with, those it cannot and why, the one it would draw with
+    empty hands). Each a list of items of `carries`, the last one item or
+    None. All None when the game does not say (an older build of it)."""
+    if "weapons_it_can_use" not in critter:
+        return None, None, None
+    carried = [item for item in critter.get("carries", []) if item.get("type") == "weapon"]
+    fits = set(critter.get("weapons_it_can_use") or [])
+    why = critter.get("weapons_it_cannot_use") or {}
+    can, cannot, seen = [], [], set()
+    for item in carried:
+        if item["pid"] in seen:
             continue
-        if "ammo_max" in weapon and weapon.get("ammo", 0) <= 0 and weapon.get("caliber") not in calibers:
-            continue
-        if weapon.get("dmg_min", 0) + weapon.get("dmg_max", 0) > best["dmg"][0] + best["dmg"][1]:
-            best = {"name": item["name"], "dmg": (weapon.get("dmg_min", 0), max(weapon.get("dmg_min", 0), weapon.get("dmg_max", 1))),
-                    "ap": max(1, weapon.get("ap", 4)), "ranged": weapon.get("range", 1) > 2, "kind": weapon.get("dmg_kind", "normal")}
-    return best
+        seen.add(item["pid"])
+        if item["pid"] in fits:
+            can.append(item)
+        else:
+            cannot.append((item, why.get(str(item["pid"]), "")))
+    draws = next((item for item in carried if item["pid"] == critter.get("would_draw")), None)
+    return can, cannot, draws
 
 
 def estimate(obs, opponents, rounds=40, trials=400, seed=None, melee_only=False):
@@ -896,12 +929,15 @@ def play_turn(bridge, cfg, log):
             # caught the character at something) is not weighed at all: the
             # guards arrive, and they kill. Out, at once.
             townsfolk = town_turned_on(obs, hostiles)
-            if townsfolk and known_enemies_here(obs) and win >= float(cfg.get("flee_return_win", 0.7)) and win > death:
-                # A place of known enemies is no town that turns on the
-                # character: nobody there was at peace with it. A fight with
-                # them that is as good as won is fought like any other (the
-                # character ran from the sentries of the Military Base at
-                # win 96% while the Paladins beside it killed them).
+            if townsfolk and known_enemies_here(obs, hostiles):
+                # Known enemies are no town that turns on the character:
+                # they were never at peace with it. A fight with them is
+                # weighed like any other - fought when the odds are good,
+                # run from when they are bad (the character ran from the
+                # sentries of the Military Base at win 96% while the
+                # Paladins beside it killed them - and, before the places
+                # where a party was beaten counted as the enemy's, once more
+                # at win 98% while its companions did the fighting).
                 townsfolk = False
             if townsfolk and not _fight.get("asked_for") and cfg.get("flee_from_towns", True) and not _fight["flee"]:
                 _fight["flee"] = True

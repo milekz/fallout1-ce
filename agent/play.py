@@ -46,7 +46,7 @@ Goal: finish the main quest and stay alive. The first task is to find a replacem
 How the game is run for you:
 - The game is frozen while you think.
 - Fighting is done by code. The pilot may call request_fight(id); a safety check allows the fight only when winning is likelier than dying, then code plays every turn (it picks the weapon, holds fire on bad odds, drinks stimpaks, aims at the eyes or head when that pays off, fires bursts from automatic weapons unless a companion or a bystander stands in the spray). Enemies may also attack first. The check counts armour the way the game does - what each side's armour stops of each kind of damage, every round of a burst on its own - and judges an enemy with empty hands by the weapon it carries and will draw: better armour and a weapon that gets through the enemy's hide change the odds at once.
-- Companions (listed under YOUR COMPANIONS) follow the character, fight on their own and count in the safety check. They use what they carry: give_item hands them a better weapon, ammo or stimpaks, take_item takes things back, and they can carry loot. Heal them with use_skill first_aid/doctor or use_item_on. To make one wait, leave or change how it fights, talk to it. They cannot be pushed around by hand, but go_to makes one step aside when it blocks a doorway.
+- Companions (listed under YOUR COMPANIONS) follow the character, fight on their own and count in the safety check. What a companion fights with is the game's choice, not yours: it keeps the weapon it holds, with empty hands it draws the dearest gun it can use, and not every companion can use every weapon. YOUR COMPANIONS says for each what it fights with, which of the weapons it carries it CANNOT use (cargo for a trader: never count on them in a fight and never buy or keep ammunition for them) and what it would draw with empty hands; the safety check counts each companion with what it really fights with. give_item hands them a weapon they can use, ammunition for the weapon they fight with, stimpaks; take_item takes things back; they can carry loot. Where a companion knows the order, order_companion put_weapons_away empties its hands. Heal them with use_skill first_aid/doctor or use_item_on. To make one wait, leave or change how it fights, talk to it. They cannot be pushed around by hand, but go_to makes one step aside when it blocks a doorway.
 - Stealing: steal(id) opens a person's pockets (code approaches from behind, and saves the game first); each item shows the chance of being caught. Being caught usually means a fight with the owner and often the whole town, so steal only what is worth it (caps, ammo, stimpaks, quest items). Small items are safer; each further item in one attempt is riskier.
 - Object ids (#12) are valid on the current map only.
 - Closed doors block paths; "use" opens them. "search" empties containers and bodies. "examine" reads a description for free.
@@ -54,7 +54,7 @@ How the game is run for you:
 - Places are connected through EXITS; travelling between towns happens on the world map. A town has several maps. Its town map offers only the entrances the character has already walked into, so a part of the town not visited yet is NOT reached from the town map: it is reached on foot, through the EXIT of a neighbouring map that names it. Leave by "town map" only to go to a part already known or out of the town.
 - The pilot can rest (hours, or until healed) where no enemies are near: it heals but costs game time.
 - Trading: in a conversation the pilot can call barter, then trade(give, take). Caps are pid 41. Sell loot you do not need; buy stimpaks, ammo, better weapons and armor.
-- Spare things: throwing a thing away is throwing money away. What the character has no use for goes, in this order: 1) to a companion it makes stronger - a weapon that hits harder than the one it fights with, ammunition for that weapon, stimpaks (YOUR COMPANIONS says what each fights with, what it carries and how much room it has) - or to one with room, to carry it to a trader; 2) to a trader, sold - and what the companions carry and do not fight with is sold too (take_item it back at the trader's); 3) on the ground with drop_item, only when neither is at hand and the weight stops the party. What is dropped is written down with its place under THINGS LEFT BEHIND: when the party passes there with room in the bag, it is fetched and sold. Never advise throwing away what can be given or sold.
+- Spare things: throwing a thing away is throwing money away. What the character has no use for goes, in this order: 1) to a companion it makes stronger - a weapon it can use that hits harder than the one it fights with, ammunition for the weapon it fights with, stimpaks (YOUR COMPANIONS says what each fights with, what it carries and how much room it has) - or to one with room, to carry it to a trader; 2) to a trader, sold - and what the companions carry and do not fight with is sold too (take_item it back at the trader's); 3) on the ground with drop_item, only when neither is at hand and the weight stops the party. What is dropped is written down with its place under THINGS LEFT BEHIND: when the party passes there with room in the bag, it is fetched and sold. Never advise throwing away what can be given or sold.
 - Levelling is automatic: code spends skill points and picks perks by a plan made before the game.
 - Habits done by code: the best armor the character carries is put on; after a fight that was won the best weapon goes back in hand and is reloaded, and the bodies nearby are searched. So a weapon is drawn after every fight: in a town that does not allow drawn weapons have the pilot holster it again.
 - Books that teach a skill (Big Book of Science, Dean's Electronics, First Aid Book, Scout Handbook, Guns and Bullets) are read by code as soon as the character has them: each raises its skill for good and costs a few hours. Never sell one unread; one that is still in the inventory afterwards has nothing left to teach and may be sold. They are worth buying when there is money to spare.
@@ -1318,7 +1318,10 @@ class Run:
         if obs.get("in_game"):
             topics += [obs["map"].get("town", ""), obs["map"].get("name", "")]
         enemies = [topic for topic in (self.fight_report_topics or []) if topic != "fight"]
-        fresh = self.lessons.add(texts[:3], topics, os.path.basename(self.run_dir), time.strftime("%Y-%m-%d"), creatures=enemies)
+        # What is concluded right after a death is kept longest (memory.py).
+        within = int((self.cfg.get("lessons") or {}).get("death_within_steps", 12))
+        died = any(0 <= self.state["step"] - step <= within for steps in (self.state.get("deaths") or {}).values() for step in steps)
+        fresh = self.lessons.add(texts[:3], topics, os.path.basename(self.run_dir), time.strftime("%Y-%m-%d"), creatures=enemies, death=died)
         for text in fresh:
             self.log("LESSON FOR LATER: " + text, "magenta")
         if fresh:
@@ -2152,7 +2155,12 @@ class Run:
         self.spend_skill_points(obs)
 
         fighting = bool(obs.get("in_game") and obs["combat"].get("active"))
-        combat.ENEMY_PLACES = set(entry.get("map") for entry in self.people.enemies if entry.get("sticky") and entry.get("map"))
+        known, strongholds = self.strength.enemy_ground(self.state)
+        for entry in self.people.enemies:
+            if entry.get("sticky") and entry.get("map"):
+                known.setdefault(entry["map"], set()).add(entry.get("name"))
+        combat.ENEMY_PLACES = known
+        combat.ENEMY_TOWNS = strongholds
         if fighting and not self.was_fighting:
             combat.new_fight(self.walk_goal_now())
             marches.fight_started(self.state, obs)
