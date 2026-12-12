@@ -190,6 +190,12 @@
     "camps_per_order": 8,
     "comment": "Short marches. The game rolls for an ambush on the world map when a full day of unbroken walking is done, and counts the day anew each time the world map is entered. Once an ambush on the road is lost (a death, or a flight on bad odds), code walks the country it was drawn from in short marches: the bridge halts the party one step short of the day's roll there, code steps down onto the ground and back (a camp), and the walk goes on. camps_per_order: camps made within one travel_to before the pilot is asked again."
   },
+  "review": {
+    "enabled": true,
+    "every": 100,
+    "retry_after": 20,
+    "comment": "THE LONG LOOK. Every `every` decisions code draws up what they brought, in numbers it has counted itself (levels, experience, armour, the best weapon, caps, stimpaks, companions lost and joined, tasks taken and finished, fights, deaths, saves loaded, days of the game, where the decisions went, what was done and how much of it failed, the stops of the route, how the odds of STRENGTH moved), and the model in the 'escalation' role (the strategist when there is none) is asked to judge the hundred as a whole and to put plan, notes and - if the numbers say so - the course right. Its assessment is shown to the strategist until the next look. retry_after: decisions before a look that got no answer is tried again."
+  },
   "strength": {
     "enabled": true,
     "show": 4,

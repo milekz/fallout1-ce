@@ -374,7 +374,7 @@ class Strength:
         else:
             lines.append("  Companions: none.")
 
-        towns = {}
+        towns, places = {}, {}
         if relevant:
             lines.append("  WHAT HAS BEATEN A PARTY BEFORE (in this game or an earlier one), and the odds against the same opponents today:")
             for entry in relevant:
@@ -391,11 +391,13 @@ class Strength:
                     more = self.odds(armed, entry, cfg, what_if=("armour", best_armour["pid"] if best_armour else 0, "weapon", best_weapon["pid"]))
                     said += "; %swith a %s: win %d%%, death %d%%" % ("in it and " if dressed is not None else "", best_weapon["name"], round(more[0] * 100), round(more[1] * 100))
                 lines.append("   - %s: %s (%s%s). %s." % (entry["place"], _crowd(entry["foes"]), entry.get("how", "lost"), ", level %s then" % entry["level"] if entry.get("level") else "", said[0].upper() + said[1:]))
+                places[entry["key"]] = {"place": entry["place"], "win": win, "death": death}
                 if entry.get("town"):
                     worst = towns.get(entry["town"])
                     if worst is None or death - win > worst["death"] - worst["win"]:
                         towns[entry["town"]] = {"win": win, "death": death, "place": entry["place"], "who": _crowd(entry["foes"]), "how": entry.get("how", "lost"), "step": state.get("step", 0)}
         kept["towns"] = towns
+        kept["places"] = places   # what the long look measures progress by (review.py)
         kept["text"] = "\n".join(lines)
         return kept["text"]
 

@@ -33,6 +33,7 @@ import memory  # noqa: E402
 import people as people_module  # noqa: E402
 import render  # noqa: E402
 import route as route_module  # noqa: E402
+import review  # noqa: E402
 import saves as saves_module  # noqa: E402
 import strength  # noqa: E402
 import tools  # noqa: E402
@@ -67,6 +68,7 @@ How the game is run for you:
 - Saving is done by code, the way a careful person does it: at a place seen for the first time, after a quest or a new level, before a doubtful fight or a theft, and every now and then. A few saves are kept (SAVED GAMES). Do not ask the pilot to save as a routine. After a disaster advise load_game; when the latest save leads straight back into the same trouble, load_game with back=1 takes an older one.
 - PEOPLE is a list code keeps for the whole game. ENEMIES are people who attacked the character and were left alive: in this game they attack on sight on every later visit, so plan around their map (the way in is refused once; the same order given again is carried out). FRIENDS are the companions and the people who gave a task, a reward, a gift or healing: go back to them, never have them attacked or robbed.
 - When many actions in a row bring no progress, a stronger model is consulted once. Its advice then appears as A STRONGER MODEL WAS CONSULTED: build on it instead of returning to what was failing.
+- THE LONG LOOK: every hundred decisions the plan itself is judged as a whole, with the hundred in numbers counted by code - levels, armour, weapons, tasks, companions, deaths, days, where the decisions went, what failed, how the odds against the strongholds moved. What was concluded is shown as THE LONG LOOK until the next one. Your plan stands on it: between two looks do not go back to what it found to be time lost, and when you are the one asked for the look, judge by the numbers, not by how busy the team was.
 - Getting stronger: experience comes from quests and from fights that cost nothing, and a weak character dies on the road. EASY FIGHTS HERE lists opponents on this map that the safety check rates as all but riskless, with the experience they give: take every one of them with request_fight before leaving the map (code fights weak enemies hand to hand to save ammunition, and searches the bodies). An older lesson that says to avoid such creatures was written without these numbers: the list wins. Never start a fight the check doubts just for the experience. In a town the route has brought you to, take every quest you can find and finish each one that is possible at your level before moving on; ask people for work and follow their leads. Explore the town fully: every map of it, every area, every person with a name, every container that is not somebody's shop stock (TOWN CHECKLIST shows what is left). Leave something undone only when it is too dangerous for now or truly out of reach, and put it in notes to come back to. All of this is paid in game time, and the main task has the first call on it: work in the town you are in costs hours, a walk to another town for side work costs days. Do it while TIME in ROUTE shows days to spare, and never walk to another town for work that is not worth the days of the walk.
 - Loot: what belongs to nobody is yours, and everything has a use or a price. THINGS TO TAKE HERE lists what this map still holds: containers with something inside, things lying on the ground, bodies not searched. Take all of it before leaving the map, in caves and ruins as much as in towns: search for containers and bodies, pick_up for things on the ground. Locks are picked only where nobody lives (a cave, a ruin, an abandoned vault): in a town a locked door or box belongs to somebody, picking it is a crime, and the guards who answer it kill in one shot. Code refuses a lockpick with townspeople near and leaves locked things in towns off the list. A container marked WATCHED is somebody's and its owner is looking: some owners attack at the first touch with no warning, so code refuses it and it is not on the list - never ask for it. If anybody tells the character to keep its hands off something, that thing is never touched again. Keep weapons, ammunition, stimpaks, armor, books, tools and anything a quest may want; sell the rest to a trader. A container in somebody's home or shop may have an owner. The sign: a search takes nothing although things are inside, or somebody says to leave their things alone. Such a container is never touched again, whatever it holds and whether or not the place is a shop: a second try makes the owner attack, and the whole town with them. Code drops it from the list and refuses further tries. Mind the weight carried.
 - Traders: what each trader had when last looked at is kept under TRADERS SEEN. A trader's stock does not change from one visit to the next on the same day, so never go back to one who did not have what is wanted, and never open the trade screen just to look again. When nobody in a town sells something (ammunition, a weapon, armor), stop looking for it there: write it in notes, get on with quests and the rest of the town, and buy it in the next town.
@@ -656,6 +658,9 @@ class Run:
         strong = self.strength.text(obs, self.state, self.cfg, self.state.get("route"))
         if strong and not for_pilot:
             parts.append(strong)
+        looked = review.text(self.state, self.cfg)
+        if looked and not for_pilot:
+            parts.append(looked)
 
         names = [critter["name"] for critter in obs.get("critters", []) if not critter.get("dead")]
         known = self.bestiary.render(names)
@@ -993,6 +998,7 @@ class Run:
             self.state["plan"] = [str(line)[:200] for line in data["plan"][:6]]
         if isinstance(data.get("notes"), list):
             self.state["notes"] = [str(line)[:240] for line in data["notes"][:12]]
+        self.last_assessment = str(data.get("assessment") or "")
         self.fight_report = None
         self.state["advice"] = advice
         self.state["advice_step"] = self.state["step"]
@@ -1135,6 +1141,34 @@ class Run:
             self.state["escalation"] = {"step": self.state["step"], "advice": self.state["advice"], "model": self.pool.get("escalation").model}
             self.journal.record({"type": "escalation", "step": self.state["step"], "idle": idle, "model": self.pool.get("escalation").model, "advice": self.state["advice"]})
         return answered
+
+    def long_look(self, obs):
+        """Every hundred decisions: what they brought, in numbers counted by
+        code, and one question about the plan as a whole (see review.py).
+        Returns True when it was answered."""
+        lines, now = review.ledger(self.state, obs)
+        role = "escalation" if self.pool.has("escalation") else "strategist"
+        self.log("THE LONG LOOK: decisions %d to %d - asking %s to judge the plan as a whole" % (
+            self.state["review"]["mark"]["step"] + 1, self.state["step"], self.pool.roles.get(role) or role), "magenta")
+        for line in lines[1:]:
+            self.log(line, "dim")
+        self.state["escalated_step"] = self.state["step"]
+        try:
+            answered = self.ask_strategist(obs, review.reason(lines), role=role)
+        except llm.ModelError as exc:
+            self.log("THE LONG LOOK: no answer (%s) - tried again later" % str(exc)[:160], "red")
+            answered = False
+        if not answered:
+            review.put_off(self.state, self.cfg)
+            return False
+        model = self.pool.get(role).model
+        first = self.state["review"]["mark"]["step"] + 1
+        review.taken(self.state, now, self.last_assessment, model)
+        self.state["escalation"] = {"step": self.state["step"], "advice": self.state["advice"], "model": model,
+                                    "about": "for the long look at decisions %d to %d" % (first, self.state["step"])}
+        self.journal.record({"type": "review", "step": self.state["step"], "from": first, "model": model, "numbers": lines,
+                             "assessment": self.last_assessment, "advice": self.state["advice"], "plan": self.state["plan"]})
+        return True
 
     def control_request(self):
         """`control.sh` leaves a note in a file; it is passed on to the game."""
@@ -2099,6 +2133,7 @@ class Run:
                 self.log("ROAD: " + shunned, "yellow")
                 self.journal.record({"type": "marches", "step": self.state["step"], "shun": self.state["marches"]["shun"][-1]})
             self.strength_over(obs, died=not obs.get("in_game"))
+            review.fight(self.state, lost=not obs.get("in_game") or bool(combat._fight.get("flee")))
             # The strategist is asked only about fights that cost something.
             if self.fight_ended(obs, effects):
                 self.need_strategy = "combat is over: draw conclusions"
@@ -2193,7 +2228,9 @@ class Run:
 
         reason = self.strategy_reason(obs, effects)
         idle = self.stuck(obs)
-        if idle and self.escalate(obs, idle):
+        if self.args.strategist != "off" and review.due(self.state, self.cfg, obs) and self.long_look(obs):
+            pass
+        elif idle and self.escalate(obs, idle):
             pass
         elif reason and self.args.strategist != "off":
             self.ask_strategist(obs, reason)
@@ -2331,6 +2368,7 @@ class Run:
             entry["dialog_choice"] = dialog_choice
         self.state["history"].append(entry)
         self.state["history"] = self.state["history"][-90:]
+        review.decision(self.state, review.where(obs, self.route.town_of(obs)), call["name"], outcome.ok)
         self.pending = entry
         self.journal.record({"type": "decision", "step": self.state["step"], "mode": obs["mode"], "thought": thought, "tool": call["name"], "args": call["args"],
                              "ok": outcome.ok, "result": outcome.text, "advice": self.state["advice"], "tokens_in": reply.tokens_in,
