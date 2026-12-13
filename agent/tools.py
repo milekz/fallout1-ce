@@ -235,12 +235,41 @@ def _answer_text(answer):
     return text
 
 
+def on_count(name, args, obs):
+    """What is not done while the game counts the place down in seconds, and
+    why: the things that take game time by the half hour. None for the rest."""
+    if medic.counted(obs) is None:
+        return None
+    skill = str(args.get("skill", "")).lower().replace(" ", "_")
+    try:
+        pid = int(args.get("pid"))
+    except (TypeError, ValueError):
+        pid = None
+    if name == "rest":
+        what = "a rest takes hours"
+    elif name == "wait":
+        what = "waiting is time taken off the count"
+    elif name == "use_skill" and skill in ("first_aid", "doctor"):
+        what = "First Aid takes %d of those seconds a try, the Doctor skill %d" % (medic.FIRST_AID_SECONDS, medic.DOCTOR_SECONDS)
+    elif name == "use_item" and pid in medic.BOOKS:
+        what = "reading a book takes hours"
+    else:
+        return None
+    return "NOT DONE: %s." % medic.count_text(obs, what)
+
+
 def execute(name, args, ctx):
     """Runs one tool call. `ctx` gives access to the bridge, the latest
     observation, the world knowledge and the configuration."""
     bridge = ctx["bridge"]
     obs = ctx["obs"]
     cfg = ctx["cfg"]
+
+    # A count the game runs in seconds: what takes game time by the half hour
+    # would end the game where the character stands.
+    refused = on_count(name, args, obs)
+    if refused:
+        return Outcome(False, refused)
 
     def call(cmd, **kw):
         answer = bridge.call(cmd, **kw)

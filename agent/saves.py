@@ -111,10 +111,26 @@ class Saves:
             return "%s, %s %02d:%02d" % (obs["map"].get("name") or obs["map"].get("file", "?"), obs["time"].get("date", ""), hour // 100, hour % 100)
         return "?"
 
+    @staticmethod
+    def on_count(obs):
+        """Why no save is made while the game counts a place down, or None
+        when no count runs. A save made then carries the count: loaded, it
+        has no more seconds on it than when it was made, and it would be the
+        one every later load and every resume begins from. The save made
+        before the count stays the one to come back to."""
+        count = (obs or {}).get("countdown") or {}
+        if not isinstance(count.get("seconds_left"), int):
+            return None
+        return ("NOT SAVED: the game is counting %s down (%d seconds left), and a save made now would carry that running count; "
+                "the save made before it stays the one to load. Walk out first" % (count.get("place") or "this place", count["seconds_left"]))
+
     def write(self, why, obs=None):
         """Saves into the next slot. Returns (ok, text)."""
         if obs is None:
             obs = self.bridge.observe(map=False)
+        on_count = self.on_count(obs)
+        if on_count:
+            return False, on_count
         slot = self.next_slot()
         answer = self.bridge.call("save", slot=slot)
         if not answer.get("ok"):
@@ -171,6 +187,9 @@ class Saves:
 
     def by_model(self, obs):
         """The pilot's own save_game. Returns (ok, text)."""
+        on_count = self.on_count(obs)
+        if on_count:
+            return False, on_count
         gap = self.since()
         newest = self.newest()
         if newest is not None and gap < int(self.settings["model_min_gap_steps"]):

@@ -9,6 +9,12 @@ decision.
 In a radioactive place time is the poison: the dose comes by the minute, so
 nothing here spends game time there (an hour and a half of First Aid by code
 in the Glow added 830 to the count and cost a character).
+
+The same where the game counts a place down to its end in seconds (the
+Master's lair once he is finished, the Military Base once its Vats are set
+to blow): First Aid is 1800 of those seconds a try, the Doctor skill 3600, a
+book hours. The models talked the Master down, and one try of a skill by
+code on his 240-second count ended that game at the main menu.
 """
 
 import render
@@ -47,6 +53,27 @@ def hot_here(obs):
     if not obs.get("in_game") or obs.get("mode") != "map":
         return False
     return _place(obs) in HOT or render.radioactive_place(obs.get("player") or {})
+
+
+# What a skill or a book takes in seconds of game time (the engine's own
+# numbers: skill.cc, protinst.cc).
+FIRST_AID_SECONDS = 1800
+DOCTOR_SECONDS = 3600
+
+
+def counted(obs):
+    """Seconds of game time left before the place the character is in is
+    destroyed with the character inside: the game's own count, as its
+    scripts keep it. None when no such count is running."""
+    left = ((obs or {}).get("countdown") or {}).get("seconds_left")
+    return left if isinstance(left, int) else None
+
+
+def count_text(obs, what):
+    """Why `what` is not done while a count runs, in words for the models."""
+    clock = obs.get("countdown") or {}
+    return ("the game is counting %s down - %d seconds of game time are left before it is destroyed with the character inside - and %s. "
+            "On a running count only the way out is walked; stimpaks take no time" % (clock.get("place") or "this place", clock.get("seconds_left", 0), what))
 
 
 def shielded(player, minutes=0):
@@ -163,6 +190,17 @@ def _care(bridge, obs, cfg, state, log, done):
             done.append("no First Aid or Doctor skill by code here: they take game time, and in a radioactive place time is radiation (stimpaks are instant)")
         return
 
+    # The same on a count the game runs in seconds: nothing below fits in.
+    if counted(obs) is not None:
+        hurt = player["hp"] < player["max_hp"] * float(settings.get("first_aid_below", 0.8)) or player.get("injuries")
+        # Said once for a count, not on every map of the way out.
+        if hurt and not state.get("count_said"):
+            state["count_said"] = (obs.get("countdown") or {}).get("place") or True
+            done.append("no First Aid or Doctor skill by code now: " + count_text(
+                obs, "First Aid takes %d of those seconds a try, the Doctor skill %d" % (FIRST_AID_SECONDS, DOCTOR_SECONDS)))
+        return
+    state.pop("count_said", None)
+
     # A skill the game has refused is not tried again until a few hours pass.
     def rested(skill):
         return hour_ticks - state.get(skill + "_refused_at", -10 ** 9) >= int(settings.get("retry_hours", 6)) * 36000
@@ -245,8 +283,9 @@ def study(bridge, obs, cfg, log):
         return []
     if any(critter.get("hostile") and not critter.get("dead") for critter in obs.get("critters", [])):
         return []
-    # A book takes hours, and in a radioactive place hours are radiation.
-    if hot_here(obs):
+    # A book takes hours, and in a radioactive place hours are radiation;
+    # on a count the game runs in seconds they are the end of the game.
+    if hot_here(obs) or counted(obs) is not None:
         return []
 
     done = []

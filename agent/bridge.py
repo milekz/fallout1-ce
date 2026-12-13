@@ -90,9 +90,14 @@ class Bridge:
             self.inbox["gvars"] += answer.get("gvar_changes") or []
         return answer
 
-    def drain(self):
+    def drain(self, keep=()):
+        """Takes what the game has told since the last time. Events of the
+        kinds in `keep` stay for the next taker: the end of a game is not
+        something to be thrown away with the chatter of a healing skill."""
         inbox = self.inbox
-        self.inbox = {"messages": [], "events": [], "gvars": []}
+        self.inbox = {"messages": [], "events": [event for event in inbox["events"] if event.get("type") in keep], "gvars": []}
+        if keep:
+            inbox["events"] = [event for event in inbox["events"] if event.get("type") not in keep]
         return inbox
 
     def screenshot(self, png_path):

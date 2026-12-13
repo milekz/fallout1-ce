@@ -2295,6 +2295,37 @@ void write_quests(JsonWriter& w)
     }
 }
 
+// A place the game is counting down to its end. Its scripts start a clock in
+// seconds of game time (the Master's lair under the Cathedral: 240 from his
+// end; the Military Base: 300 on the clock of the Vats, which a script may
+// start part-way), show "Time left" in the message window, and end the game
+// when it runs out with the character still inside. The clock is game time:
+// half an hour of First Aid is 1800 of those seconds. The same two variables
+// the scripts read are read here; both are cleared on the world map.
+void write_countdown(JsonWriter& w)
+{
+    static const struct {
+        int gvar;
+        int length;
+        const char* place;
+    } clocks[] = {
+        { GVAR_COUNTDOWN_TO_DESTRUCTION, 240, "Cathedral" },
+        { GVAR_VATS_COUNTDOWN, 300, "Military Base" },
+    };
+
+    for (size_t index = 0; index < sizeof(clocks) / sizeof(clocks[0]); index++) {
+        if (clocks[index].gvar >= num_game_global_vars || game_global_vars[clocks[index].gvar] == 0) {
+            continue;
+        }
+        w.key("countdown");
+        w.beginObject();
+        w.kstr("place", clocks[index].place);
+        w.kint("seconds_left", clocks[index].length - (game_time() / 10 - game_global_vars[clocks[index].gvar]));
+        w.endObject();
+        return;
+    }
+}
+
 // How long the walk to every town takes from where the party stands on the
 // world map, and how long from that town on to Vault 13. Known on every
 // screen of the game, so that a trip can be weighed before it is started.
@@ -3935,6 +3966,7 @@ void build_observation(JsonWriter& w, const Request& request)
         write_time(w);
         write_player(w, true);
         write_quests(w);
+        write_countdown(w);
         write_travel(w);
         write_gvar_changes(w);
 
@@ -6408,6 +6440,34 @@ void handle_request(const Request& request)
         w.kint("id", id);
         w.kbool("ok", true);
         w.kint("count", (long long)g_perkPlan.size());
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "debug_gvar") {
+        // Testing aid: reads a variable of the game, or sets it ("value";
+        // "now" sets it to the game time in seconds, as the scripts that
+        // start a countdown do).
+        if (getenv("FALLOUT_AGENT_DEBUG") == NULL || !in_game()) {
+            send_error(id, "not available");
+            return;
+        }
+        int index = request.num("index", -1);
+        if (index < 0 || index >= num_game_global_vars) {
+            send_error(id, "no such variable");
+            return;
+        }
+        if (request.has("now")) {
+            game_global_vars[index] = (int)(game_time() / 10) - request.num("now", 0);
+        } else if (request.has("value")) {
+            game_global_vars[index] = request.num("value", 0);
+        }
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kint("value", game_global_vars[index]);
         w.endObject();
         net_send(w.s);
         return;

@@ -629,6 +629,16 @@ def render(obs, world=None, opts=None):
             lines.append("VAULT 13 WATER: %d days left%s" % (
                 obs["vault_water_days_left"],
                 "" if left is None else ": the game is over at midnight %.1f days (%d hours) from now, wherever you are then" % (left / 24.0, left)))
+        count = obs.get("countdown") or {}
+        if isinstance(count.get("seconds_left"), int):
+            # The game's own count, as its scripts keep it. It is game time:
+            # what a person at the keyboard feels as "a few clicks" can be
+            # half an hour of it.
+            lines.append("COUNTDOWN: %d SECONDS OF GAME TIME LEFT before %s is destroyed with you inside - the game ends there and then, a lost game. "
+                         "It is game time, not decisions: walking, doors, lifts and stairs cost seconds and a turn of a fight 5, but First Aid costs 1800, "
+                         "the Doctor skill 3600, a rest or a book hours (none of these is done now: code does none and refuses them). Stimpaks cost "
+                         "nothing. No talks that can be skipped, no looting, no detours, no saving: the shortest way out to the world map, now." % (
+                             count["seconds_left"], count.get("place") or "this place"))
         distances = travel_line(obs)
         if distances:
             lines.append(distances)

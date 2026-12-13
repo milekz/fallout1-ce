@@ -2711,6 +2711,10 @@ static void op_metarule(Program* program)
 
     switch (rule) {
     case METARULE_SIGNAL_END_GAME:
+        // CE (agent): a script ended the game - a count that ran out, a
+        // line that gave the character up. Told apart from a death and
+        // from the ending of a game that was won (that one is told first).
+        agent_bridge_on_event("game_over", "script");
         game_user_wants_to_quit = 2;
         programStackPushInteger(program, 0);
         break;

@@ -725,8 +725,9 @@ class Knowledge:
             for way in entry["ways"]:
                 where = self._spot(way.get("at"))
                 if way.get("how") != "talk":
-                    lines.append("    * IT IS DONE WHEN %s%s: %s%s" % (self._whom(way), where, way.get("when", "its script says so"),
-                                                                   " (the %s skill)" % way["skill"] if way.get("skill") else ""))
+                    lines.append("    * IT IS DONE WHEN %s%s: %s%s%s" % (self._whom(way), where, way.get("when", "its script says so"),
+                                                                     " (the %s skill)" % way["skill"] if way.get("skill") else "",
+                                                                     self.count_words([way])))
                     continue
                 steps = way.get("steps") or []
                 key = (way["script"], json.dumps(steps[:-1] if steps and "say" in steps[-1] else steps, sort_keys=True))
@@ -789,6 +790,7 @@ class Knowledge:
                         text += "; its line \"%s\" is offered only while the game's flag '%s' %s %s" % (step["for_line"][:70], step["flag"], step.get("sign", "!="), step.get("value", 0))
                 if len(same) > 1:
                     text += "; at its end one of %d lines finishes it, each marked in the conversation with what it does" % len(same)
+                text += self.count_words(same)
                 if way.get("skill_first"):
                     chance = roll_chance({"kind": "skill", "name": way["skill_first"], "mod": 0}, player)
                     text += ". Its script also answers the %s skill used on it, decided by a roll%s: where the conversation does not open, that is what opens it" % (
@@ -800,6 +802,19 @@ class Knowledge:
                 if before.count("more"):
                     lines.append("    * (%d more ending(s) of the conversation with %s set the task done too; their lines are marked there as well)" % (before.count("more"), script))
         return lines
+
+    def count_words(self, ways):
+        """For the plan: the countdown the ways of one ending start, and how
+        they differ in it."""
+        counts = sorted((way["count"] for way in ways if way.get("count") is not None), reverse=True)
+        if not counts:
+            return ""
+        text = (". IT STARTS A COUNTDOWN: %d seconds of game time to get out to the world map, then the place is destroyed with whoever is still inside "
+                "(a lost game)" % counts[0])
+        if len(counts) > 1 and counts[-1] != counts[0]:
+            text += " - that is the line that leaves the most; the others leave %s%s" % (
+                ", ".join(str(left) for left in counts[1:]), " (a line that leaves %d is the end of the game)" % counts[-1] if counts[-1] <= self.NO_TIME else "")
+        return text + ". Have the way out known and the party ready BEFORE it: a rest, First Aid, the Doctor skill or a book do not fit into a countdown"
 
     def withheld(self, script, dialog, player=None, quests=None):
         """Lines the script has at this point of a conversation and does NOT
@@ -867,6 +882,13 @@ class Knowledge:
                     if step.get("to") == target:
                         last = index == len(says) - 1
                         meaning = way.get("also_said_as") if last and way.get("also_said_as") else None
+                        if last and way.get("count") is not None:
+                            # Several lines end the task, each with another
+                            # countdown: only the longest is a way.
+                            most = max(other.get("count", 0) for other in entry["ways"] if other.get("how") == "talk" and other.get("script") == base)
+                            if way["count"] < most:
+                                return ("it sets '%s' done too, but NOT THIS ONE: it leaves a countdown of %d second(s) where another line here leaves %d%s" % (
+                                    quest["text"], way["count"], most, ": this one is \"%s\"" % meaning if meaning else ""))
                         return "ON THE WAY that the game's files give to finish '%s' (line %d of %d%s)%s" % (
                             quest["text"], index + 1, len(says), ", the one that ends it" if last and not any("roll" in later for later in (way.get("steps") or [])[(way.get("steps") or []).index(step) + 1:]) else "",
                             ": this one is \"%s\"" % meaning if meaning else "")
@@ -1144,16 +1166,43 @@ class Knowledge:
         if entry.get("roll"):
             return roll_text(entry["roll"], player) + ("; " + ahead if ahead else "")
         parts = []
-        if entry.get("effects"):
-            parts.append("may: " + ", ".join(entry["effects"][:6]))
+        effects = list(entry.get("effects") or [])
+        if entry.get("count") is not None:
+            # How many seconds a line leaves is the whole difference between
+            # the endings of such a conversation (the Vats computer: 300,
+            # 270, 60 and 1 - the last is the end of the game).
+            parts.append(self.count_note(base, proc.lower(), entry["count"]))
+            effects = [effect for effect in effects if not effect.startswith(("STARTS A COUNTDOWN", "THE GAME ENDS on this line (it starts"))]
+        if effects:
+            parts.append("may: " + ", ".join(effects[:6]))
         if entry.get("says"):
             parts.append(answer_text(entry))
         if ahead:
             parts.append(ahead)
         return "; ".join(parts) or None
 
+    # A countdown of so few seconds is no countdown: the line ends the game.
+    NO_TIME = 10
+
+    def count_note(self, base, proc, seconds):
+        """What a line that starts a countdown leaves, and how that stands
+        beside the other lines of the same conversation that start one."""
+        others = sorted((node["count"] for name, node in (self.dialogs.get(base) or {}).items()
+                         if isinstance(node, dict) and node.get("count") is not None and name not in ("start", "..............")), reverse=True)
+        most = others[0] if others else seconds
+        if seconds <= self.NO_TIME:
+            return ("THIS LINE ENDS THE GAME: it starts a countdown of %d second(s), and the place is destroyed with you inside - a LOST game and a "
+                    "save to load, never a way on" % seconds)
+        text = ("THIS LINE STARTS A COUNTDOWN: %d SECONDS of game time to walk out to the world map - when they run out the place is destroyed with "
+                "whoever is still inside, a lost game" % seconds)
+        if seconds < most:
+            text += " (ANOTHER LINE HERE LEAVES %d SECONDS: take that one, not this)" % most
+        elif len(others) > 1:
+            text += " (the most any line here leaves; the others leave %s)" % ", ".join(str(left) for left in others if left != most or others.count(most) > 1)[:60]
+        return text + ". Know the way out before you say it: nothing but walking fits into a countdown"
+
     # What is worth knowing of a line that lies further on in a conversation.
-    AHEAD = ("sets ", "an item changes hands (given", "gives XP", "+", "takes radiation off you", "THE GAME ENDS")
+    AHEAD = ("sets ", "an item changes hands (given", "gives XP", "+", "takes radiation off you", "THE GAME ENDS", "STARTS A COUNTDOWN")
 
     def further_on(self, base, proc, depth=4, shown=2):
         """What the conversation can come to a few lines after this one: a

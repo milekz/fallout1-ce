@@ -54,6 +54,7 @@ OP_FETCH_GLOBAL, OP_STORE_GLOBAL, OP_ADD = 0x8012, 0x8013, 0x8039   # a variable
 OP_STORE, OP_FETCH = 0x8031, 0x8032                                # a variable of the procedure itself written and read
 OP_JUMP, OP_IF, OP_NOT, OP_NEGATE = 0x8004, 0x802F, 0x8045, 0x8046
 OP_AND, OP_OR = 0x803E, 0x803F
+OP_SUB, OP_DIV = 0x803A, 0x803C
 OP_FETCH_EXTERNAL, OP_STORE_EXTERNAL = 0x8014, 0x8015               # a variable shared between the scripts of one map
 # A count compared with a number (how many of an item the character carries):
 # opcode -> whether the test holds for a count of 0 and for a count of 1.
@@ -299,6 +300,51 @@ class Script:
             groups = [group for index, group in enumerate(groups) if group and group not in groups[:index]]
             if groups:
                 found[at] = groups
+        return found
+
+    def clocks_told(self):
+        """The countdowns this script tells the seconds of: {variable of the
+        game: length in seconds}. A map that is counted down says what is
+        left as `length - (game_time / 10 - variable)`, and ends the game
+        when that runs out."""
+        game_time = dict((name, code) for code, name in self.names.items()).get("game_time")
+        global_var = dict((name, code) for code, name in self.names.items()).get("global_var")
+        found = {}
+        for proc in self.procs:
+            tokens = self.tokens(proc)
+            for index in range(len(tokens) - 7):
+                part = tokens[index:index + 8]
+                if (part[0][0] == PUSH_INT and part[1][0] == game_time and part[2] == (PUSH_INT, 10) and part[3][0] == OP_DIV
+                        and part[4][0] == PUSH_INT and part[5][0] == global_var and part[6][0] == OP_SUB and part[7][0] == OP_SUB
+                        and part[0][1] and part[0][1] > 0):
+                    found[part[4][1]] = part[0][1]
+        return found
+
+    def clock_starts(self, lengths):
+        """The procedures that start a countdown: {procedure index: seconds
+        it leaves}. The start is written as `variable := game_time / 10`, or
+        with a number taken off it - a clock set going part-way, so that
+        less than its whole length is left (one line of the Vats computer
+        leaves 60 seconds of 300, another leaves 1)."""
+        game_time = dict((name, code) for code, name in self.names.items()).get("game_time")
+        store = dict((name, code) for code, name in self.names.items()).get("set_global_var")
+        found = {}
+        for proc in self.procs:
+            if proc["index"] == 0:
+                continue
+            tokens = self.tokens(proc)
+            for index in range(len(tokens) - 4):
+                part = tokens[index:index + 7]
+                if not (part[0][0] == PUSH_INT and part[0][1] in lengths and part[1][0] == game_time and part[2] == (PUSH_INT, 10) and part[3][0] == OP_DIV):
+                    continue
+                if part[4][0] == store:
+                    taken = 0
+                elif len(part) == 7 and part[4][0] == PUSH_INT and part[5][0] == OP_SUB and part[6][0] == store:
+                    taken = part[4][1] or 0
+                else:
+                    continue
+                left = lengths[part[0][1]] - taken
+                found[proc["index"]] = min(left, found.get(proc["index"], left))
         return found
 
     def game_enders(self):
@@ -1129,6 +1175,36 @@ def decided_by_roll(script, infos, index, messages, gvars):
 
 
 GAME_ENDS = "THE GAME ENDS on this line (the script gives the game's own signal that it is over)"
+# A count of so few seconds is no count: the line is the end of the game.
+NO_TIME = 10
+
+
+def count_text(seconds):
+    """What starting a countdown means, for the notes on a line."""
+    if seconds <= NO_TIME:
+        return ("THE GAME ENDS on this line (it starts a countdown of %d second(s): the place is destroyed with the character inside)" % seconds)
+    return ("STARTS A COUNTDOWN of %d seconds of game time: when it runs out the place is destroyed with whoever is still inside, and the game "
+            "ends there" % seconds)
+
+
+_CLOCKS = {}
+
+
+def game_clocks(bridge, names):
+    """The countdowns of the game, from every script that tells one:
+    {variable: seconds}. Read once for a build."""
+    if "found" not in _CLOCKS:
+        found = {}
+        for name in sorted(bridge.call("list_files", pattern="scripts\\*.int").get("files") or []):
+            answer = bridge.call("read_file", path="scripts\\" + name)
+            if not answer.get("ok"):
+                continue
+            try:
+                found.update(Script(base64.b64decode(answer["base64"]), names).clocks_told())
+            except (ValueError, struct.error):
+                continue
+        _CLOCKS["found"] = found
+    return _CLOCKS["found"]
 
 
 def named_term(term, gvars):
@@ -1151,6 +1227,7 @@ def build(bridge, out_path):
     result = {}
     options = 0
     GIVEN.clear()
+    clocks = game_clocks(bridge, names)
     for name in sorted(files):
         answer = bridge.call("read_file", path="scripts\\" + name)
         if not answer.get("ok"):
@@ -1164,6 +1241,7 @@ def build(bridge, out_path):
         if not any(info["options"] or info["reply"] is not None for info in infos):
             continue
         enders = script.game_enders()
+        counts = script.clock_starts(clocks)
 
         base = os.path.splitext(name)[0].lower()
         messages = {}
@@ -1210,6 +1288,11 @@ def build(bridge, out_path):
             if proc["index"] in enders and proc["name"].lower() not in OWN_BUSINESS:
                 entry["ends_game"] = True
                 entry["effects"] = ([GAME_ENDS] + [effect for effect in entry.get("effects") or [] if effect != "a cutscene plays"])[:8]
+            if proc["index"] in counts and proc["name"].lower() not in OWN_BUSINESS:
+                # The line starts a countdown: how many seconds it leaves is
+                # the whole difference between its endings.
+                entry["count"] = counts[proc["index"]]
+                entry["effects"] = ([count_text(entry["count"])] + list(entry.get("effects") or []))[:8]
             if entry:
                 procs[proc["name"].lower()] = entry
         if procs:
@@ -1584,6 +1667,7 @@ def tasks(bridge, out_path):
     names of the items). Returns the count of tasks with a known way."""
     names = opcode_names()
     gvars = gvar_names()
+    clocks = game_clocks(bridge, names)
     quests = quest_table(bridge)
     flags = dict((flag, (place, text)) for place, text, flag in quests)
     listing = bridge.call("read_file", path="scripts\\scripts.lst")
@@ -1627,6 +1711,8 @@ def tasks(bridge, out_path):
             if number == 11:
                 return [{"script": base, "what": what, "how": "talk", "steps": []}]
             way = {"script": base, "what": what, "how": "happens", "when": ACTIONS.get(number, "its script is called (%d)" % number)}
+            if index in script.clock_starts(clocks):
+                way["count"] = script.clock_starts(clocks)[index]
             if number == 8:
                 skill = next((roll["name"] for roll in infos[index]["rolls"] if roll["kind"] == "skill" and roll.get("name")), None)
                 if skill:
@@ -1637,6 +1723,8 @@ def tasks(bridge, out_path):
         found = []
         for begins, steps in line_paths(script, infos, index, messages):
             way = {"script": base, "what": what, "how": "talk", "steps": steps}
+            if index in script.clock_starts(clocks):
+                way["count"] = script.clock_starts(clocks)[index]
             if begins != "talk":
                 way["when"] = ACTIONS.get(begins, "its script is called")
             said = infos[index]["reply"]

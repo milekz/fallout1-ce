@@ -224,6 +224,12 @@ SCREENS_OVER_THE_MAP = ("dialog", "barter", "inventory", "loot", "pipboy", "auto
 PLACE_SAVE_WAITS = 12  # for so many decisions a place waits for the save that could not be made on arrival
 TALK_REMEMBERED = 3  # for so many decisions after a conversation its last lines stay in the state
 GAME_WON = "THE GAME IS WON: the main quest is done and the game shows its ending"
+# A script ended the game: a count that ran out with the character inside, a
+# line that gave the character up. Nobody was killed, and it is a lost game.
+GAME_OVER_SCRIPT = "THE GAME ENDED ITSELF: A LOST GAME (the game's own signal that it is over; nobody attacked, the game is back at the main menu)"
+# What the game tells once and must not be lost among the words of something
+# code did meanwhile (a healing skill, a book, a save).
+END_EVENTS = ("player_died", "game_over", "victory")
 # What is worth a picture in the album of a game (see Run.album).
 ALBUM_MARKS = ("LEVEL UP", "QUEST DONE", "NEW QUEST")
 
@@ -1614,6 +1620,11 @@ class Run:
         for event in inbox["events"]:
             if event.get("type") == "player_died":
                 effects.append("YOU DIED")
+            elif event.get("type") == "game_over" and event.get("detail") == "script":
+                # The ending of a game that was won gives the same signal
+                # after its movie: that one was told first.
+                if GAME_WON not in effects and not self.state.get("victory") and GAME_OVER_SCRIPT not in effects:
+                    effects.append(GAME_OVER_SCRIPT)
             elif event.get("type") == "game_over" and GAME_OVER_WATER not in effects:
                 effects.append(GAME_OVER_WATER)
             elif event.get("type") == "victory":
@@ -2069,6 +2080,53 @@ class Run:
             self.stop_reason = "%d deaths in the same place (%s) - stopped for analysis; a resume loads the latest save" % (fresh, name)
         return stop
 
+    def note_lost_game(self, obs):
+        """A script ended the game: a count that ran out with the character
+        still inside the place, a line that gave the character up. Nobody
+        was killed and the game is back at the main menu all the same, so it
+        is counted with the deaths of the place it happened in and stops the
+        run as they do (a count run out by half an hour of First Aid was
+        counted nowhere, and would have been run out again after every
+        load). Returns True when the run stops."""
+        place, name = (self.state.get("last_place") or ["?", "?"])[:2]
+        here = self.state.setdefault("deaths", {}).setdefault(place, [])
+        here.append(self.state["step"])
+        limit = int((self.cfg.get("deaths") or {}).get("stop_after_same_place", 3))
+        last = self.state["history"][-1]["action"] if self.state["history"] else "?"
+        count = self.state.get("count_seen") or {}
+        on_count = bool(count) and 0 <= self.state["step"] - int(count.get("step", -10 ** 6)) <= 3
+        if on_count:
+            cause = ("the game was counting %s down and the count ran out with the character still inside (the last count seen: %d seconds of game "
+                     "time left, at decision %d)" % (count.get("place") or "the place", int(count.get("seconds_left", 0)), int(count.get("step", 0))))
+        else:
+            cause = "a script gave the game's signal that it is over (a line said or a deed done that the game takes for the end of the character)"
+        fresh = len(here) - int((self.state.get("deaths_analysed") or {}).get(place, 0))
+        report = self.death_report(obs, name="gameover", heading=(
+            "THE GAME ENDED ITSELF at decision %d, at %s: %s. Nobody killed the character; the game went back to the main menu. Counted with the "
+            "deaths of this place: number %d there%s. The action under way: %s." % (
+                self.state["step"], name, cause, len(here),
+                " (earlier ones at decisions %s)" % ", ".join(str(step) for step in here[:-1]) if len(here) > 1 else "", last)))
+        self.journal.record({"type": "game_over", "step": self.state["step"], "cause": "countdown" if on_count else "script", "place": place,
+                             "count_here": len(here), "action": last, "report": report})
+        self.log("\nTHE GAME ENDED ITSELF at %s (%s): %s. Counted with the deaths of this place: number %d there%s. Report: %s" % (
+            name, place, cause, len(here), "" if fresh == len(here) else ", number %d since the game was last stopped for them" % fresh,
+            report or "(not written)"), "red")
+        newest = self.saves.newest()
+        self.need_strategy = (
+            "THE GAME ENDED ITSELF - a lost game: %s. Nobody killed the character; the game is at the main menu. The action under way: %s. "
+            "load_game brings a save back%s. %s" % (
+                cause, last, " (the newest: %s)" % newest.get("where", "?") if newest else "",
+                "A count like that is GAME TIME in seconds: only the way out fits into it. First Aid takes 1800 of those seconds, the Doctor skill "
+                "3600, a rest or a book hours (code does none of them on a running count); stimpaks take none. Read the COUNTDOWN line at every "
+                "decision and walk the shortest way out, nothing else." if on_count else
+                "Find the line or the deed that ended it in THE LAST ACTIONS and do not repeat it: a line the page marks THIS LINE ENDS THE GAME "
+                "is such a line."))
+        stop = limit > 0 and fresh >= limit
+        if stop:
+            self.log("  that makes %d deaths and lost games in the same place - the game is stopped for analysis" % fresh, "red")
+            self.stop_reason = "%d deaths and lost games in the same place (%s) - stopped for analysis; a resume loads the latest save" % (fresh, name)
+        return stop
+
     def note_victory(self, obs):
         """The main quest is done: the game shows its ending. First the slides
         that tell what became of every town, then (after a last scene played
@@ -2287,7 +2345,7 @@ class Run:
         self.pilot_show(["(%s) %s" % (self.words("code"), line) for line in done])
         fresh = self.observe()
         self.last_obs = fresh
-        self.bridge.drain()
+        self.bridge.drain(keep=END_EVENTS)
         return fresh
 
     # ----- one step
@@ -2298,6 +2356,8 @@ class Run:
         self.last_obs = obs
         effects = self.settle(obs)
         self.route.observe(obs, effects, self.state["step"])
+        if medic.counted(obs) is not None:
+            self.state["count_seen"] = {"step": self.state["step"], "place": obs["countdown"].get("place"), "seconds_left": obs["countdown"]["seconds_left"]}
         if "YOU DIED" in effects:
             # Whoever did it is still there, and will do it again.
             self.people.fight_over(obs, died=True, asked=bool(self.was_fighting and combat._fight.get("asked_for")))
@@ -2310,6 +2370,9 @@ class Run:
             self.prev_obs = obs
             return
         if GAME_OVER_WATER in effects and self.note_game_over(obs):
+            self.prev_obs = obs
+            return
+        if GAME_OVER_SCRIPT in effects and self.note_lost_game(obs):
             self.prev_obs = obs
             return
         if GAME_WON in effects or obs.get("mode") in ("endgame", "credits") or (self.state.get("victory") and obs.get("mode") == "main_menu"):
@@ -2370,7 +2433,7 @@ class Run:
                 self.pilot_show(["(%s) %s:" % (self.words("code"), self.words("healing"))] + cared)
                 obs = self.observe()
                 self.last_obs = obs
-                self.bridge.drain()
+                self.bridge.drain(keep=END_EVENTS)
 
         # The best armor carried is the one worn - unless the character has
         # on what somebody of this level looks for: robes put on to pass for
@@ -2399,12 +2462,12 @@ class Run:
                 self.pilot_show(["(%s) %s" % (self.words("code"), line) for line in read])
                 obs = self.observe()
                 self.last_obs = obs
-                self.bridge.drain()
+                self.bridge.drain(keep=END_EVENTS)
 
         # Saves are made the way a person makes them: at a milestone, and
         # otherwise only when the last one is old.
         if not fighting and self.saves.auto(obs, self.milestones):
-            self.bridge.drain()  # the game's own words about saving belong to no action
+            self.bridge.drain(keep=END_EVENTS)  # the game's own words about saving belong to no action
         self.milestones = []
 
         # A character described in the configuration is built without asking.
