@@ -89,6 +89,8 @@ How the game is run for you:
   * A person whose line ends with "THE GAME'S FILES: how this one meets you depends on whether you carry ..." is a guard or a clerk who asks for that thing: the note says whether it is in the bag and in whose conversation it is handed over. Get the thing first; do not fight or sneak past such a person before that way is tried.
   * Ways a script makes: stairs, a hole or a door whose line ends with "THE GAME'S FILES: used, it takes the character to ..." is the way to that map - the atlas says "by a script (name) to ..." for the level, and this line says which of the things on it that is. When several staircases stand side by side, read where each leads before advising one.
   * Locks: a LOCKED door or container whose line ends with "THE GAME'S FILES - THIS LOCK ... OPENS TO: ..." gives every way its script has of opening - a thing used by hand first (a tape with a code: it looks like loot), a skill with its roll and your chance, an item used on it - and what failed tries cost when the script counts them. A thing that is no lock may end with "THE GAME'S FILES - ITS SCRIPT ANSWERS: ..." - the skills and items its script rolls for (the emitter of a force field and Repair, a computer and Science), with your chance. THINGS IN YOUR BAG THAT OPEN SOMETHING names the keys you already carry and the lock each belongs to. Never call a place "impossible to enter" after one failed roll: read the lock's line, take the way with no roll if there is one, and say the chance when you advise a roll.
+  * A thing whose line says "THE GAME'S FILES: IT WORKS ANOTHER THING ..." (a bookcase, a computer, the emitter of a force field) is how that other thing is opened or removed, and the other one's line says "IT IS WORKED FROM ELSEWHERE ...". A door like that has no lock to pick and answers "locked" to a hand: the way through is the thing that works it - first what that thing's script answers to (a skill, named on its line), then a plain use of it. Such a door shuts again in seconds, so advise go_to through it: code works the thing and walks through in one go. "ITS SCRIPT CAN ALSO ..." on a line is what working that lock can cost by its own script (an explosion, a hurt, a flag that turns a side hostile). Code refuses a lock only where the files say it rings for somebody alive or turns a side hostile; who merely stands near does not matter.
+  * WHO ON THIS LEVEL LOOKS AT WHAT YOU WEAR names the people whose scripts read what the character has ON - a thing in a bag does not count - and says for whom it counts only when NOBODY walks with the character and who also asks about a weapon in the hand in use. Where guards take a figure in the right clothes, alone and with empty hands, for one of their own, that is a way past a fight that cannot be won: say in the plan all of it at once - what to put on (equip; what was worn comes off, and its protection with it - code leaves such clothes on while somebody on the level looks for them and puts the best armor back on elsewhere), who is to be sent away (order_companion leave; it stays behind and a talk takes it back) and that the weapon is put away - and what to do if it fails. A Stealth Boy (use_item switches it on; it works from a hand, a charge lasts a minute) halves the distance the character is seen from: it helps a walk past eyes, it does not answer a guard who stops the character.
   * HOW YOUR OPEN TASKS CAN END lists, for every open task of the Pip-Boy, the ways the game's own scripts have of setting it done - read from the game's files, like the notes on conversation lines. A task that looks like one great fight often has a way BY WORDS: a conversation, with the number of its lines, the Intelligence they ask for, the rolls on the way and your chance at each right now, and a thing it wants shown from the bag - with who hands that thing over, where, and on which line. Such a way needs no fight won at its end. When a main task has a way by words whose rolls you would pass, that way IS the plan, however poor the odds of the fight: say in "for" what is still missing for it (the thing to be shown, getting to the place where that person stands) and go for exactly that - not for a level. "Gathering strength" for a fight is a plan only for a task that has no other way, or whose other ways you have tried. In the conversation itself the lines of such a way are marked ON THE WAY: advise those, in their order.
   * STOPS SO FAR lists where the team has been, what it came for and what it brought. Walking between the same towns while the main task stands still is how this game is lost: when the list shows that, go for the main task - or, when STRENGTH gives the party no chance there yet, for the one thing STRENGTH names that has not been tried.
 - Some towns do not allow drawn weapons: have the pilot holster the weapon before entering or talking to guards.
@@ -121,6 +123,9 @@ Rules:
 - EASY FIGHTS HERE are free experience: take them with request_fight unless the strategist says otherwise.
 - Stairs, a hole or a door whose line ends with "THE GAME'S FILES: used, it takes the character to ..." leads to that map when used: of several staircases side by side, take the one whose line names the map you want.
 - A LOCKED door or container whose line ends with "THE GAME'S FILES - THIS LOCK ... OPENS TO: a) ...; b) ..." tells every way its script has of opening: take the way with no roll first (a thing from the bag used by hand with use_item, then use on the lock). THINGS IN YOUR BAG THAT OPEN SOMETHING lists such things: they look like loot and are keys. A thing whose line ends with "ITS SCRIPT ANSWERS: ..." names the skills and items that work on it, with your chance. When a skill or an item is used on a thing, the roll its script made is told (HIDDEN ROLL behind that try, with the chance): a failure is one roll, not proof that the way does not work.
+- A thing whose line says "IT WORKS ANOTHER THING ..." opens or removes that other thing (a bookcase and the wall beside it): if a plain use(id) of it does nothing, use the skill its line names on it first (use_skill), then use it. A door that "IS WORKED FROM ELSEWHERE" has no lock: go_to through it and code works the thing and walks through before the door shuts again. "ITS SCRIPT CAN ALSO ..." is what working that lock can cost.
+- WHO ON THIS LEVEL LOOKS AT WHAT YOU WEAR: equip(pid) puts clothes or armor on (what was worn comes off), order_companion(id, "leave") sends a companion away, holster_weapon() empties the hand in use. Do these only as the strategist's plan says: they change how strong the party is. What you put on stays on for as long as somebody on the level looks for it; on a level where nobody does, code puts the best armor back on by itself.
+- A Stealth Boy or a Geiger counter is switched on and off with use_item(pid); it goes into a free hand by itself, and INVENTORY shows it SWITCHED ON (under another pid) with the charges left.
 - In a conversation, a line marked ON THE WAY lies on a way the game's files give to finish an open task (which one is named, and "line 3 of 9"): take those lines in their order unless the strategist says otherwise. The one that ends the task says what it does - read that before picking between several.
 - In a town work through TOWN CHECKLIST (open quests, people not spoken to, places not entered) rather than leaving early: quests are where experience comes from.
 - ROUTE names the next stop of the journey. It is the strategist's: travel_to goes to that town and to no other. If the route looks wrong to you, call ask_strategist instead of trying another town.
@@ -190,6 +195,10 @@ def deaths_text(deaths, analysed, limit):
     return "YOU HAVE DIED IN THIS GAME: %s. Do not do again what killed you there%s." % (
         "; ".join(told(place, steps) for place, steps in sorted(died.items())),
         " (the game is stopped after %d deaths in one place; after such a stop the count for that place starts anew)" % limit if limit > 0 else "")
+
+
+# The things a lock is worked with (Lock Picks, Electronic Lock Pick).
+LOCK_TOOLS = (84, 77)
 
 
 def watched(thing):
@@ -706,6 +715,24 @@ class Run:
             self.quests_seen = obs["quests"]
         return getattr(self, "quests_seen", None) or (self.state.get("review") or {}).get("quests_list") or []
 
+    def lock_line(self, obs, thing):
+        """What the game's files say of a thing on its line of the page:
+        what it works or is worked by, where it leads or what its lock
+        opens to or what its script answers to, and what working it can
+        cost by its own script."""
+        main = (self.knowledge.way_note(obs, thing) or self.knowledge.lock_note(obs, thing, obs.get("player"))
+                or (None if self.knowledge.thing_note(thing.get("script"), obs.get("player"))
+                    else self.knowledge.answer_note(obs, thing, obs.get("player"))))
+        works = self.knowledge.works_note(obs, thing)
+        if works and main is None:
+            # (A bookcase that works a wall is a container to the game: what
+            # its script answers to is told all the same.)
+            main = self.knowledge.answer_note(obs, thing, obs.get("player"), always=True)
+        notes = [note for note in (works, main) if note]
+        if notes or thing.get("locked"):
+            notes += [note for note in (self.knowledge.risk_note(thing),) if note]
+        return " | ".join(notes) or None
+
     def context_text(self, obs, for_pilot, history=None):
         opts = {"ascii_map": not self.args.no_ascii_map, "combat_detail": self.pilot_fights(), "seen_maps": self.state.get("seen_maps"),
                 "thing_note": lambda thing: self.knowledge.thing_note(thing.get("script"), obs.get("player")),
@@ -713,9 +740,8 @@ class Run:
                                                                              self.knowledge.guard_note(obs, critter),
                                                                              self.knowledge.carry_note(critter.get("script"), obs.get("player"))) if note) or None,
                 "ground_note": lambda thing: self.knowledge.ground_note(obs, thing),
-                "lock_note": lambda thing: (self.knowledge.way_note(obs, thing) or self.knowledge.lock_note(obs, thing, obs.get("player"))
-                                            or (None if self.knowledge.thing_note(thing.get("script"), obs.get("player"))
-                                                else self.knowledge.answer_note(obs, thing, obs.get("player")))),
+                "lock_note": lambda thing: self.lock_line(obs, thing),
+                "wear_lines": self.knowledge.wear_lines(obs),
                 "atlas": self.knowledge}
         if obs.get("dialog"):
             self.dialogs.annotate(obs["dialog"], self.knowledge, obs.get("player"), self.open_quests(obs))
@@ -1886,16 +1912,30 @@ class Run:
                     "the owner attacks at once and everybody around joins. Leave it and go on with something else; it can be touched only "
                     "when no living person has it in sight." % (thing["id"], thing["name"], thing.get("watcher_name", "somebody"),
                                                                 thing.get("watcher_dist", 0), " (and %d more)" % more if more > 0 else ""))
-        if call["name"] != "use_skill" or str(call["args"].get("skill", "")).lower() != "lockpick" or not tools.settlement(obs):
+        # A lock. What the game's files say of this one decides, not who
+        # happens to stand near: for a long time code refused every lock of
+        # a place where people live when one of them was within 14 hexes or
+        # in the same room - and a room is whatever no door cuts off, so in
+        # the last rooms of the game a wall that hid a door was refused
+        # "with Jeremiah 52 hexes away". The game has no law of its own
+        # about locks: only a script answers one, and the scripts are read.
+        works_lock = (call["name"] == "use_skill" and str(call["args"].get("skill", "")).lower() == "lockpick") or (
+            call["name"] == "use_item_on" and call["args"].get("pid") in LOCK_TOOLS)
+        if not works_lock:
             return None
-        radius = int(settings.get("radius", 14))
-        near = sorted((critter for critter in obs.get("critters", [])
-                       if critter.get("can_talk") and not critter.get("hostile") and not critter.get("dead") and not critter.get("party_member")
-                       and (critter["dist"] <= radius or critter.get("area") == thing.get("area"))), key=lambda critter: critter["dist"])
-        if not near:
-            return None
-        return ("REFUSED BY CODE: picking the lock of #%d %s with %s %d hexes away is a crime here. The owner attacks, the guards join, and they kill "
-                "in one shot. Leave it. (Locks are for places where nobody lives.)" % (thing["id"], thing["name"], near[0]["name"], near[0]["dist"]))
+        heard = self.knowledge.listener(obs, thing)
+        if heard is not None:
+            return ("REFUSED BY CODE: the lock of #%d %s rings for %s when it is worked (the game's files: its script raises a flag his script listens "
+                    "for, seen or not), and he %s. He is alive, %d hexes from you. Leave that lock for good." % (
+                        thing["id"], thing["name"], heard[0].get("name", "somebody"), self.knowledge.guard_text(heard[1]), heard[0].get("dist", 0)))
+        sides = [flag for flag in self.knowledge.lock_risk(thing).get("flags") or [] if flag.startswith("enemy_")]
+        people = [critter for critter in obs.get("critters", [])
+                  if critter.get("can_talk") and not critter.get("hostile") and not critter.get("dead") and not critter.get("party_member")]
+        if sides and people:
+            return ("REFUSED BY CODE: the script of #%d %s can itself set the game's flag '%s' when its lock is worked (the game's files) - everybody "
+                    "of that side becomes an enemy for good, and %d of the people of this level are alive. Leave that lock: a key, a line of a "
+                    "conversation or another way." % (thing["id"], thing["name"], sides[0], len(people)))
+        return None
 
     def watched_ground(self, call, obs):
         """Why code will not send the character there, or None: the thing or
@@ -2311,8 +2351,12 @@ class Run:
                 self.last_obs = obs
                 self.bridge.drain()
 
-        # The best armor carried is the one worn.
-        if not fighting:
+        # The best armor carried is the one worn - unless the character has
+        # on what somebody of this level looks for: robes put on to pass for
+        # a Child of the Cathedral are clothes worn on purpose, and for a
+        # whole rehearsal code took them off again at every decision.
+        worn = next((item for item in (obs.get("player") or {}).get("inventory", []) if item.get("equipped") == "armor"), None)
+        if not fighting and not (worn is not None and worn.get("pid") in self.knowledge.looked_for(obs)):
             obs = self.housekeeping(obs, "armor", habits.dress(self.bridge, obs, self.cfg, lambda text: self.log(text, "green")))
 
         # A town reached at night is asleep: the morning is waited for, once

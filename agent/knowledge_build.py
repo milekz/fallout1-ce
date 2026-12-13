@@ -53,6 +53,7 @@ OP_CALL = 0x8005
 OP_FETCH_GLOBAL, OP_STORE_GLOBAL, OP_ADD = 0x8012, 0x8013, 0x8039   # a variable of the script read and written; a sum
 OP_STORE, OP_FETCH = 0x8031, 0x8032                                # a variable of the procedure itself written and read
 OP_JUMP, OP_IF, OP_NOT, OP_NEGATE = 0x8004, 0x802F, 0x8045, 0x8046
+OP_FETCH_EXTERNAL, OP_STORE_EXTERNAL = 0x8014, 0x8015               # a variable shared between the scripts of one map
 # A count compared with a number (how many of an item the character carries):
 # opcode -> whether the test holds for a count of 0 and for a count of 1.
 COMPARE = {0x8033: lambda a, b: a == b, 0x8034: lambda a, b: a != b, 0x8035: lambda a, b: a <= b,
@@ -157,6 +158,164 @@ class Script:
             return ""
         end = self.data.find(b"\0", offset)
         return self.data[offset:end if end != -1 else offset].decode("latin-1")
+
+    def tokens(self, proc):
+        """A procedure as a flat list of (opcode, operand)."""
+        found, position = [], proc["body"]
+        if position <= 0:
+            return found
+        while position + 2 <= proc["end"]:
+            opcode = struct.unpack(">H", self.data[position:position + 2])[0]
+            position += 2
+            value = None
+            if opcode in (PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC):
+                value = struct.unpack(">i", self.data[position:position + 4])[0]
+                position += 4
+            found.append((opcode, value))
+        return found
+
+    def _code(self, name):
+        if not hasattr(self, "_codes"):
+            self._codes = dict((text, number) for number, text in self.names.items())
+        return self._codes.get(name, -1)
+
+    def person(self):
+        """Whether it is the script of somebody: it lives by itself, is
+        talked to, or says lines of a conversation."""
+        procs = set(proc["name"].lower() for proc in self.procs)
+        if "critter_p_proc" in procs or "talk_p_proc" in procs:
+            return True
+        return any(info["options"] or info["reply"] is not None for info in (self.analyse(proc) for proc in self.procs))
+
+    def looks(self):
+        """What the script reads off the character's body, or None:
+        `wears` - the kinds of item it compares with what the character has
+        ON (`obj_pid(critter_inven_obj(dude_obj, 0))`: the worn slot, not
+        the bag), `holds` - the same for a hand, `hands` - whether it asks
+        if a weapon is in a hand, `alone` - whether it asks how many walk
+        with the character, and `counts_alone` - whether the worn thing is
+        made to count only when nobody does (`if worn == X then if
+        party > 1 then no else yes`, the shape the guards of the last rooms
+        of the game are written in). The guards of the Cathedral let a
+        Child of the Cathedral pass and nobody else; the robes lay in a
+        companion's bag for the whole game."""
+        dude, inven, pid, subtype, metarule = (self._code(name) for name in ("dude_obj", "critter_inven_obj", "obj_pid", "obj_item_subtype", "metarule"))
+        wears, holds, hands, alone, counts = set(), set(), False, False, False
+        shape = [OP_IF, PUSH_INT, PUSH_INT, PUSH_INT, metarule, PUSH_INT, 0x8038, OP_IF, PUSH_INT, PUSH_INT, OP_STORE_GLOBAL,
+                 PUSH_INT, OP_JUMP, PUSH_INT, PUSH_INT, OP_STORE_GLOBAL]
+        for proc in self.procs:
+            if proc["index"] == 0:
+                continue
+            tokens = self.tokens(proc)
+            for index in range(len(tokens)):
+                six = tokens[index:index + 6]
+                if len(six) == 6 and six[0][0] == dude and six[1][0] == PUSH_INT and six[2][0] == inven and six[4][0] == PUSH_INT and six[5][0] in (0x8033, 0x8034):
+                    if six[3][0] == pid:
+                        (wears if six[1][1] == 0 else holds).add(six[4][1])
+                        after = tokens[index + 6:index + 22]
+                        if six[1][1] == 0 and six[5][0] == 0x8033 and [one[0] for one in after] == shape and after[2][1] == 16 \
+                                and after[8][1] == 0 and after[13][1] == 1 and after[9][1] == after[14][1]:
+                            counts = True
+                    elif six[3][0] == subtype and six[1][1] in (1, 2) and six[4][1] == 3 and six[5][0] == 0x8033:
+                        hands = True
+                five = tokens[index:index + 5]
+                if len(five) == 5 and five[0] == (PUSH_INT, 16) and five[1] == (PUSH_INT, 0) and five[2][0] == metarule and five[3][0] == PUSH_INT and five[4][0] in COMPARE:
+                    alone = True
+        if not wears and not holds:
+            return None
+        return {"wears": sorted(wears), "holds": sorted(holds), "hands": hands, "alone": alone, "counts_alone": counts}
+
+    # What a script does to a thing it holds through a variable of the map.
+    WORKS = {"use_obj": "uses", "obj_open": "opens", "obj_close": "closes", "obj_lock": "locks", "obj_unlock": "unlocks",
+             "destroy_object": "removes", "set_obj_visibility": "shows or hides"}
+
+    def shared(self):
+        """(names, deeds): the variables of the map this script puts ITSELF
+        in (`name := self_obj`, kept for the other scripts of the map), and
+        what it does to the things other scripts put there: (name, what,
+        the procedure it is done in). A wall that is a door and a bookcase
+        beside it: the door's script gives itself away under a name, and
+        the bookcase's script `use_obj`s that name when a hand is laid on
+        the bookcase."""
+        self_obj = self._code("self_obj")
+        acts = dict((self._code(name), text) for name, text in self.WORKS.items())
+        names, deeds = set(), []
+        for proc in self.procs:
+            if proc["index"] == 0:
+                continue
+            tokens = self.tokens(proc)
+            for index in range(len(tokens) - 2):
+                first, second, third = tokens[index:index + 3]
+                if first[0] == self_obj and second[0] == PUSH_STRING and third[0] == OP_STORE_EXTERNAL:
+                    names.add(self.cstring(self.identifiers + second[1]))
+                elif first[0] == PUSH_STRING and second[0] == OP_FETCH_EXTERNAL and third[0] in acts:
+                    deed = (self.cstring(self.identifiers + first[1]), acts[third[0]], proc["name"].lower())
+                    if deed not in deeds:
+                        deeds.append(deed)
+        return names, deeds
+
+    def hand_hexes(self):
+        """The hexes a thing's script compares the character's place with
+        when a hand is laid on it (`tile_num(dude_obj) == hex` in
+        `use_p_proc`): a door that opens to a hand from one side only."""
+        dude, tile_num = self._code("dude_obj"), self._code("tile_num")
+        found = []
+        for proc in self.procs:
+            if proc["index"] == 0 or proc["name"].lower() != "use_p_proc":
+                continue
+            tokens = self.tokens(proc)
+            for index in range(len(tokens) - 3):
+                four = tokens[index:index + 4]
+                if four[0][0] == dude and four[1][0] == tile_num and four[2][0] == PUSH_INT and four[3][0] == 0x8033 and four[2][1] not in found:
+                    found.append(four[2][1])
+        return found
+
+    # What the script of a thing can do to the one who works its lock.
+    HARMS = {"explosion": "explosion", "critter_damage": "hurt", "critter_dmg": "hurt", "critter_injure": "hurt", "poison": "poison",
+             "radiation_inc": "radiation", "attack": "attack", "attack_setup": "attack"}
+
+    def lock_risks(self):
+        """What the script of a thing does, besides opening, when a skill or
+        an item is used on it (in those two procedures and the ones they
+        call): (the flags of the game it sets, the harm it can do - an
+        explosion, a hurt, an attack). A locker of the Brotherhood sets the
+        flag that turns the whole order hostile; a door of the Glow shocks;
+        a box in a tower blows up."""
+        set_global = self._code("set_global_var")
+        harms = dict((self._code(name), text) for name, text in self.HARMS.items())
+        flags, does = [], []
+        procs = dict((proc["name"].lower(), proc) for proc in self.procs if proc["index"] != 0)
+        seen, queue = set(), [procs[name] for name in ("use_skill_on_p_proc", "use_obj_on_p_proc") if name in procs]
+        while queue:
+            one = queue.pop()
+            if one["index"] in seen or one["body"] <= 0:
+                continue
+            seen.add(one["index"])
+            tokens = self.tokens(one)
+            for index, (opcode, _value) in enumerate(tokens):
+                if opcode in harms and harms[opcode] not in does:
+                    does.append(harms[opcode])
+                elif opcode == set_global and index >= 2 and tokens[index - 2][0] == PUSH_INT and tokens[index - 1][0] == PUSH_INT \
+                        and tokens[index - 1][1] != 0 and tokens[index - 2][1] not in flags:
+                    flags.append(tokens[index - 2][1])
+            queue += [self.procs[event[1]] for event in self.walk(one) if event[0] == "call" and 0 < event[1] < len(self.procs)]
+        return flags, does
+
+    def reads_roll(self, proc):
+        """Whether a procedure (or one it calls) looks at how a roll came
+        out. A roll nobody reads decides nothing: a door that rolls the
+        lockpick skill for any item put to it and then says it has no lock."""
+        wanted = (self._code("is_success"), self._code("is_critical"))
+        seen, queue = set(), [proc]
+        while queue:
+            one = queue.pop()
+            if one["index"] in seen or one["body"] <= 0:
+                continue
+            seen.add(one["index"])
+            if any(opcode in wanted for opcode, _value in self.tokens(one)):
+                return True
+            queue += [self.procs[event[1]] for event in self.walk(one) if event[0] == "call" and 0 < event[1] < len(self.procs)]
+        return False
 
     def analyse(self, proc):
         """Linear pass over one procedure with a toy stack for constants.
@@ -1394,7 +1553,16 @@ def locks(bridge, out_path):
     conversation). `keys`, by the script of such a thing: what it says when
     used and what it opens. `answers`, by the script of any thing: the
     skills and the items its script rolls for when they are used on it,
-    lock or no lock (the emitter of a force field and the Repair skill). A script on an item belongs to that one item,
+    lock or no lock (the emitter of a force field and the Repair skill; a
+    roll whose outcome the script never reads is no answer). `works`, by
+    the script of a thing or a person: what it does (uses, opens, unlocks,
+    removes) to the thing of another script of the same map, and in which
+    of its procedures - the bookcase that slides a wall away, the emitter
+    whose end takes a force field with it. `hexes`, by the script of a
+    thing: the hexes it compares the character's place with when a hand is
+    laid on it. `risks`, by the script of a thing: what working its lock
+    can cost by that script itself - the flags of the game it sets, an
+    explosion, a hurt. A script on an item belongs to that one item,
     not to its kind (of the many tapes of the game one carries a door's
     code), so a key is known by the script the game names for it. Returns
     the count of things."""
@@ -1508,8 +1676,8 @@ def locks(bridge, out_path):
             continue
         # What its script answers at all when a skill or an item is used on
         # it, lock or no lock: a force field's emitter, a computer.
-        told = (skill_ways(script, procs["use_skill_on_p_proc"]) if "use_skill_on_p_proc" in procs else []) + \
-               (item_ways(script, procs["use_obj_on_p_proc"]) if "use_obj_on_p_proc" in procs else [])
+        told = (skill_ways(script, procs["use_skill_on_p_proc"]) if "use_skill_on_p_proc" in procs and script.reads_roll(procs["use_skill_on_p_proc"]) else []) + \
+               (item_ways(script, procs["use_obj_on_p_proc"]) if "use_obj_on_p_proc" in procs and script.reads_roll(procs["use_obj_on_p_proc"]) else [])
         if told:
             answers[base] = {"what": described.get(base, ""), "ways": told}
         ways = []
@@ -1574,8 +1742,42 @@ def locks(bridge, out_path):
                     flag = next((one[1] for one in inner if one[0] == "set" and isinstance(one[2], int) and one[2] != 0), None)
                     if limit is not None and flag is not None:
                         things[base]["alarm"] = {"after": limit, "flag": gvars.get(flag, "flag %d" % flag)}
+    # What works what: a script that does something to a thing another
+    # script of the map gave away under a name. Kept where the thing worked
+    # is a thing (nobody's own script), whoever works it.
+    persons = dict((base, script.person()) for base, script in scripts.items())
+    owners, deeds = {}, {}
+    for base, script in scripts.items():
+        names_given, done = script.shared()
+        for name in names_given:
+            owners.setdefault(name, set()).add(base)
+        if done:
+            deeds[base] = done
+    works = {}
+    for base, done in sorted(deeds.items()):
+        for name, what, where in done:
+            targets = sorted(target for target in owners.get(name, ()) if target != base and not persons.get(target))
+            if not targets:
+                continue
+            entry = {"does": what, "of": targets, "in": where, "person": bool(persons.get(base))}
+            if entry not in works.setdefault(base, []):
+                works[base].append(entry)
+    # What working a thing's lock can cost, by the thing's own script.
+    risks = {}
+    for base, script in sorted(scripts.items()):
+        if persons.get(base):
+            continue
+        flags, does = script.lock_risks()
+        if flags or does:
+            risks[base] = {"flags": sorted(gvars.get(flag, "flag %d" % flag) for flag in flags), "does": sorted(does)}
+    # (A name many scripts put themselves under is no one thing: the list a
+    # map keeps of whoever is to be removed.)
+    works = dict((base, done) for base, done in ((base, [one for one in done if len(one["of"]) <= 3]) for base, done in works.items()) if done)
+    hexes = dict((base, found) for base, found in ((base, script.hand_hexes()) for base, script in sorted(scripts.items())) if found)
+    named = set(works) | set(hexes) | set(target for done in works.values() for one in done for target in one["of"])
     with open(out_path, "w") as stream:
-        json.dump({"things": things, "keys": keys, "answers": answers}, stream, indent=0, sort_keys=True)
+        json.dump({"things": things, "keys": keys, "answers": answers, "works": works, "hexes": hexes, "risks": risks,
+                   "what": dict((base, described[base]) for base in named if described.get(base))}, stream, indent=0, sort_keys=True)
     return len(things)
 
 
@@ -1620,12 +1822,14 @@ def guards(bridge, out_path):
     it raises when it is opened or touched, kept only where some person
     listens for them. A thing and a person belong together when both stand
     on one level and share a flag: the door of a man's quarters and his
-    locker 'ring' for him even when he is not looking. Returns the count of
-    people."""
+    locker 'ring' for him even when he is not looking. `looks`, by the name
+    of a script: what it reads off the character's body (see
+    `Script.looks`) - the robes a guard takes for one of his own. Returns
+    the count of people."""
     names = opcode_names()
     gvars = gvar_names()
     files = bridge.call("list_files", pattern="scripts\\*.int").get("files") or []
-    people, ringing = {}, {}
+    people, ringing, looks = {}, {}, {}
     for name in sorted(files):
         answer = bridge.call("read_file", path="scripts\\" + name)
         if not answer.get("ok"):
@@ -1635,6 +1839,11 @@ def guards(bridge, out_path):
         except (ValueError, struct.error):
             continue
         base = os.path.splitext(name)[0].lower()
+        seen = script.looks()
+        if seen:
+            seen["wears"] = [{"pid": pid, "name": item_name(pid)} for pid in seen["wears"]]
+            seen["holds"] = [{"pid": pid, "name": item_name(pid)} for pid in seen["holds"]]
+            looks[base] = seen
         procs = set(proc["name"].lower() for proc in script.procs)
         person = "critter_p_proc" in procs or "talk_p_proc" in procs
         watched = script.watched_ground() if person else None
@@ -1653,7 +1862,7 @@ def guards(bridge, out_path):
     ringing = dict((base, [flag for flag in flags if flag in heard]) for base, flags in ringing.items())
     ringing = dict((base, flags) for base, flags in ringing.items() if flags)
     with open(out_path, "w") as stream:
-        json.dump({"people": people, "things": ringing}, stream, indent=0, sort_keys=True)
+        json.dump({"people": people, "things": ringing, "looks": looks}, stream, indent=0, sort_keys=True)
     return len(people)
 
 

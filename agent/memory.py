@@ -436,14 +436,14 @@ class Knowledge:
                 alarm.get("after", 0), alarm.get("flag", "?"))
         return text
 
-    def answer_note(self, obs, thing, player=None):
+    def answer_note(self, obs, thing, player=None, always=False):
         """What the script of a thing that is not a lock rolls for when a
         skill or an item is used on it, with the character's chance now:
         the emitter of a force field (Repair), a computer (Science). Said
         for things that stand about and for what is locked; a plain door or
         chest that is open to a hand says nothing."""
         entry = ((self.locks or {}).get("answers") or {}).get(self._script(thing.get("script")))
-        if not entry or not (thing.get("kind") in ("scenery", "item") or thing.get("locked")):
+        if not entry or not (always or thing.get("kind") in ("scenery", "item") or thing.get("locked")):
             return None
         bag = (player or {}).get("inventory") or []
         parts = []
@@ -480,6 +480,184 @@ class Knowledge:
                 # (The script names the map; on which level of it the character lands it does not say.)
                 return "THE GAME'S FILES: used, it takes the character to %s" % self.place_name(link["file"], 1).split(" level ")[0]
         return None
+
+    # ---- what works what (locks.json, "works" and "hexes")
+
+    WORKED_BY = {"use_p_proc": "used by hand (use)", "use_skill_on_p_proc": "when a skill is used on it", "use_obj_on_p_proc": "when an item is used on it",
+                 "damage_p_proc": "when it is damaged or destroyed", "spatial_p_proc": "when the character steps on it"}
+
+    def workers(self, obs, thing, by_hand=False):
+        """The things and the living people of this level whose script does
+        something to this thing (the game's files): [(the one that works
+        it, what its script does, where in its script)]. `by_hand`: only
+        things that do it when a hand is laid on them."""
+        works = (self.locks or {}).get("works") or {}
+        script = self._script(thing.get("script"))
+        found = []
+        if not script or not works:
+            return found
+        for other in (obs.get("objects") or []) + [critter for critter in obs.get("critters") or [] if not critter.get("dead") and not critter.get("party_member")]:
+            if other is thing:
+                continue
+            for deed in works.get(self._script(other.get("script"))) or []:
+                if script not in (deed.get("of") or []) or (by_hand and (deed.get("person") or deed.get("in") != "use_p_proc")):
+                    continue
+                if not any(one[0] is other for one in found):
+                    found.append((other, deed.get("does", "works"), deed.get("in", "")))
+        return found
+
+    def hand_hexes(self, thing):
+        """The hexes the script of a thing compares the character's place
+        with when a hand is laid on it (the game's files), or []."""
+        return list(((self.locks or {}).get("hexes") or {}).get(self._script(thing.get("script"))) or [])
+
+    def works_note(self, obs, thing):
+        """What the game's files say of a thing that works another thing of
+        this level, or is worked by one: a bookcase whose script slides a
+        wall away, the emitter whose end takes a force field with it. A
+        wall that was a door answered 'locked' to a hand and 'no lock to
+        pick' to the lockpicks, and the bookcase six hexes away that opens
+        it was furniture."""
+        works = (self.locks or {}).get("works") or {}
+        script = self._script(thing.get("script"))
+        if not script or not (self.locks or {}).get("works"):
+            return None
+        parts = []
+        for deed in works.get(script) or []:
+            if deed.get("person"):
+                continue
+            targets = [obj for obj in obs.get("objects") or [] if obj is not thing and self._script(obj.get("script")) in (deed.get("of") or [])]
+            if targets:
+                part = "%s, its script %s %s" % (self.WORKED_BY.get(deed.get("in"), "by itself, in its own time"), deed.get("does", "works"),
+                                                 ", ".join("#%d %s" % (obj["id"], obj["name"]) for obj in targets[:3]))
+                if part not in parts:
+                    parts.append(part)
+        if parts:
+            parts = ["IT WORKS ANOTHER THING: " + "; ".join(parts) + " - when its script's own conditions hold (if a plain try does nothing, what its script "
+                     "answers to comes first: see the rest of this line)"]
+        by = self.workers(obs, thing)
+        if by:
+            parts.append("IT IS WORKED FROM ELSEWHERE: " + "; ".join(
+                "the script of #%d %s %s it (%s)" % (other["id"], other.get("name", "?"), does,
+                                                    "that person's own doing" if other.get("hp") is not None else self.WORKED_BY.get(where, "by itself, in its own time"))
+                for other, does, where in by[:4]))
+        spots = self.hand_hexes(thing)
+        if spots and thing.get("kind") == "door":
+            parts.append("to a hand its script looks at where the character stands: hex %s (go_to(tile=...) there, then use it); from anywhere else a hand gets "
+                         "'locked' whatever the lock" % " or ".join(str(spot) for spot in spots[:4]))
+        if not parts:
+            return None
+        return "THE GAME'S FILES: " + ". ".join(parts)
+
+    def lock_risk(self, thing):
+        """What the script of a thing can itself do when a skill or an item
+        is used on it (the game's files): {"flags": [...], "does": [...]}."""
+        return ((self.locks or {}).get("risks") or {}).get(self._script(thing.get("script"))) or {}
+
+    def risk_note(self, thing):
+        """The same in words, for the line of a thing, or None."""
+        risk = self.lock_risk(thing)
+        parts = []
+        if "explosion" in (risk.get("does") or []):
+            parts.append("set off an EXPLOSION (a trap: if its script answers to the Traps skill, that comes first)")
+        if any(harm in (risk.get("does") or []) for harm in ("hurt", "poison", "radiation")):
+            parts.append("hurt the one who works it")
+        if "attack" in (risk.get("does") or []):
+            parts.append("start an attack")
+        for flag in risk.get("flags") or []:
+            parts.append("set the game's flag '%s'%s" % (flag, " (everybody of that side becomes an enemy for good)" if flag.startswith("enemy_") else ""))
+        if not parts:
+            return None
+        return "ITS SCRIPT CAN ALSO, when a skill or an item is used on it: " + "; ".join(parts[:5])
+
+    # ---- who looks at what the character wears (guards.json, "looks")
+
+    def looked_for(self, obs):
+        """The kinds of thing (pids) that somebody alive on this level looks
+        for on the character's body (the game's files)."""
+        looks = (self.guards or {}).get("looks") or {}
+        found = set()
+        for critter in obs.get("critters") or []:
+            if critter.get("dead") or critter.get("party_member"):
+                continue
+            for worn in (looks.get(self._script(critter.get("script"))) or {}).get("wears") or []:
+                found.add(worn["pid"])
+        return found
+
+    def wear_lines(self, obs):
+        """Lines for both models about the living people of this level whose
+        script reads what the character WEARS (the game's files): which
+        kind of thing, for whom it counts only when nobody walks with the
+        character, who also asks about a weapon in the hands - and where
+        that thing is now. The guards of the last rooms of the game take a
+        figure in robes, alone, for one of their own; the robes lay in a
+        companion's bag while the character walked past them in power
+        armour with a companion and a pistol in hand."""
+        looks = (self.guards or {}).get("looks") or {}
+        if not looks or not obs.get("in_game") or obs.get("mode") != "map":
+            return []
+        kinds = {}
+        for critter in obs.get("critters") or []:
+            if critter.get("dead") or critter.get("party_member"):
+                continue
+            entry = looks.get(self._script(critter.get("script")))
+            for worn in (entry or {}).get("wears") or []:
+                kind = kinds.setdefault(worn["pid"], {"name": worn.get("name") or "item %d" % worn["pid"], "who": {}, "alone": {}, "hands": {}})
+                name = critter.get("name", "somebody")
+                kind["who"][name] = kind["who"].get(name, 0) + 1
+                if entry.get("counts_alone"):
+                    kind["alone"][name] = kind["alone"].get(name, 0) + 1
+                if entry.get("hands"):
+                    kind["hands"][name] = kind["hands"].get(name, 0) + 1
+        if not kinds:
+            return []
+
+        def names(counted):
+            return ", ".join("%s%s" % (name, " x%d" % count if count > 1 else "") for name, count in sorted(counted.items()))
+        player = obs.get("player") or {}
+        bag = player.get("inventory") or []
+        worn_now = next((item for item in bag if item.get("equipped") == "armor"), None)
+        # (Of the character's hands a script is shown only the one in use.)
+        armed = [item["name"] for item in bag if item.get("equipped") == "%s_hand" % player.get("active_hand", "left") and item.get("type") == "weapon"]
+        friends = [critter for critter in obs.get("critters") or [] if critter.get("party_member") and not critter.get("dead")]
+        lines = ["WHO ON THIS LEVEL LOOKS AT WHAT YOU WEAR (the game's files: their scripts read what is WORN - the same thing in a bag does not count):"]
+        for pid, kind in sorted(kinds.items()):
+            text = "  %s (pid %d) is what %s look%s for." % (kind["name"], pid, names(kind["who"]), "s" if sum(kind["who"].values()) == 1 else "")
+            if kind["alone"]:
+                text += " To %s it counts ONLY WHEN NOBODY WALKS WITH YOU - %s." % (
+                    "all of them" if kind["alone"] == kind["who"] else names(kind["alone"]),
+                    "now %s do%s (order_companion(id, \"leave\") makes one leave the party and stay behind; a talk takes it back later, if its lines allow)" % (
+                        ", ".join("#%d %s" % (friend["id"], friend["name"]) for friend in friends[:4]), "es" if len(friends) == 1 else "") if friends else "nobody does now")
+            if kind["hands"]:
+                text += " %s also ask%s whether a WEAPON is in the hand you use (the active one; the other hand is not shown to a script) - %s." % (
+                    "All of them" if kind["hands"] == kind["who"] else names(kind["hands"]), "s" if sum(kind["hands"].values()) == 1 else "",
+                    "now the %s is (holster_weapon() puts it away)" % armed[0] if armed else "none is now")
+            if worn_now is not None and worn_now.get("pid") == pid:
+                text += " YOU WEAR IT NOW."
+            else:
+                wearing = "You wear %s" % worn_now["name"] if worn_now is not None else "You wear nothing"
+                keeper = next((friend for friend in friends if any(item.get("pid") == pid for item in friend.get("carries") or [])), None)
+                body = next((critter for critter in obs.get("critters") or [] if critter.get("dead") and any(item.get("pid") == pid for item in critter.get("carries") or [])), None)
+                if any(item.get("pid") == pid for item in bag):
+                    text += " %s; the %s is IN YOUR BAG: equip(pid=%d) puts it on (what you wear now comes off, and its protection with it)." % (wearing, kind["name"], pid)
+                elif keeper is not None:
+                    # (A full bag takes nothing: said before the try, with what makes room.)
+                    # (A full bag takes nothing: said before the try, with what makes room.)
+                    weight = next((item.get("weight", 0) for item in keeper.get("carries") or [] if item.get("pid") == pid), 0)
+                    room = player.get("carry_max", 10 ** 6) - player.get("carry_weight", 0)
+                    text += " %s; your companion #%d %s carries the %s (take_item with qty 1 brings it over%s, equip(pid=%d) puts it on)." % (
+                        wearing, keeper["id"], keeper["name"], kind["name"],
+                        " - BUT it weighs %d lbs and your bag has room for %d: make room first - drop_item what you can spare, or give_item that companion "
+                        "something (it has room for %d lbs more)" % (weight, max(0, room), max(0, keeper.get("carry_max", 0) - keeper.get("carry_weight", 0)))
+                        if weight > room else "", pid)
+                elif body is not None:
+                    text += " %s; the body #%d %s on this level has the %s (search it)." % (wearing, body["id"], body["name"], kind["name"])
+                else:
+                    text += " %s; no %s in your bag, with a companion or on a body in sight." % (wearing, kind["name"])
+            lines.append(text)
+        lines.append("  What each of them does with a stranger is in their own notes and lines; the files say for sure only what they look at. A plan that walks "
+                     "past them counts on all of it at once: the thing worn, the hands, who walks along.")
+        return lines
 
     def key_lines(self, obs, player=None):
         """Lines about the things in the bag that open something: a script on

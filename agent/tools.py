@@ -64,9 +64,11 @@ MAP_TOOLS = [
     _tool("pick_up", "Pick up an item lying on the ground.", {"id": ID}, ["id"]),
     _tool("use_skill", "Use a skill on an object or person. Use id 0 for yourself (first_aid, doctor).",
           {"skill": {"type": "string", "enum": ["first_aid", "doctor", "lockpick", "traps", "science", "repair"]}, "id": ID}, ["skill", "id"]),
-    _tool("use_item", "Use an item from the inventory on yourself (stimpak and other drugs, books, flares).", {"pid": PID}, ["pid"]),
+    _tool("use_item", "Use an item from the inventory on yourself (stimpak and other drugs, books, flares), or switch on and off a thing that works "
+                      "on a charge (a Stealth Boy, a Geiger counter: it goes into a free hand by itself, and the inventory then shows it ON under "
+                      "another pid).", {"pid": PID}, ["pid"]),
     _tool("use_item_on", "Use an item from the inventory on an object or person.", {"pid": PID, "id": ID}, ["pid", "id"]),
-    _tool("equip", "Put a weapon or item from the inventory into the active hand, or put on armor.", {"pid": PID}, ["pid"]),
+    _tool("equip", "Put a weapon or item from the inventory into the active hand, or put on armor or other clothes (what was worn comes off).", {"pid": PID}, ["pid"]),
     _tool("reload_weapon", "Reload the weapon in hand from ammo in the inventory."),
     _tool("holster_weapon", "Put the weapon away (some towns do not allow drawn weapons)."),
     _tool("draw_weapon", "Take the best weapon into the hand."),
@@ -681,8 +683,15 @@ def walk(ctx, target, target_area):
     bridge = ctx["bridge"]
     opened = []
     answer = None
-    for _ in range(40):
+    sliding = 0   # tries left to wait for a door another thing has just opened: it is in the way until it has slid aside
+    for _ in range(60):
         answer = bridge.call("move_to", **target)
+        if sliding and not answer.get("ok") and answer.get("mode") == "map" and "no path" in answer.get("error", ""):
+            # (The game stands still between commands: it is "wait" that lets the door finish sliding.)
+            sliding -= 1
+            bridge.call("wait", ms=400)
+            continue
+        sliding = 0
         if answer.get("mode") != "map":
             break  # a fight, a conversation or a new map interrupted the walk
         if answer.get("ok"):
@@ -727,7 +736,16 @@ def walk(ctx, target, target_area):
         after = next((obj for obj in bridge.observe(map=False).get("objects", []) if obj["id"] == door["id"]), None)
         if after is None or not after.get("open"):
             said = " / ".join(step.get("messages") or []) or "nothing"
-            return Outcome(False, "FAILED: door #%d %s on the way does not open by hand. Game says: %s" % (door["id"], door["name"], said))
+            how, result = worked_open(ctx, door, said)
+            if how == "interrupted":
+                answer = result
+                break
+            if how != "opened":
+                return result if how == "failed" else Outcome(
+                    False, "FAILED: door #%d %s on the way does not open by hand. Game says: %s" % (door["id"], door["name"], said))
+            opened.append(result)
+            sliding = 12
+            continue
         opened.append("#%d %s" % (door["id"], door["name"]))
     text = _answer_text(answer)
     if answer.get("mode") not in (None, "map") and not (answer.get("info") or {}).get("arrived", True):
@@ -754,6 +772,69 @@ def walk(ctx, target, target_area):
     if opened:
         text += " (opened on the way: %s)" % ", ".join(opened)
     return Outcome(bool(answer.get("ok")), text)
+
+
+def worked_open(ctx, door, said):
+    """A door on the way that does not open to a hand, opened the way the
+    game's files tell (knowledge/locks.json): from the hex its script wants
+    the character to stand on, or by the thing of this level whose script
+    works it when a hand is laid on that thing - a bookcase beside a wall
+    that slides away. Such a door shuts again by itself in seconds, far
+    less than a model takes to answer, so the walk does both in one go.
+    Returns ("opened", how), ("failed", the outcome to give: the files name
+    a way and it did not work now), ("interrupted", the game's answer) or
+    (None, None) when the files tell nothing of this door."""
+    bridge, knowledge = ctx["bridge"], ctx.get("knowledge")
+    if knowledge is None:
+        return None, None
+
+    def is_open():
+        for _wait in range(8):
+            now = next((obj for obj in bridge.observe(map=False).get("objects", []) if obj["id"] == door["id"]), None)
+            if now is not None and now.get("open"):
+                return True
+            bridge.call("wait", ms=200)   # the game stands still between commands
+        return False
+
+    def reach(**where):
+        step = {}
+        for _leg in range(20):
+            step = bridge.call("move_to", **where)
+            if not step.get("ok") or (step.get("info") or {}).get("arrived", True) or step.get("mode") != "map":
+                break
+        return step
+    told = []
+    for spot in knowledge.hand_hexes(door):
+        step = reach(tile=spot)
+        if step.get("mode") != "map":
+            return "interrupted", step
+        if not step.get("ok"):
+            continue
+        step = bridge.call("use", obj=door["id"])
+        if step.get("mode") not in (None, "map"):
+            return "interrupted", step
+        if is_open():
+            return "opened", "#%d %s (from hex %d, where its script lets a hand open it)" % (door["id"], door["name"], spot)
+    current = bridge.observe(map=False)
+    for other, _does, _where in knowledge.workers(current, door, by_hand=True):
+        if knowledge.listener(current, other) is not None or knowledge.watcher(current, other.get("tile")) is not None:
+            continue   # somebody's: not touched on the way anywhere
+        step = reach(obj=other["id"])
+        if step.get("mode") != "map":
+            return "interrupted", step
+        if not step.get("ok") and "already" not in step.get("error", ""):
+            continue
+        step = bridge.call("use", obj=other["id"])
+        if step.get("mode") not in (None, "map"):
+            return "interrupted", step
+        if is_open():
+            return "opened", "#%d %s (by a hand on #%d %s: its script works that door)" % (door["id"], door["name"], other["id"], other["name"])
+        told.append("#%d %s, used just now, answered: %s" % (other["id"], other["name"], " / ".join(step.get("messages") or []) or "nothing"))
+    if not told:
+        return None, None
+    return "failed", Outcome(False, "FAILED: door #%d %s on the way does not open by hand (Game says: %s). The game's files: it is worked by a hand on %s. "
+                                    "What that thing's script answers to comes first - its line on the page says which skill (use_skill on it); after that, "
+                                    "walk again and code opens the door through it." % (door["id"], door["name"], said, "; ".join(told)))
 
 
 def _next_door(obs, target_area):
@@ -961,6 +1042,12 @@ def companion_transfer(ctx, target_id, pid, qty, giving):
         bridge.call("key", key="escape")
     if outcome.ok:
         outcome.text = outcome.text.replace("planted", "gave %s" % person["name"]).replace("stole", "took from %s" % person["name"]).replace(" unnoticed", "")
+    elif not giving and "no room" in outcome.text:
+        player = obs.get("player") or {}
+        thing = next((item for item in person.get("carries") or [] if item.get("pid") == pid), None)
+        if thing is not None:
+            outcome.text += " (You carry %d of %d lbs and one %s weighs %d: drop_item or give_item what you can spare, then take it with qty 1.)" % (
+                player.get("carry_weight", 0), player.get("carry_max", 0), thing.get("name", "of it"), thing.get("weight", 0))
     return outcome
 
 

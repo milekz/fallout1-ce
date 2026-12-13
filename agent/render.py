@@ -363,6 +363,8 @@ def render_player(player, full=True):
         head += ", " + ", ".join(player["injuries"])
     if player.get("sneaking"):
         head += ", sneaking"
+    if player.get("stealth_on"):
+        head += ", STEALTH BOY ON (the game halves the distance you are seen from, while it stays on and in a hand; a charge lasts a minute)"
     lines.append(head)
     special = player["special"]
     lines.append("SPECIAL: " + " ".join("%s %d" % (key, special[key]) for key in ("ST", "PE", "EN", "CH", "IN", "AG", "LK")))
@@ -404,6 +406,9 @@ def render_player(player, full=True):
             text += ": " + _weapon_text(item, player.get("melee_damage", 0))
         if item.get("equipped"):
             text += ", in " + item["equipped"].replace("_", " ")
+        if item.get("charges") is not None:
+            # A thing that works on a charge: a Stealth Boy, a Geiger counter.
+            text += ", %s, %d charge%s left" % ("SWITCHED ON" if item.get("on") else "off: use_item switches it on", item["charges"], "" if item["charges"] == 1 else "s")
         items.append(text + ")")
     lines.append("INVENTORY: " + ("; ".join(items) if items else "empty"))
     return lines
@@ -663,6 +668,8 @@ def render(obs, world=None, opts=None):
         if friends:
             lines.append("YOUR COMPANIONS (they follow you and fight on their own; give_item / take_item move things between you; to make one wait, leave or change tactics, talk to it):")
             lines += ["  " + _companion_line(c, obs.get("player")) for c in friends]
+        if opts.get("wear_lines") and not combat.get("active"):
+            lines += opts["wear_lines"]
         if critters:
             lines.append("CRITTERS (nearest first, %d in total):" % len(critters))
             lines += ["  " + _critter_line(c, area_alias, combat.get("active"), opts.get("combat_detail", False), opts.get("critter_note")) for c in critters[:limit]]

@@ -168,8 +168,7 @@
   },
   "crime_guard": {
     "enabled": true,
-    "radius": 14,
-    "comment": "Code refuses to pick a lock where people live when one of them is within radius hexes of the character or in the same room as the lock. It also refuses to touch a container that runs a script (it is somebody's) while a living person has it in sight: some owners attack at the first touch. Anything somebody says hands off about is never touched again."
+    "comment": "Code refuses to work a lock (the lockpick skill, Lock Picks or the Electronic Lock Pick used on it) only where the game's files say what it costs: the lock rings for a living person of the level (knowledge/guards.json), or its own script can set a flag that turns a whole side hostile (knowledge/locks.json, risks) while people of the level are alive. Who merely stands near does not matter: the game has no law about locks, only scripts answer one. Code also refuses to touch a container that runs a script (it is somebody's) while a living person has it in sight: some owners attack at the first touch. Anything somebody says hands off about is never touched again."
   },
   "trade": {
     "guard": true,

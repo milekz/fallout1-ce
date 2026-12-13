@@ -1693,6 +1693,14 @@ void write_weapon(JsonWriter& w, Object* item)
 
 std::string object_script_name(Object* obj);
 
+// Whether a Stealth Boy that is switched on sits in one of its hands.
+bool stealth_boy_held(Object* critter)
+{
+    Object* left = inven_left_hand(critter);
+    Object* right = inven_right_hand(critter);
+    return (left != NULL && left->pid == PROTO_ID_STEALTH_BOY_II) || (right != NULL && right->pid == PROTO_ID_STEALTH_BOY_II);
+}
+
 void write_item(JsonWriter& w, Object* item, int quantity)
 {
     w.beginObject();
@@ -1719,6 +1727,13 @@ void write_item(JsonWriter& w, Object* item, int quantity)
     }
     w.kint("weight", item_weight(item));
     w.kint("value", item_cost(item));
+    if (type == ITEM_TYPE_MISC && item_m_uses_charges(item)) {
+        // A thing that works on a charge (a Stealth Boy, a Geiger counter,
+        // a motion sensor): what is left in it, and whether it is switched
+        // on now.
+        w.kint("charges", item_m_curr_charges(item));
+        w.kbool("on", item_m_on(item));
+    }
     if (type == ITEM_TYPE_WEAPON) {
         write_weapon(w, item);
     } else if (type == ITEM_TYPE_AMMO) {
@@ -2111,6 +2126,9 @@ void write_player(JsonWriter& w, bool full)
     w.kint("radiation", critter_get_rads(dude));
     write_radiation(w, dude);
     w.kbool("sneaking", is_pc_flag(PC_FLAG_SNEAKING));
+    // A Stealth Boy that is on, in a hand: the game halves the distance the
+    // character is seen from.
+    w.kbool("stealth_on", stealth_boy_held(dude));
     w.kbool("level_up_available", is_pc_flag(PC_FLAG_LEVEL_UP_AVAILABLE));
 
     int results = dude->data.critter.combat.results;
@@ -3036,6 +3054,20 @@ void write_world(JsonWriter& w, const Request& request)
         if (dead) {
             w.kbool("dead", true);
             w.kint("items", obj->data.inventory.length);
+            if (obj->data.inventory.length > 0) {
+                // What a search of the body would show.
+                w.key("carries");
+                w.beginArray();
+                Inventory* left = &(obj->data.inventory);
+                for (int item = 0; item < left->length && item < 12; item++) {
+                    w.beginObject();
+                    w.kint("pid", left->items[item].item->pid);
+                    w.kstr("name", object_name(left->items[item].item));
+                    w.kint("qty", left->items[item].quantity);
+                    w.endObject();
+                }
+                w.endArray();
+            }
         } else {
             w.kint("hp", critter_get_hits(obj));
             w.kint("max_hp", stat_level(obj, STAT_MAXIMUM_HIT_POINTS));
@@ -4745,7 +4777,53 @@ void sync_stance()
     }
 }
 
+// A Stealth Boy hides the character while it is switched on AND sits in a
+// hand. The game keeps the two in step in its inventory screen (a thing
+// leaves a hand by leaving the bag and coming back); the hands are changed
+// here without that screen, so the mark of being hidden is set to what the
+// hands hold.
+void sync_stealth()
+{
+    Object* dude = obj_dude;
+    if (dude == NULL) {
+        return;
+    }
+    // (A thing marked as being in both hands - left so by an earlier build -
+    // stays in the hand in use only.)
+    Inventory* carried = &(dude->data.inventory);
+    for (int index = 0; index < carried->length; index++) {
+        Object* thing = carried->items[index].item;
+        if ((thing->flags & OBJECT_IN_LEFT_HAND) != 0 && (thing->flags & OBJECT_IN_RIGHT_HAND) != 0) {
+            thing->flags &= ~(intface_is_item_right_hand() != 0 ? OBJECT_IN_LEFT_HAND : OBJECT_IN_RIGHT_HAND);
+            intface_update_items(false);
+        }
+    }
+
+    bool held = stealth_boy_held(dude);
+    bool hidden = (dude->flags & OBJECT_TRANS_GLASS) != 0;
+    if (held == hidden) {
+        return;
+    }
+    if (held) {
+        dude->flags |= OBJECT_TRANS_GLASS;
+    } else {
+        dude->flags &= ~OBJECT_TRANS_GLASS;
+    }
+    Rect rect;
+    obj_bound(dude, &rect);
+    tile_refresh_rect(&rect, dude->elevation);
+}
+
+void execute_world_now(const Request& request);
+
+// Every action ends with the mark of being hidden set to what the hands hold.
 void execute_world(const Request& request)
+{
+    execute_world_now(request);
+    sync_stealth();
+}
+
+void execute_world_now(const Request& request)
 {
     std::string cmd = request.str("cmd");
     std::string error;
@@ -4757,6 +4835,7 @@ void execute_world(const Request& request)
     }
 
     sync_stance();
+    sync_stealth();
 
     Object* target = NULL;
     if (request.has("obj")) {
@@ -5112,6 +5191,12 @@ void execute_world(const Request& request)
                 fail_action("already wearing it");
                 return;
             }
+            if (type != ITEM_TYPE_ARMOR) {
+                // A thing taken from one hand into the other leaves the
+                // first: the game marks a hand on the item, and an item
+                // marked for both was weighed twice whenever a bag was open.
+                item->flags &= ~(hand == 1 ? OBJECT_IN_LEFT_HAND : OBJECT_IN_RIGHT_HAND);
+            }
             if (inven_wield(dude, item, hand) == -1) {
                 fail_action("cannot equip that item");
                 return;
@@ -5137,6 +5222,43 @@ void execute_world(const Request& request)
                 obj_destroy(item);
             }
             intface_update_hit_points(true);
+            spend_inventory_ap();
+        } else if (type == ITEM_TYPE_MISC && item_m_uses_charges(item)) {
+            // A thing that works on a charge (a Stealth Boy, a Geiger
+            // counter, a motion sensor) is switched where it is. The game
+            // takes it only "from the interface bar" - from a hand - and
+            // answers just that when it is used out of the bag, as the
+            // inventory screen does it (taken out first, then used). A
+            // Stealth Boy hides only while it is on AND in a hand, so it
+            // goes into a hand that is free first.
+            bool held = inven_left_hand(dude) == item || inven_right_hand(dude) == item;
+            bool stealth = item->pid == PROTO_ID_STEALTH_BOY_I || item->pid == PROTO_ID_STEALTH_BOY_II;
+            if (!held && stealth) {
+                bool rightActive = intface_is_item_right_hand() != 0;
+                Object* active = rightActive ? inven_right_hand(dude) : inven_left_hand(dude);
+                Object* other = rightActive ? inven_left_hand(dude) : inven_right_hand(dude);
+                int hand = -1;
+                if (other == NULL) {
+                    hand = rightActive ? 0 : 1;
+                } else if (active == NULL) {
+                    hand = rightActive ? 1 : 0;
+                }
+                if (hand == -1) {
+                    fail_action("it works only from a hand, and both hands are full: equip it (it takes the place of what the active hand holds), then use it again");
+                    return;
+                }
+                if (inven_wield(dude, item, hand) == -1) {
+                    fail_action("could not take it into a hand");
+                    return;
+                }
+            }
+            int rc = obj_use_item(dude, item);
+            intface_update_items(false);
+            sync_stealth();
+            if (rc == -1) {
+                fail_action("that item cannot be used like this");
+                return;
+            }
             spend_inventory_ap();
         } else if (type == ITEM_TYPE_WEAPON || type == ITEM_TYPE_MISC) {
             item_remove_mult(dude, item, 1);
