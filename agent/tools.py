@@ -1255,6 +1255,10 @@ def rest(args, ctx):
     obs = ctx["obs"]
     if not (obs.get("map") or {}).get("can_rest_here", False):
         return Outcome(False, "FAILED: you cannot rest here (enemies nearby, or resting is not allowed on this map)")
+    # On a countdown the game runs in seconds a rest is the end of the game
+    # (asked here too, for the rest code takes by itself: the night in a town).
+    if medic.counted(obs) is not None:
+        return Outcome(False, "NOT DONE: %s." % medic.count_text(obs, "a rest takes hours"))
     # The dose of a radioactive place comes by the minute: one hour of rest
     # in the Glow added 1114 to the count, and 1000 at midnight is death.
     if medic.hot_here(obs):

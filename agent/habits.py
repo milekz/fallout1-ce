@@ -4,6 +4,7 @@ dead searched, and the night waited out before a town that is asleep.
 (Skill books and healing are in medic.py.)"""
 
 import combat
+import medic
 import render
 import tools
 
@@ -132,6 +133,11 @@ def wait_for_morning(bridge, obs, cfg, log):
     # With the water of Vault 13 all but gone there is no night to spare.
     left = render.water_hours(obs)
     if left is not None and left < 36:
+        return []
+    # On a countdown there is no night at all: the Cathedral above the
+    # Master's lair is a town where people live, and the way out of his
+    # 240 seconds leads through it.
+    if medic.counted(obs) is not None:
         return []
     outcome = tools.rest({"until": "morning"}, {"bridge": bridge, "obs": obs})
     if not outcome.ok:
