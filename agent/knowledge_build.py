@@ -51,6 +51,7 @@ import bridge as bridge_module  # noqa: E402
 PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC = 0xC001, 0x9001, 0xA001, 0x9801
 OP_CALL = 0x8005
 OP_FETCH_GLOBAL, OP_STORE_GLOBAL, OP_ADD = 0x8012, 0x8013, 0x8039   # a variable of the script read and written; a sum
+OP_STORE, OP_FETCH = 0x8031, 0x8032                                # a variable of the procedure itself written and read
 OP_JUMP, OP_IF, OP_NOT, OP_NEGATE = 0x8004, 0x802F, 0x8045, 0x8046
 # A count compared with a number (how many of an item the character carries):
 # opcode -> whether the test holds for a count of 0 and for a count of 1.
@@ -277,6 +278,7 @@ class Script:
         if proc["body"] <= 0:
             return events
         data, stack = self.data, []
+        frame = {}   # the procedure's own variables: what was put in each
         position = proc["body"]
 
         def pop():
@@ -304,6 +306,17 @@ class Script:
                 index, value = pop(), pop()
                 if isinstance(index, int):
                     events.append(("store", index, value))
+                continue
+            if opcode == OP_STORE:
+                # (A script keeps the kind of the item used on its thing in a
+                # variable of the procedure and compares that.)
+                index, value = pop(), pop()
+                if isinstance(index, int):
+                    frame[index] = value
+                continue
+            if opcode == OP_FETCH:
+                index = pop()
+                stack.append(frame.get(index) if isinstance(index, int) else None)
                 continue
             if opcode == OP_ADD:
                 right, left = pop(), pop()
@@ -1370,6 +1383,232 @@ def task_scripts(tasks_path):
     return tuple(sorted(names))
 
 
+def locks(bridge, out_path):
+    """What a locked thing opens to, read from its script:
+    agent/knowledge/locks.json. `things`, by the script of a door, a locker
+    or a safe that the script itself can unlock: the ways - a skill used on
+    it (the roll and what is taken off it), an item used on it (which, and
+    the roll then), or a flag of the game its script reads when a hand is
+    laid on it, with who sets that flag (`set_by`: a thing that is used by
+    hand - a tape with a code scratched on it - or a line of a
+    conversation). `keys`, by the script of such a thing: what it says when
+    used and what it opens. `answers`, by the script of any thing: the
+    skills and the items its script rolls for when they are used on it,
+    lock or no lock (the emitter of a force field and the Repair skill). A script on an item belongs to that one item,
+    not to its kind (of the many tapes of the game one carries a door's
+    code), so a key is known by the script the game names for it. Returns
+    the count of things."""
+    names = opcode_names()
+    gvars = gvar_names()
+    listing = bridge.call("read_file", path="scripts\\scripts.lst")
+    described = {}
+    if listing.get("ok"):
+        for line in base64.b64decode(listing["base64"]).decode("latin-1").splitlines():
+            if ";" in line:
+                described[os.path.splitext(line.split(";")[0].strip())[0].lower()] = line.split(";", 1)[1].split("#")[0].strip()
+    files = bridge.call("list_files", pattern="scripts\\*.int").get("files") or []
+    unlock = dict((name, number) for number, name in names.items()).get("obj_unlock")
+    scripts = {}
+    setters = {}   # flag -> [(script, procedure, value, action)]
+    for name in sorted(files):
+        answer = bridge.call("read_file", path="scripts\\" + name)
+        if not answer.get("ok"):
+            continue
+        try:
+            script = Script(base64.b64decode(answer["base64"]), names)
+        except (ValueError, struct.error):
+            continue
+        base = os.path.splitext(name)[0].lower()
+        scripts[base] = script
+        for proc in script.procs:
+            if proc["index"] == 0:
+                continue
+            lower = proc["name"].lower()
+            for flag, value, action in script.sets_by_action(proc):
+                if isinstance(value, int) and value != 0:
+                    setters.setdefault(flag, []).append((base, proc["index"], value, action if lower == "start" else PROC_ACTIONS.get(lower)))
+
+    def messages_of(base):
+        text = bridge.call("read_file", path="text\\english\\dialog\\%s.msg" % base)
+        return parse_messages(base64.b64decode(text["base64"])) if text.get("ok") else {}
+
+    def said(events, messages, start=0):
+        for event in events[start:]:
+            if event[0] == "says" and isinstance(event[1], tuple) and event[1][0] == "msg" and event[1][1] in messages:
+                return messages[event[1][1]][:170]
+        return None
+
+    def unlocks(script, proc):
+        """Whether a procedure (or one it calls) unlocks the thing."""
+        seen, queue = set(), [proc]
+        while queue:
+            one = queue.pop()
+            if one["index"] in seen or one["body"] <= 0:
+                continue
+            seen.add(one["index"])
+            data, position = script.data, one["body"]
+            while position + 2 <= one["end"]:
+                opcode = struct.unpack(">H", data[position:position + 2])[0]
+                position += 2
+                if opcode in (PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC):
+                    position += 4
+                elif opcode == unlock:
+                    return True
+            queue += [script.procs[event[1]] for event in script.walk(one) if event[0] == "call" and 0 < event[1] < len(script.procs)]
+        return False
+
+    def events_of(script, proc):
+        """What a procedure does, with what the procedures it calls do put
+        in where they are called (one step deep: a door's own procedure for
+        a lock that is also trapped)."""
+        events = []
+        for event in script.walk(proc):
+            if event[0] == "call" and 0 < event[1] < len(script.procs) and script.procs[event[1]]["index"] != proc["index"]:
+                events += [inner for inner in script.walk(script.procs[event[1]]) if inner[0] != "call"]
+            else:
+                events.append(event)
+        return events
+
+    def skill_ways(script, proc):
+        """The skills a thing's script rolls when a skill is used on it."""
+        ways, asked = [], None
+        for event in events_of(script, proc):
+            if event[0] == "compare" and event[1] == 0x8033 and ("action",) in event[2:]:
+                asked = next((part for part in event[2:] if isinstance(part, int)), None)
+            elif event[0] == "roll":
+                skill = event[1] if isinstance(event[1], int) else asked
+                if skill is not None and 0 <= skill < len(SKILLS) and isinstance(event[2], int):
+                    way = {"how": "skill", "skill": SKILLS[skill], "mod": event[2]}
+                    if way not in ways:
+                        ways.append(way)
+        return ways
+
+    def item_ways(script, proc):
+        """The items a thing's script asks for when an item is used on it,
+        each with the roll that follows (an item the script does not name
+        in a way read here is left as 'an item')."""
+        ways, shown, held = [], None, set()
+        for event in events_of(script, proc):
+            if event[0] == "store" and isinstance(event[2], tuple) and event[2][0] == "pid_of":
+                held.add(event[1])   # a variable of the script that keeps what kind of item was used
+            elif event[0] == "compare" and event[1] == 0x8033 and any(
+                    isinstance(part, tuple) and (part[0] == "pid_of" or (part[0] == "var" and part[1] in held)) for part in event[2:]):
+                shown = next((part for part in event[2:] if isinstance(part, int)), None)
+            elif event[0] == "roll" and isinstance(event[1], int) and 0 <= event[1] < len(SKILLS) and isinstance(event[2], int):
+                way = {"how": "item", "pid": shown, "name": item_name(shown) if shown is not None else None, "skill": SKILLS[event[1]], "mod": event[2]}
+                if way not in ways:
+                    ways.append(way)
+                shown = None
+        return ways
+
+    things, keys, answers = {}, {}, {}
+    for base, script in sorted(scripts.items()):
+        procs = dict((proc["name"].lower(), proc) for proc in script.procs if proc["index"] != 0)
+        if "critter_p_proc" in procs or "talk_p_proc" in procs:
+            continue
+        # What its script answers at all when a skill or an item is used on
+        # it, lock or no lock: a force field's emitter, a computer.
+        told = (skill_ways(script, procs["use_skill_on_p_proc"]) if "use_skill_on_p_proc" in procs else []) + \
+               (item_ways(script, procs["use_obj_on_p_proc"]) if "use_obj_on_p_proc" in procs else [])
+        if told:
+            answers[base] = {"what": described.get(base, ""), "ways": told}
+        ways = []
+        messages = None
+        # A skill used on it.
+        proc = procs.get("use_skill_on_p_proc")
+        if proc is not None and unlocks(script, proc):
+            messages = messages_of(base)
+            ways += skill_ways(script, proc)
+        # An item used on it.
+        proc = procs.get("use_obj_on_p_proc")
+        if proc is not None and unlocks(script, proc):
+            messages = messages if messages is not None else messages_of(base)
+            ways += [way for way in item_ways(script, proc) if way.get("pid") is not None]
+        # A hand laid on it: a flag of the game read before it opens.
+        proc = procs.get("use_p_proc")
+        if proc is not None and unlocks(script, proc):
+            messages = messages if messages is not None else messages_of(base)
+            events = script.walk(proc)
+            for index, event in enumerate(events):
+                if event[0] != "compare" or event[1] != 0x8033:
+                    continue
+                flag = next((part[1] for part in event[2:] if isinstance(part, tuple) and part[0] == "gvar"), None)
+                value = next((part for part in event[2:] if isinstance(part, int)), None)
+                if flag is None or not value:
+                    continue
+                way = {"how": "flag", "flag": gvars.get(flag, "flag %d" % flag), "says": said(events, messages, index), "set_by": []}
+                for setter, proc_index, set_value, action in setters.get(flag, []):
+                    if set_value != value or setter == base:
+                        continue
+                    other = scripts[setter]
+                    other_messages = messages_of(setter)
+                    source = {"script": setter, "what": described.get(setter, ""), "says": said(other.walk(other.procs[proc_index]), other_messages)}
+                    person = any(proc["name"].lower() in ("critter_p_proc", "talk_p_proc") for proc in other.procs)
+                    if action == 6 and not person:
+                        source["how"] = "used by hand"
+                        keys.setdefault(setter, {"what": described.get(setter, ""), "says": source["says"], "opens": []})
+                        if base not in keys[setter]["opens"]:
+                            keys[setter]["opens"].append(base)
+                    else:
+                        infos = [other.analyse(one) for one in other.procs]
+                        paths = line_paths(other, infos, proc_index, other_messages) if any(info["options"] or info["reply"] is not None for info in infos) else []
+                        lines = [part["say"] for part in (paths[0][1] if paths else []) if part.get("say")]
+                        source["how"] = "a conversation" if lines or person else ACTIONS.get(action, "its script sets it")
+                        if lines:
+                            source["line"] = lines[-1]
+                    if source not in way["set_by"]:
+                        way["set_by"].append(source)
+                if way not in ways:
+                    ways.append(way)
+        if ways:
+            things[base] = {"what": described.get(base, ""), "ways": ways}
+            # A script that counts the tries that failed and, past a number
+            # of them, sets a flag of the game: the alarm of a base.
+            for name in ("use_skill_on_p_proc", "use_obj_on_p_proc"):
+                proc = procs.get(name)
+                for event in (script.walk(proc) if proc is not None else []):
+                    if event[0] != "call" or not 0 < event[1] < len(script.procs):
+                        continue
+                    inner = script.walk(script.procs[event[1]])
+                    limit = next((part for one in inner if one[0] == "compare" and one[1] == 0x8038 for part in one[2:] if isinstance(part, int)), None)
+                    flag = next((one[1] for one in inner if one[0] == "set" and isinstance(one[2], int) and one[2] != 0), None)
+                    if limit is not None and flag is not None:
+                        things[base]["alarm"] = {"after": limit, "flag": gvars.get(flag, "flag %d" % flag)}
+    with open(out_path, "w") as stream:
+        json.dump({"things": things, "keys": keys, "answers": answers}, stream, indent=0, sort_keys=True)
+    return len(things)
+
+
+def place_locks(locks_path, maps_path):
+    """Writes into locks.json where each locked thing stands, from the
+    atlas (the scripts the survey was asked to mark)."""
+    if not (os.path.exists(locks_path) and os.path.exists(maps_path)):
+        return 0
+    with open(locks_path) as stream:
+        found = json.load(stream)
+    with open(maps_path) as stream:
+        maps = json.load(stream)
+    placed = 0
+    for base, entry in (found.get("things") or {}).items():
+        spots = [{"file": one["file"], "name": one.get("name", ""), "town": one.get("town", ""), "level": level["level"]}
+                 for one in sorted(maps.values(), key=lambda one: one.get("file", "")) for level in one.get("levels", []) if base in (level.get("marks") or [])]
+        if spots:
+            entry["at"] = spots
+            placed += 1
+    with open(locks_path + ".new", "w") as stream:
+        json.dump(found, stream, indent=0, sort_keys=True)
+    os.replace(locks_path + ".new", locks_path)
+    return placed
+
+
+def lock_scripts(locks_path):
+    """The scripts of the locked things locks.json speaks of."""
+    if not os.path.exists(locks_path):
+        return ()
+    with open(locks_path) as stream:
+        return tuple(sorted((json.load(stream).get("things") or {}).keys()))
+
+
 def guards(bridge, out_path):
     """People who watch over something by themselves, with nobody talking to
     them (see `Script.watched_ground`): agent/knowledge/guards.json.
@@ -1778,6 +2017,12 @@ def main():
             if args.dialogs_only:
                 # No map is loaded: where things stand is taken from the atlas as it is.
                 place_tasks(out_path, os.path.join(knowledge_dir, "maps.json"))
+            out_path = os.path.join(knowledge_dir, "locks.json")
+            count = locks(bridge, out_path + ".new")
+            os.replace(out_path + ".new", out_path)
+            print("%d locked things with what they open to -> %s" % (count, out_path))
+            if args.dialogs_only:
+                place_locks(out_path, os.path.join(knowledge_dir, "maps.json"))
         if not args.dialogs_only:
             things_path = os.path.join(knowledge_dir, "things.json")
             wanted = ()
@@ -1786,11 +2031,13 @@ def main():
                     wanted = tuple(json.load(stream))
             out_path = os.path.join(knowledge_dir, "maps.json")
             tasks_path = os.path.join(knowledge_dir, "tasks.json")
-            maps = survey_maps(bridge, out_path + ".new", wanted, task_scripts(tasks_path), transits(bridge))
+            locks_path = os.path.join(knowledge_dir, "locks.json")
+            maps = survey_maps(bridge, out_path + ".new", wanted, task_scripts(tasks_path) + lock_scripts(locks_path), transits(bridge))
             os.replace(out_path + ".new", out_path)
             print("%d maps -> %s" % (maps, out_path))
             print("%d of the things found on a map" % place_things(things_path, out_path))
             print("%d of the ways of the tasks found on a map" % place_tasks(tasks_path, out_path))
+            print("%d of the locked things found on a map" % place_locks(locks_path, out_path))
     finally:
         bridge.close()
         process.terminate()

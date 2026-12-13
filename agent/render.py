@@ -549,7 +549,12 @@ def _exit_target(exit_info, here_file, seen):
     return target
 
 
-def _object_line(obj, area_alias, learned=None, note=None, ground=None):
+def _object_line(obj, area_alias, learned=None, note=None, ground=None, lock=None):
+    opens = lock(obj) if lock else None
+    if opens:
+        # A locked thing whose script tells what it opens to (see
+        # knowledge/locks.json).
+        return _object_line(obj, area_alias, learned, note, ground) + " - " + opens
     watched = ground(obj) if ground and not way_off(obj) else None
     if watched:
         # It stands where somebody's script watches by itself (see
@@ -676,14 +681,20 @@ def render(obs, world=None, opts=None):
             lines.append("OBJECTS (nearest first, %d in total):" % len(objects))
             note = opts.get("thing_note")
             ground = opts.get("ground_note")
-            lines += ["  " + _object_line(o, area_alias, learned, note, ground) for o in objects[:limit]]
+            lock = opts.get("lock_note")
+            lines += ["  " + _object_line(o, area_alias, learned, note, ground, lock) for o in objects[:limit]]
+            # A lock the files tell about is worth knowing however far it is.
+            locked = [o for o in objects[limit:] if lock and not way_off(o) and lock(o)][:6]
+            if locked:
+                lines.append("THINGS ON THIS LEVEL THE GAME'S FILES TELL HOW TO OPEN OR WORK, farther than that list reaches:")
+                lines += ["  " + _object_line(o, area_alias, learned, note, ground, lock) for o in locked]
             # The list is cut, and a way off the level is worth knowing about
             # however far it is: a lift at the other end of a vault level was
             # never seen in the list, and the level read as a dead end.
             far = [o for o in objects[limit:] if way_off(o)]
             if far:
                 lines.append("WAYS OFF THIS LEVEL farther than that list reaches:")
-                lines += ["  " + _object_line(o, area_alias, learned) for o in far]
+                lines += ["  " + _object_line(o, area_alias, learned, None, None, lock) for o in far]
             # So is what is somebody's: a thing on ground a person's script
             # watches, a locker or a door that rings for its owner.
             owned = [o for o in objects[limit:] if ground and not way_off(o) and ground(o)][:8]

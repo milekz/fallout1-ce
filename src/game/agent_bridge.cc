@@ -1691,6 +1691,8 @@ void write_weapon(JsonWriter& w, Object* item)
     w.endObject();
 }
 
+std::string object_script_name(Object* obj);
+
 void write_item(JsonWriter& w, Object* item, int quantity)
 {
     w.beginObject();
@@ -1700,6 +1702,13 @@ void write_item(JsonWriter& w, Object* item, int quantity)
     int type = item_get_type(item);
     if (type >= 0 && type < ITEM_TYPE_COUNT) {
         w.kstr("type", kItemTypes[type]);
+    }
+    // An item that runs a script of its own is more than its kind: one
+    // tape of many carries a door's code, and it is this tape's script
+    // that knows (knowledge/locks.json goes by the script's name).
+    std::string itemScript = object_script_name(item);
+    if (!itemScript.empty()) {
+        w.kstr("script", itemScript);
     }
     if ((item->flags & OBJECT_IN_RIGHT_HAND) != 0) {
         w.kstr("equipped", "right_hand");
@@ -3243,7 +3252,13 @@ void write_world(JsonWriter& w, const Request& request)
         } else if (things[index].kind == "stairs") {
             int builtTile = obj->data.scenery.stairs.destinationBuiltTile;
             int destMap = obj->data.scenery.stairs.destinationMap;
-            w.kstr("leads_to", destMap > 0 && destMap != map_get_index_number() ? exit_destination(destMap, builtTileGetElevation(builtTile)) : ("this map, level " + std::to_string(builtTileGetElevation(builtTile) + 1)));
+            int destElevation = builtTileGetElevation(builtTile);
+            // Stairs with no end in the map's data are moved by their
+            // script: a level that does not exist is no destination (the
+            // models read "this map, level 8" and climbed for it).
+            if (destElevation >= 0 && destElevation < ELEVATION_COUNT) {
+                w.kstr("leads_to", destMap > 0 && destMap != map_get_index_number() ? exit_destination(destMap, destElevation) : ("this map, level " + std::to_string(destElevation + 1)));
+            }
         } else if (things[index].kind == "ladder_up" || things[index].kind == "ladder_down") {
             // A ladder to another map is moved by its script, and its own
             // data then names the level it stands on, or one that does not
@@ -3251,6 +3266,14 @@ void write_world(JsonWriter& w, const Request& request)
             int destElevation = builtTileGetElevation(obj->data.scenery.ladder.destinationBuiltTile);
             if (destElevation >= 0 && destElevation < ELEVATION_COUNT && destElevation != obj->elevation) {
                 w.kstr("leads_to", "this map, level " + std::to_string(destElevation + 1));
+            }
+        }
+        if (things[index].kind == "stairs" || things[index].kind == "ladder_up" || things[index].kind == "ladder_down" || things[index].kind == "elevator") {
+            // A way that a script moves is known by that script: the atlas
+            // has where it leads (knowledge/maps.json, "by a script").
+            std::string wayScript = object_script_name(obj);
+            if (!wayScript.empty()) {
+                w.kstr("script", wayScript);
             }
         }
         w.endObject();
@@ -4749,6 +4772,23 @@ void execute_world(const Request& request)
         if (target != dude) {
             g_action.target = target;
         }
+    }
+
+    if (cmd == "debug_map") {
+        // Testing aid, off unless the game was started with
+        // FALLOUT_AGENT_DEBUG: puts the character on another map at once,
+        // the map's scripts running as on any arrival.
+        if (getenv("FALLOUT_AGENT_DEBUG") == NULL || isInCombat()) {
+            fail_action("not available");
+            return;
+        }
+        mouse_set_position((scr_size.ulx + scr_size.lrx) / 2, scr_size.lry - 8);
+        if (map_load_idx(request.num("index", -1)) == -1) {
+            fail_action("cannot load that map");
+            return;
+        }
+        tile_set_center(obj_dude->tile, TILE_SET_CENTER_REFRESH_WINDOW);
+        return;
     }
 
     if (cmd == "kb_load_map") {
@@ -7013,7 +7053,7 @@ void handle_request(const Request& request)
     static const char* const kWorldCommands[] = {
         "move_to", "move_dir", "talk", "use", "loot", "pickup", "use_skill", "use_item_on", "attack",
         "end_turn", "end_combat", "start_combat", "switch_hand", "toggle_attack_mode", "sneak",
-        "holster", "draw", "equip", "unequip", "use_item", "reload", "kb_load_map",
+        "holster", "draw", "equip", "unequip", "use_item", "reload", "kb_load_map", "debug_map",
     };
 
     for (size_t index = 0; index < sizeof(kWorldCommands) / sizeof(kWorldCommands[0]); index++) {

@@ -86,6 +86,9 @@ How the game is run for you:
   * Leaving the town of the main task with the task undone is the dearest decision in the game: the walk away and the walk back are both paid for. A stronger model is asked before it is taken.
   * TIME in ROUTE counts the days: the walk by the route to the town of the main task and from there to Vault 13, against the water left. The days to spare are what everything else is paid with: side quests, shopping trips, getting stronger, resting. A stop that leaves no days for the main task is refused.
   * Putting the main task off until the character is "stronger" has no end by itself. When you do it, say in "for" exactly what is to be got (a level, an item, a companion, so many stimpaks) and where, so that it can be seen when it has been got; then go back. STRENGTH gives the list when the task is in a stronghold: its better armour, its stronger weapons, its odds.
+  * A person whose line ends with "THE GAME'S FILES: how this one meets you depends on whether you carry ..." is a guard or a clerk who asks for that thing: the note says whether it is in the bag and in whose conversation it is handed over. Get the thing first; do not fight or sneak past such a person before that way is tried.
+  * Ways a script makes: stairs, a hole or a door whose line ends with "THE GAME'S FILES: used, it takes the character to ..." is the way to that map - the atlas says "by a script (name) to ..." for the level, and this line says which of the things on it that is. When several staircases stand side by side, read where each leads before advising one.
+  * Locks: a LOCKED door or container whose line ends with "THE GAME'S FILES - THIS LOCK ... OPENS TO: ..." gives every way its script has of opening - a thing used by hand first (a tape with a code: it looks like loot), a skill with its roll and your chance, an item used on it - and what failed tries cost when the script counts them. A thing that is no lock may end with "THE GAME'S FILES - ITS SCRIPT ANSWERS: ..." - the skills and items its script rolls for (the emitter of a force field and Repair, a computer and Science), with your chance. THINGS IN YOUR BAG THAT OPEN SOMETHING names the keys you already carry and the lock each belongs to. Never call a place "impossible to enter" after one failed roll: read the lock's line, take the way with no roll if there is one, and say the chance when you advise a roll.
   * HOW YOUR OPEN TASKS CAN END lists, for every open task of the Pip-Boy, the ways the game's own scripts have of setting it done - read from the game's files, like the notes on conversation lines. A task that looks like one great fight often has a way BY WORDS: a conversation, with the number of its lines, the Intelligence they ask for, the rolls on the way and your chance at each right now, and a thing it wants shown from the bag - with who hands that thing over, where, and on which line. Such a way needs no fight won at its end. When a main task has a way by words whose rolls you would pass, that way IS the plan, however poor the odds of the fight: say in "for" what is still missing for it (the thing to be shown, getting to the place where that person stands) and go for exactly that - not for a level. "Gathering strength" for a fight is a plan only for a task that has no other way, or whose other ways you have tried. In the conversation itself the lines of such a way are marked ON THE WAY: advise those, in their order.
   * STOPS SO FAR lists where the team has been, what it came for and what it brought. Walking between the same towns while the main task stands still is how this game is lost: when the list shows that, go for the main task - or, when STRENGTH gives the party no chance there yet, for the one thing STRENGTH names that has not been tried.
 - Some towns do not allow drawn weapons: have the pilot holster the weapon before entering or talking to guards.
@@ -116,6 +119,8 @@ Rules:
 - An OBJECTS line that ends with "THE GAME'S FILES: ..." is a thing that makes an item when a skill is used on it: do first what it says has to be done FIRST (a line of somebody's conversation, a thing handed over), then use_skill on the thing itself. When the answer is that the game said nothing, the skill was not used: stand next to the thing and try again. When the roll fails and the item matters, load_game at once (code saved before the try) and try again. A CRITTERS line that ends with "THE GAME'S FILES: takes ..." is somebody who takes that thing from your bag on sight: never walk where he can see you while you carry it.
 - A thing you do not need is never just thrown away: first give_item it to a companion it makes stronger or who has room for it, then sell it to a trader; drop_item is the last resort (its first call names those two ways, the same call again leaves the thing and writes the place down). Pick up what THINGS LEFT BEHIND lists on the map you are on when there is room in the bag.
 - EASY FIGHTS HERE are free experience: take them with request_fight unless the strategist says otherwise.
+- Stairs, a hole or a door whose line ends with "THE GAME'S FILES: used, it takes the character to ..." leads to that map when used: of several staircases side by side, take the one whose line names the map you want.
+- A LOCKED door or container whose line ends with "THE GAME'S FILES - THIS LOCK ... OPENS TO: a) ...; b) ..." tells every way its script has of opening: take the way with no roll first (a thing from the bag used by hand with use_item, then use on the lock). THINGS IN YOUR BAG THAT OPEN SOMETHING lists such things: they look like loot and are keys. A thing whose line ends with "ITS SCRIPT ANSWERS: ..." names the skills and items that work on it, with your chance. When a skill or an item is used on a thing, the roll its script made is told (HIDDEN ROLL behind that try, with the chance): a failure is one roll, not proof that the way does not work.
 - In a conversation, a line marked ON THE WAY lies on a way the game's files give to finish an open task (which one is named, and "line 3 of 9"): take those lines in their order unless the strategist says otherwise. The one that ends the task says what it does - read that before picking between several.
 - In a town work through TOWN CHECKLIST (open quests, people not spoken to, places not entered) rather than leaving early: quests are where experience comes from.
 - ROUTE names the next stop of the journey. It is the strategist's: travel_to goes to that town and to no other. If the route looks wrong to you, call ask_strategist instead of trying another town.
@@ -271,6 +276,12 @@ def advice_of(reply):
     return data, "" if broken else text[:600]
 
 
+# The head of the lines about things in the bag that open something (see
+# memory.Knowledge.key_lines and knowledge/locks.json).
+KEYS_IN_BAG = ("THINGS IN YOUR BAG THAT OPEN SOMETHING - READ FROM THE GAME'S FILES (such a thing looks like any other of its kind; the game "
+               "names the script it carries, and that script is what a lock asks for):")
+
+
 # The head of the lines that say how the open tasks can be finished (see
 # memory.Knowledge.task_lines and knowledge/tasks.json).
 TASK_ENDS = ("HOW YOUR OPEN TASKS CAN END - READ FROM THE GAME'S FILES (every way the game's scripts have of setting the task done: what the game "
@@ -345,7 +356,7 @@ class Run:
         # Read from the game's own files, not learned: always available.
         self.knowledge = memory.Knowledge(os.path.join(knowledge_dir, "dialogs.json"), os.path.join(knowledge_dir, "maps.json"),
                                           os.path.join(knowledge_dir, "things.json"), os.path.join(knowledge_dir, "guards.json"),
-                                          os.path.join(knowledge_dir, "tasks.json"))
+                                          os.path.join(knowledge_dir, "tasks.json"), os.path.join(knowledge_dir, "locks.json"))
         # The armour and weapons of the game from its own files, and the fights that were lost (kept like the journal about creatures).
         self.strength = strength.Strength(os.path.join(knowledge_dir, "catalog.json"), os.path.join(memory_dir, "garrisons.json"))
         self.gvar_names = load_gvar_names()
@@ -699,8 +710,12 @@ class Run:
         opts = {"ascii_map": not self.args.no_ascii_map, "combat_detail": self.pilot_fights(), "seen_maps": self.state.get("seen_maps"),
                 "thing_note": lambda thing: self.knowledge.thing_note(thing.get("script"), obs.get("player")),
                 "critter_note": lambda critter: " | ".join(note for note in (self.knowledge.taker_note(critter.get("script"), obs.get("player")),
-                                                                             self.knowledge.guard_note(obs, critter)) if note) or None,
+                                                                             self.knowledge.guard_note(obs, critter),
+                                                                             self.knowledge.carry_note(critter.get("script"), obs.get("player"))) if note) or None,
                 "ground_note": lambda thing: self.knowledge.ground_note(obs, thing),
+                "lock_note": lambda thing: (self.knowledge.way_note(obs, thing) or self.knowledge.lock_note(obs, thing, obs.get("player"))
+                                            or (None if self.knowledge.thing_note(thing.get("script"), obs.get("player"))
+                                                else self.knowledge.answer_note(obs, thing, obs.get("player")))),
                 "atlas": self.knowledge}
         if obs.get("dialog"):
             self.dialogs.annotate(obs["dialog"], self.knowledge, obs.get("player"), self.open_quests(obs))
@@ -728,6 +743,10 @@ class Run:
         ends = self.knowledge.task_lines(self.open_quests(obs), obs.get("player")) if not for_pilot else None
         if ends:
             parts.append(TASK_ENDS + "\n" + "\n".join(ends))
+        # The things in the bag that open something: for both.
+        keys = self.knowledge.key_lines(obs, obs.get("player"))
+        if keys:
+            parts.append(KEYS_IN_BAG + "\n" + "\n".join(keys))
 
         names = [critter["name"] for critter in obs.get("critters", []) if not critter.get("dead")]
         known = self.bestiary.render(names)
@@ -1527,15 +1546,26 @@ class Run:
         chance. Only what was rolled for a line said (or for starting the
         talk) is told: scripts also roll while the character just walks by."""
         action = str((self.pending or {}).get("action", ""))
-        if not action.startswith(("say(", "talk(")):
+        # ... and what a thing's script rolled when a skill or an item was
+        # used on it: a lock that "could not be opened" at 49 in 100 was
+        # written off as one that cannot be opened at all.
+        deed = action.startswith(("use_skill(", "use_item_on(", "use("))
+        if not deed and not action.startswith(("say(", "talk(")):
             return []
+        # A skill used on a thing: only that skill's roll is the try's own
+        # (other scripts roll while the character walks up to the thing).
+        used = re.search(r'skill="?([a-z_ ]+)', action) if action.startswith("use_skill(") else None
         told = []
         for event in events:
             if event.get("type") != "roll":
                 continue
+            if used and str(event.get("name", "")).replace("_", " ") != used.group(1).strip().replace("_", " "):
+                continue
             what = "%s skill" % event["name"].replace("_", " ").capitalize() if event.get("kind") == "skill" else SPECIAL_NAMES.get(event["name"], event["name"])
-            line = "HIDDEN ROLL behind that line: your %s%s, %d%% chance - it %s" % (
-                what, " at %+d" % event["mod"] if event.get("mod") else "", event.get("chance", 0), "PASSED" if event.get("passed") else "FAILED")
+            line = "HIDDEN ROLL behind that %s: your %s%s, %d%% chance - it %s%s" % (
+                "try" if deed else "line", what, " at %+d" % event["mod"] if event.get("mod") else "", event.get("chance", 0),
+                "PASSED" if event.get("passed") else "FAILED",
+                " (one roll that did not come up: the same try again is a new roll - see the thing's line for what each failed try costs)" if deed and not event.get("passed") else "")
             if line not in told:
                 told.append(line)
             self.journal.record({"type": "roll", "step": self.state["step"], "action": action, "kind": event.get("kind"), "name": event.get("name"),

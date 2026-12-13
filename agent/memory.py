@@ -369,13 +369,135 @@ def hexes(tile, other):
 class Knowledge:
     """Offline knowledge built by knowledge_build.py from the game's scripts."""
 
-    def __init__(self, path, maps_path=None, things_path=None, guards_path=None, tasks_path=None):
+    def __init__(self, path, maps_path=None, things_path=None, guards_path=None, tasks_path=None, locks_path=None):
         self.dialogs = _load(path, {})
         self.maps = _load(maps_path, {}) if maps_path else {}
         self.things = _load(things_path, {}) if things_path else {}
         self.guards = _load(guards_path, {}) if guards_path else {}
         self.tasks = _load(tasks_path, {}) if tasks_path else {}
+        self.locks = _load(locks_path, {}) if locks_path else {}
         self._levels = None
+
+    # ---- what a locked thing opens to (locks.json)
+
+    def lock_note(self, obs, thing, player=None):
+        """What a LOCKED thing opens to, by its script: the thing that is
+        used by hand first (a tape with a code on it - and whether it is in
+        the bag or lies on this level), a skill with the roll and the
+        character's chance at it now, an item used on it. None for a thing
+        that is not locked or that the files say nothing of. A base was
+        left as 'impossible to enter' with its door's code in the bag: the
+        tape was loot, and one failed roll of the lockpick read as a lock
+        that cannot be picked."""
+        entry = ((self.locks or {}).get("things") or {}).get(self._script(thing.get("script")))
+        if not entry or not thing.get("locked"):
+            return None
+        bag = (player or {}).get("inventory") or []
+        parts = []
+        # The way with no roll first.
+        for way in sorted(entry.get("ways") or [], key=lambda way: {"flag": 0, "item": 1, "skill": 2}.get(way.get("how"), 3)):
+            if way.get("how") == "flag":
+                hands = [source for source in way.get("set_by") or [] if source.get("how") == "used by hand"]
+                names = set(source["script"] for source in hands)
+                carried = next((item for item in bag if self._script(item.get("script")) in names), None)
+                lying = next((obj for obj in obs.get("objects") or [] if obj.get("kind") == "item" and self._script(obj.get("script")) in names), None)
+                opens = "use(id=%d) on this then opens it with no roll%s" % (thing["id"], " (\"%s\")" % way["says"] if way.get("says") else "")
+                if carried is not None:
+                    source = next(source for source in hands if source["script"] == self._script(carried.get("script")))
+                    parts.append("what the %s IN YOUR BAG tells when it is used by hand: use_item(pid=%d) first%s, and %s" % (
+                        carried.get("name", "thing"), carried.get("pid", 0), " - it says \"%s\"" % source["says"] if source.get("says") else "", opens))
+                elif lying is not None:
+                    parts.append("what #%d %s, lying %d hexes %s on this level, tells when it is used by hand: pick it up, use_item it, and %s" % (
+                        lying["id"], lying["name"], lying.get("dist", 0), lying.get("dir", "?"), opens))
+                elif hands:
+                    parts.append("what a thing tells when it is used by hand (%s%s) - it is not in your bag; with it, %s" % (
+                        hands[0].get("what") or hands[0]["script"], ": \"%s\"" % hands[0]["says"] if hands[0].get("says") else "", opens))
+                for source in way.get("set_by") or []:
+                    if source.get("how") != "used by hand":
+                        parts.append("what %s (\"%s\") sets by %s%s; after it, %s" % (
+                            source["script"], source.get("what", ""), source.get("how", "its script"), ", on the line \"%s\"" % source["line"] if source.get("line") else "", opens))
+            elif way.get("how") == "skill":
+                chance = roll_chance({"kind": "skill", "name": way["skill"], "mod": way.get("mod", 0)}, player)
+                parts.append("the %s skill used on it: a roll at %+d%s" % (way["skill"], way.get("mod", 0), "" if chance is None else ", your chance now %d%% a try" % min(95, chance)))
+            elif way.get("how") == "item":
+                chance = roll_chance({"kind": "skill", "name": way["skill"], "mod": way.get("mod", 0)}, player)
+                has = any(item.get("pid") == way.get("pid") for item in bag) if player else None
+                parts.append("%s used on it (use_item_on): a %s roll at %+d%s - %s" % (
+                    way.get("name", "an item"), way["skill"], way.get("mod", 0), "" if chance is None else ", %d%% a try" % min(95, chance),
+                    "YOU CARRY IT" if has else "you carry none" if has is not None else "carried or not is not known"))
+        if not parts:
+            return None
+        text = "THE GAME'S FILES - THIS LOCK%s OPENS TO: " % (" (\"%s\")" % entry["what"] if entry.get("what") else "") + "; ".join(
+            "%s) %s" % ("abcdefgh"[index], part) for index, part in enumerate(parts[:6]))
+        text += ". A try with a roll that fails is one roll that did not come up, not a lock that cannot be opened"
+        alarm = entry.get("alarm")
+        if alarm:
+            text += " - BUT its script counts the tries that fail: past %d of them it sets the game's flag '%s'. Take the way with no roll when there is one" % (
+                alarm.get("after", 0), alarm.get("flag", "?"))
+        return text
+
+    def answer_note(self, obs, thing, player=None):
+        """What the script of a thing that is not a lock rolls for when a
+        skill or an item is used on it, with the character's chance now:
+        the emitter of a force field (Repair), a computer (Science). Said
+        for things that stand about and for what is locked; a plain door or
+        chest that is open to a hand says nothing."""
+        entry = ((self.locks or {}).get("answers") or {}).get(self._script(thing.get("script")))
+        if not entry or not (thing.get("kind") in ("scenery", "item") or thing.get("locked")):
+            return None
+        bag = (player or {}).get("inventory") or []
+        parts = []
+        for way in entry.get("ways") or []:
+            chance = roll_chance({"kind": "skill", "name": way["skill"], "mod": way.get("mod", 0)}, player)
+            odds = "" if chance is None else ", your chance now %d%% a try" % min(95, chance)
+            if way.get("how") == "skill":
+                parts.append("the %s skill used on it (use_skill): a roll at %+d%s" % (way["skill"], way.get("mod", 0), odds))
+            elif way.get("pid") is not None:
+                has = any(item.get("pid") == way["pid"] for item in bag) if player else None
+                parts.append("%s used on it (use_item_on): a %s roll at %+d%s - %s" % (
+                    way.get("name") or "an item", way["skill"], way.get("mod", 0), odds, "YOU CARRY IT" if has else "you carry none" if has is not None else "carried or not is not known"))
+            else:
+                parts.append("an item used on it (which one the files read so far do not name): a %s roll at %+d%s" % (way["skill"], way.get("mod", 0), odds))
+        if not parts:
+            return None
+        return "THE GAME'S FILES - ITS SCRIPT%s ANSWERS: " % (" (\"%s\")" % entry["what"] if entry.get("what") else "") + "; ".join(parts[:5]) + \
+            ". A try that fails is one roll, not proof that it does not work"
+
+    def way_note(self, obs, thing):
+        """Where a thing leads that a script moves - stairs into a cellar, a
+        hole, a door of a base: the atlas has the map its script loads
+        (knowledge/maps.json, "by a script"), and the game names the script
+        the thing carries. Of nine staircases on one level eight led up a
+        tower and one down to the last rooms of the game, and nothing told
+        them apart."""
+        script = self._script(thing.get("script"))
+        game_map = obs.get("map") or {}
+        if not script or not game_map.get("file"):
+            return None
+        here = self.levels().get((os.path.splitext(os.path.basename(str(game_map["file"])))[0].upper(), game_map.get("level")))
+        for link in (here or {}).get("links") or []:
+            if link.get("via") == "script" and link.get("by") == script:
+                # (The script names the map; on which level of it the character lands it does not say.)
+                return "THE GAME'S FILES: used, it takes the character to %s" % self.place_name(link["file"], 1).split(" level ")[0]
+        return None
+
+    def key_lines(self, obs, player=None):
+        """Lines about the things in the bag that open something: a script on
+        an item belongs to that one item, and the game names it."""
+        keys = (self.locks or {}).get("keys") or {}
+        things = (self.locks or {}).get("things") or {}
+        lines = []
+        for item in (player or {}).get("inventory") or []:
+            entry = keys.get(self._script(item.get("script")))
+            if not entry:
+                continue
+            opened = []
+            for base in entry.get("opens") or []:
+                thing = things.get(base) or {}
+                opened.append("%s%s" % (thing.get("what") or base, self._spot(thing.get("at")) if thing.get("at") else ""))
+            lines.append("- %s: used by hand - use_item(pid=%d) - it tells what a lock opens to%s. The lock: %s. After the item has been used, use that thing by hand; no roll, no lockpick." % (
+                item.get("name", "thing"), item.get("pid", 0), " (\"%s\")" % entry["says"] if entry.get("says") else "", "; ".join(opened) or "not known"))
+        return lines
 
     # ---- how a task of the Pip-Boy can be finished (tasks.json)
 
@@ -692,6 +814,44 @@ class Knowledge:
         if not taken:
             return None
         return "THE GAME'S FILES: takes %s from whoever carries it within his sight, with no talk first - keep out of his sight while it is in your bag" % ", ".join(taken)
+
+    def carry_note(self, script, player=None):
+        """A note for a person whose script, when it is met, looks whether
+        the character carries a certain thing (a guard and a badge, a
+        mechanic and a part): the thing, whether it is in the bag now, and
+        in whose conversation it is handed over. None otherwise. A guard of
+        the last stairs of the game asks for a badge that a man two rooms
+        away gives for a polite word; nothing said the two belong together."""
+        if not script:
+            return None
+        nodes = self.dialogs.get(self._script(script)) or {}
+        mark = "depends on whether you carry: "
+        wanted = []
+        for name in ("start", "critter_p_proc", "talk_p_proc", "map_enter_p_proc"):
+            for effect in (nodes.get(name) or {}).get("effects") or []:
+                if effect.startswith(mark):
+                    wanted += [item.strip() for item in effect[len(mark):].split(",") if item.strip() and item.strip() not in wanted]
+        if not wanted:
+            return None
+        if getattr(self, "_givers", None) is None:
+            self._givers = {}
+            given = "an item changes hands (given: "
+            for base, others in self.dialogs.items():
+                for node in others.values():
+                    for effect in (node or {}).get("effects") or []:
+                        if effect.startswith(given):
+                            for item in effect[len(given):-1].split(","):
+                                if len(base) > 1 and base not in self._givers.setdefault(item.strip(), []):
+                                    self._givers[item.strip()].append(base)
+        carried = set(item.get("name") for item in (player or {}).get("inventory") or [])
+        parts = []
+        for item in wanted[:3]:
+            text = "%s (%s" % (item, "YOU CARRY IT" if item in carried else "you do NOT carry it" if player else "carried or not is not known")
+            givers = [base for base in self._givers.get(item, []) if base != self._script(script)]
+            if givers and item not in carried:
+                text += "; handed over in the conversation with %s" % " or ".join(givers[:3])
+            parts.append(text + ")")
+        return "THE GAME'S FILES: how this one meets you depends on whether you carry %s" % ", ".join(parts)
 
     def thing_note(self, script, player=None):
         """One line for a thing that makes an item when a skill is used on
