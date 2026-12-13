@@ -53,6 +53,7 @@ OP_CALL = 0x8005
 OP_FETCH_GLOBAL, OP_STORE_GLOBAL, OP_ADD = 0x8012, 0x8013, 0x8039   # a variable of the script read and written; a sum
 OP_STORE, OP_FETCH = 0x8031, 0x8032                                # a variable of the procedure itself written and read
 OP_JUMP, OP_IF, OP_NOT, OP_NEGATE = 0x8004, 0x802F, 0x8045, 0x8046
+OP_AND, OP_OR = 0x803E, 0x803F
 OP_FETCH_EXTERNAL, OP_STORE_EXTERNAL = 0x8014, 0x8015               # a variable shared between the scripts of one map
 # A count compared with a number (how many of an item the character carries):
 # opcode -> whether the test holds for a count of 0 and for a count of 1.
@@ -173,6 +174,172 @@ class Script:
                 position += 4
             found.append((opcode, value))
         return found
+
+    def spans(self, proc):
+        """A procedure as a flat list of (address, opcode, operand)."""
+        found, position = [], proc["body"]
+        if position <= 0:
+            return found
+        while position + 2 <= proc["end"]:
+            at = position
+            opcode = struct.unpack(">H", self.data[position:position + 2])[0]
+            position += 2
+            value = None
+            if opcode in (PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC):
+                value = struct.unpack(">i", self.data[position:position + 4])[0]
+                position += 4
+            found.append((at, opcode, value))
+        return found
+
+    def option_needs(self, proc):
+        """What a script asks before it OFFERS a line: {address of the offer:
+        [[term, ...], ...]} - every group must hold, one term of a group is
+        enough. A term is {"carry": pid} (a thing in the character's bag;
+        "not": True when it must be missing) or {"flag": number, "sign",
+        "value"} (a variable of the game). Only the `if`s that ask for such
+        things are read; the rest of a condition is left out, so what is
+        given is needed and may not be all that is needed. The Master's
+        line "I happen to know that your mutants are sterile." stands in
+        `if carrying Vree's disk or flag 310`: a way through his talk was
+        told as needing nothing, and it could not be walked."""
+        found = {}
+        if proc["body"] <= 0:
+            return found
+        stack, blocks, jumps, offers = [], [], {}, []
+
+        def pop():
+            return stack.pop() if stack else None
+
+        def needed(cond, negate=False):
+            """The groups a condition cannot hold without; [] when not known."""
+            if not isinstance(cond, tuple):
+                return []
+            if cond[0] == "term":
+                term = dict(cond[1])
+                if negate:
+                    if "carry" in term:
+                        if term.pop("not", False):
+                            return [[term]]
+                        term["not"] = True
+                    else:
+                        term["sign"] = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}[term["sign"]]
+                return [[term]]
+            if cond[0] == "gvar":
+                return [[{"flag": cond[1], "sign": "==" if negate else "!=", "value": 0}]]
+            if cond[0] == "not":
+                return needed(cond[1], not negate)
+            if cond[0] in ("all", "any"):
+                sides = [needed(cond[1], negate), needed(cond[2], negate)]
+                both = (cond[0] == "all") != negate   # not (a or b) is: not a, and not b
+                if both:
+                    return sides[0] + sides[1]
+                if all(len(side) == 1 for side in sides):
+                    return [sides[0][0] + sides[1][0]]
+            return []
+
+        for at, opcode, value in self.spans(proc):
+            if opcode == PUSH_INT:
+                stack.append(value)
+                continue
+            if opcode in (PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC):
+                stack.append(None)
+                continue
+            name = self.names.get(opcode)
+            if name == "dude_obj":
+                stack.append(("dude",))
+            elif name in ("obj_carrying_pid_obj", "obj_is_carrying_obj_pid"):
+                pid, who = pop(), pop()
+                stack.append(("term", {"carry": pid}) if who == ("dude",) and isinstance(pid, int) and pid > 0 else ("other",))
+            elif name == "global_var":
+                number = pop()
+                stack.append(("gvar", number) if isinstance(number, int) else ("other",))
+            elif opcode in COMPARE:
+                right, left = pop(), pop()
+                if isinstance(left, tuple) and left[0] == "gvar" and isinstance(right, int):
+                    stack.append(("term", {"flag": left[1], "sign": COMPARE_SIGNS[opcode], "value": right}))
+                elif isinstance(left, tuple) and left[0] == "term" and "carry" in left[1] and isinstance(right, int):
+                    # `carries > 0`, `carries == 0`: with the thing the count is at least one.
+                    with_it, without = COMPARE[opcode](1, right), COMPARE[opcode](0, right)
+                    stack.append(("other",) if with_it == without else left if with_it else ("not", left))
+                else:
+                    stack.append(("other",))
+            elif opcode in (OP_AND, OP_OR):
+                right, left = pop(), pop()
+                stack.append(("all" if opcode == OP_AND else "any", left, right))
+            elif opcode == OP_NOT:
+                stack.append(("not", pop()))
+            elif opcode == OP_IF:
+                # Below the condition lies the address the script jumps to when it does not hold.
+                condition, otherwise = pop(), pop()
+                if isinstance(otherwise, int) and isinstance(condition, tuple):
+                    blocks.append((at, otherwise, condition))
+                stack = []
+            elif opcode == OP_JUMP:
+                if stack and isinstance(stack[-1], int):
+                    jumps[at] = stack[-1]
+                stack = []
+            elif name in ("gsay_option", "giq_option"):
+                offers.append(at)
+                stack = []
+            elif name in OPS:
+                arity, pushes = OPS[name]
+                del stack[len(stack) - min(arity, len(stack)):]
+                if pushes:
+                    stack.append(("other",))
+            else:
+                stack = []
+        for at in offers:
+            groups = []
+            for if_at, else_at, condition in blocks:
+                end = jumps.get(else_at - 2)   # the branch taken ends with a jump over the other one
+                if if_at < at < else_at:
+                    groups += needed(condition)
+                elif end is not None and else_at <= at < end:
+                    groups += needed(condition, True)
+            groups = [group for index, group in enumerate(groups) if group and group not in groups[:index]]
+            if groups:
+                found[at] = groups
+        return found
+
+    def game_enders(self):
+        """The procedures of this script that END THE GAME when they run:
+        they give the game's own signal for it (metarule 13) or play its
+        ending, or they set the script's own flag that another procedure
+        waits for to do so. The Master's `gameover` only sets a flag; the
+        end of his conversation reads it, plays two films and signals the
+        end - a line leading there looked like any other line."""
+        enders, waited = set(), set()
+        signal, endings = self._code("metarule"), (self._code("endgame_slideshow"), self._code("endgame_movie"))
+        for proc in self.procs:
+            spans = self.spans(proc)
+            places = set(at for at, _opcode, _value in spans) | {proc["end"]}
+            blocks = []   # (address of the if, where it jumps when it does not hold, the script's own flag it reads or None)
+            for index, (at, opcode, value) in enumerate(spans):
+                if opcode != OP_IF:
+                    continue
+                own = (spans[index - 2][2] if index >= 3 and spans[index - 1][1] == OP_FETCH_GLOBAL and spans[index - 2][1] == PUSH_INT
+                       and spans[index - 3][1] == PUSH_INT else None)
+                # The address pushed for this `if`: the nearest number before it that is a place further on in this procedure.
+                otherwise = next((spans[back][2] for back in range(index - 1, max(-1, index - 16), -1)
+                                  if spans[back][1] == PUSH_INT and spans[back][2] in places and spans[back][2] > at), None)
+                if otherwise is not None:
+                    blocks.append((at, otherwise, own))
+            for index, (at, opcode, value) in enumerate(spans):
+                if not (opcode in endings or (opcode == signal and index >= 2 and spans[index - 2][1:] == (PUSH_INT, 13))):
+                    continue
+                inside = [block for block in blocks if block[0] < at < block[1]]
+                if not inside:
+                    enders.add(proc["index"])
+                elif all(block[2] is not None for block in inside):
+                    waited.update(block[2] for block in inside)
+        if waited:
+            for proc in self.procs:
+                spans = self.spans(proc)
+                for index, (at, opcode, value) in enumerate(spans):
+                    if (opcode == OP_STORE_GLOBAL and index >= 2 and spans[index - 1][1] == PUSH_INT and spans[index - 1][2] in waited
+                            and spans[index - 2][1] == PUSH_INT and spans[index - 2][2] != 0):
+                        enders.add(proc["index"])
+        return enders
 
     def _code(self, name):
         if not hasattr(self, "_codes"):
@@ -399,6 +566,8 @@ class Script:
             del stack[len(stack) - min(arity, len(stack)):]
             before = len(info["effects"])
             result = self.effect(name, args, info)
+            if name in ("gsay_option", "giq_option") and info["options"]:
+                info["options"][-1]["at"] = at   # where the line is offered: see option_needs
             done += [(at, effect) for effect in info["effects"][before:]]
             if name in ("gsay_reply", "gsay_message") and info["reply"] is not None:
                 said.append((at, info["reply"], name == "gsay_message", MOODS.get(args[2]) if name == "gsay_message" and isinstance(args[2], int) else None))
@@ -959,6 +1128,19 @@ def decided_by_roll(script, infos, index, messages, gvars):
     return {"kind": roll["kind"], "name": roll["name"], "mod": roll["mod"], "pass": sides["pass"], "fail": sides["fail"]}
 
 
+GAME_ENDS = "THE GAME ENDS on this line (the script gives the game's own signal that it is over)"
+
+
+def named_term(term, gvars):
+    """A thing a script asks for before it offers a line, with its name."""
+    if "carry" in term:
+        named = {"carry": term["carry"], "item": item_name(term["carry"])}
+        if term.get("not"):
+            named["not"] = True
+        return named
+    return {"flag": gvars.get(term["flag"], "flag %d" % term["flag"]), "n": term["flag"], "sign": term["sign"], "value": term["value"]}
+
+
 def build(bridge, out_path):
     names = opcode_names()
     gvars = gvar_names()
@@ -981,6 +1163,7 @@ def build(bridge, out_path):
         infos = [script.analyse(proc) for proc in script.procs]
         if not any(info["options"] or info["reply"] is not None for info in infos):
             continue
+        enders = script.game_enders()
 
         base = os.path.splitext(name)[0].lower()
         messages = {}
@@ -1010,16 +1193,23 @@ def build(bridge, out_path):
             if roll:
                 entry["roll"] = roll
             listed = []
+            asked = script.option_needs(proc) if info["options"] else {}
             for option in info["options"]:
                 item = {"iq": option["iq"]}
                 if option["msg"] is not None and option["msg"] in messages:
                     item["text"] = messages[option["msg"]][:120]
                 if option["proc"] is not None:
                     item["leads_to"] = script.procs[option["proc"]]["name"]
+                if asked.get(option.get("at")):
+                    # The script offers this line only when ...
+                    item["needs"] = [[named_term(term, gvars) for term in group] for group in asked[option["at"]]]
                 listed.append(item)
                 options += 1
             if listed:
                 entry["options"] = listed
+            if proc["index"] in enders and proc["name"].lower() not in OWN_BUSINESS:
+                entry["ends_game"] = True
+                entry["effects"] = ([GAME_ENDS] + [effect for effect in entry.get("effects") or [] if effect != "a cutscene plays"])[:8]
             if entry:
                 procs[proc["name"].lower()] = entry
         if procs:
@@ -1268,6 +1458,13 @@ def quest_table(bridge):
     return found
 
 
+def GVARS():
+    """The names of the game's variables, read once."""
+    if not hasattr(GVARS, "names"):
+        GVARS.names = gvar_names()
+    return GVARS.names
+
+
 def line_paths(script, infos, target, messages):
     """The ways through a conversation to the procedure `target`, from
     where the talk begins: the lines to say (with the Intelligence each asks
@@ -1284,10 +1481,13 @@ def line_paths(script, infos, target, messages):
     for index, info in enumerate(infos):
         if index == 0:
             continue
+        asked = script.option_needs(script.procs[index]) if info["options"] else {}
         for option in info["options"]:
             if option.get("proc") is not None:
-                edges.append((index, option["proc"], {"say": messages.get(option.get("msg"), "")[:150], "iq": option.get("iq", 0),
-                                                      "to": script.procs[option["proc"]]["name"].lower()}, []))
+                said = {"say": messages.get(option.get("msg"), "")[:150], "iq": option.get("iq", 0), "to": script.procs[option["proc"]]["name"].lower()}
+                if asked.get(option.get("at")):
+                    said["needs"] = asked[option["at"]]
+                edges.append((index, option["proc"], said, []))
         for callee in info["calls"]:
             step, other = {}, []
             for roll in info["rolls"]:
@@ -1302,7 +1502,8 @@ def line_paths(script, infos, target, messages):
     names = [proc["name"].lower() for proc in script.procs]
 
     def cost(step):
-        return 1 if "say" in step else 3 if "carry" in step else 6 if "roll" in step else 0
+        # (A line the script offers only with a thing in the bag costs as much as showing the thing.)
+        return 1 + 3 * len(step.get("needs") or []) if "say" in step else 3 if "carry" in step else 6 if "roll" in step else 0
 
     def routes(goal):
         """From every procedure that can reach `goal`: what the cheapest
@@ -1330,7 +1531,19 @@ def line_paths(script, infos, target, messages):
             to, step, other = hop[index]
             decides = not any(callee in reach for callee in other)
             if step and (decides or "say" in step):
-                steps.append(step)
+                # What the script asks before it offers the line comes first, as a step of its own.
+                for group in step.get("needs") or []:
+                    thing = next((term for term in group if "carry" in term), None)
+                    flags = [named_term(term, GVARS()) for term in group if "flag" in term]
+                    if thing is not None:
+                        before = {"carry": item_name(thing["carry"]), "pid": thing["carry"], "must": "not have it" if thing.get("not") else "have it",
+                                  "for_line": step["say"][:100]}
+                        if flags:
+                            before["or_flag"] = flags[0]["flag"]
+                    else:
+                        before = {"flag": flags[0]["flag"], "sign": flags[0]["sign"], "value": flags[0]["value"], "must": "be so", "for_line": step["say"][:100]}
+                    steps.append(before)
+                steps.append(dict((key, value) for key, value in step.items() if key != "needs"))
             index = to
         return steps
 

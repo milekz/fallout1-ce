@@ -4935,6 +4935,14 @@ void execute_world_now(const Request& request)
                     }
                 }
             }
+            if (target == NULL && error.find("no path") != std::string::npos) {
+                // Which part of the map the hex lies in: the caller opens the
+                // doors on the way to a part, and a bare hex names none.
+                std::string part = area_label(area_index_of(goal));
+                if (!part.empty()) {
+                    g_action.extra = "{\"target_area\":\"" + part + "\"}";
+                }
+            }
             fail_action(error);
         }
         return;

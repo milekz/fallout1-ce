@@ -770,12 +770,23 @@ class Knowledge:
                     text += "; no roll on the way"
                 for step in shown:
                     carried = any(item.get("pid") == step.get("pid") for item in (player or {}).get("inventory", [])) if player else None
-                    text += "; it asks for %s shown from the bag (%s" % (step["carry"], "YOU CARRY IT" if carried else "you do NOT carry it" if carried is not None else "carried or not is not known")
+                    if step.get("for_line"):
+                        # A line the script offers only with the thing in the bag: without it the way stops there.
+                        text += "; its line \"%s\" is OFFERED ONLY when you carry %s%s%s (%s" % (
+                            step["for_line"][:70], step["carry"], " or the game's flag '%s' is set" % step["or_flag"] if step.get("or_flag") else "",
+                            "" if carried else " - without that the line never comes up and this way cannot be walked to its end",
+                            "YOU CARRY IT" if carried else "you do NOT carry it" if carried is not None else "carried or not is not known")
+                    else:
+                        text += "; it asks for %s shown from the bag (%s" % (step["carry"], "YOU CARRY IT" if carried else "you do NOT carry it" if carried is not None else "carried or not is not known")
                     sources = ((entry.get("needs") or {}).get(step["carry"]) or {}).get("from") or []
                     if sources and not carried:
                         text += ": handed over by " + " or ".join(
                             "%s%s%s" % (self._whom(source), self._spot(source.get("at")), ", on the line \"%s\"" % source["line"] if source.get("line") else "") for source in sources[:2])
                     text += ")"
+                for step in steps:
+                    # (The task's own flag is left out: that the task is open is no news.)
+                    if "flag" in step and step.get("for_line") and step["flag"] != entry.get("flag"):
+                        text += "; its line \"%s\" is offered only while the game's flag '%s' %s %s" % (step["for_line"][:70], step["flag"], step.get("sign", "!="), step.get("value", 0))
                 if len(same) > 1:
                     text += "; at its end one of %d lines finishes it, each marked in the conversation with what it does" % len(same)
                 if way.get("skill_first"):
@@ -789,6 +800,52 @@ class Knowledge:
                 if before.count("more"):
                     lines.append("    * (%d more ending(s) of the conversation with %s set the task done too; their lines are marked there as well)" % (before.count("more"), script))
         return lines
+
+    def withheld(self, script, dialog, player=None, quests=None):
+        """Lines the script has at this point of a conversation and does NOT
+        offer now, where the game's files tell what it asks for before it
+        offers them (a thing in the bag, a flag of the game): one line of
+        text each. The point of the conversation is known by the lines that
+        are offered. A way through the Master's talk stopped at a line that
+        never came up, and nothing on the page said why."""
+        nodes = self.dialogs.get(self._script(script)) or {}
+        offered = [str(option.get("leads_to") or "").lower() for option in dialog.get("options", [])]
+        plain = lambda text: " ".join(str(text or "").lstrip("* ").split())[:40]  # noqa: E731
+        texts = [plain(option.get("text")) for option in dialog.get("options", [])]
+        if not offered or not nodes:
+            return []
+        carried = set(item.get("pid") for item in (player or {}).get("inventory", [])) if player else None
+        for node in nodes.values():
+            has = node.get("options") or []
+            if not any(option.get("needs") for option in has):
+                continue
+            leads = [str(option.get("leads_to") or "").lower() for option in has]
+            if not all(target in leads for target in offered) or (node.get("says") and dialog.get("reply") and plain(node["says"]) != plain(dialog["reply"])):
+                continue
+            lines = []
+            for option in has:
+                target = str(option.get("leads_to") or "").lower()
+                if not option.get("needs") or plain(option.get("text")) in texts:
+                    continue
+                asks = []
+                for group in option["needs"]:
+                    parts = []
+                    for term in group:
+                        if "carry" in term:
+                            have = None if carried is None else term["carry"] in carried
+                            parts.append("you %s %s%s" % ("do not carry" if term.get("not") else "carry", term.get("item") or "item %s" % term["carry"],
+                                                          "" if have is None else " (you carry it)" if have else " (you do NOT carry it)"))
+                        else:
+                            parts.append("the game's flag '%s' %s %s" % (term.get("flag"), term.get("sign", "!="), term.get("value", 0)))
+                    asks.append(" or ".join(parts))
+                text = "\"%s\" - the script offers it only when %s" % ((option.get("text") or "...")[:90], "; and ".join(asks))
+                way = self.on_the_way(script, target, quests)
+                if way:
+                    text += ". It is " + way
+                lines.append(text)
+            if lines:
+                return lines
+        return []
 
     def on_the_way(self, script, leads_to, quests):
         """A note for a line of a conversation that lies on a way to finish
@@ -1080,6 +1137,9 @@ class Knowledge:
         entry = self.dialogs.get(base, {}).get(proc.lower())
         if not entry:
             return None
+        if entry.get("ends_game"):
+            return ("THIS LINE ENDS THE GAME (the game's files: after it the script gives the game's own signal that it is over). "
+                    "With the main tasks not done that is a LOST game and a save to load, never a way on")
         ahead = self.further_on(base, proc.lower())
         if entry.get("roll"):
             return roll_text(entry["roll"], player) + ("; " + ahead if ahead else "")
@@ -1093,7 +1153,7 @@ class Knowledge:
         return "; ".join(parts) or None
 
     # What is worth knowing of a line that lies further on in a conversation.
-    AHEAD = ("sets ", "an item changes hands (given", "gives XP", "+", "takes radiation off you")
+    AHEAD = ("sets ", "an item changes hands (given", "gives XP", "+", "takes radiation off you", "THE GAME ENDS")
 
     def further_on(self, base, proc, depth=4, shown=2):
         """What the conversation can come to a few lines after this one: a
@@ -1280,6 +1340,10 @@ class DialogMemory:
                 notes.append(self.seen_text(seen, rolled=bool(static_roll(notes))))
             if notes:
                 option["known"] = " | ".join(notes)
+        if knowledge is not None:
+            held = knowledge.withheld(dialog.get("script", ""), dialog, player, quests)
+            if held:
+                dialog["withheld"] = held
 
     @staticmethod
     def seen_text(seen, rolled=False):

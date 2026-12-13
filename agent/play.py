@@ -639,6 +639,12 @@ class Run:
         lines = []
         for entry in self.state["history"][-int(length or self.cfg.get("history_length", 10)):]:
             text = "step %d [%s] %s -> %s" % (entry["step"], entry["mode"], entry["action"], entry["result"])
+            choice = entry.get("dialog_choice")
+            if choice and len(choice) == 2 and isinstance(choice[1], dict) and choice[1].get("text"):
+                # The same number is another line at every turn of a talk: the words tell them apart.
+                text = "step %d [%s] %s \"%s\" -> %s" % (entry["step"], entry["mode"], entry["action"], choice[1]["text"].lstrip("* ").strip()[:110],
+                                                        "the conversation ended" if entry.get("answered") == "(conversation ended)" else
+                                                        "they answered: \"%s\"" % entry["answered"][:110] if entry.get("answered") else entry["result"])
             if reasons and entry.get("why"):
                 text += " | the pilot's reason: " + entry["why"]
             if entry.get("effects"):
@@ -1712,18 +1718,33 @@ class Run:
                 shown = [message for message in messages[-6:] if message not in entry["result"]]
                 if shown:
                     entry["effects"] = effects + ["game log: " + " / ".join(shown)]
+            talk_moved = False
             if entry.get("dialog_choice") and self.prev_obs and self.prev_obs.get("dialog"):
                 dialog, option = entry["dialog_choice"]
                 reply = (obs.get("dialog") or {}).get("reply", "") if obs["mode"] == "dialog" else "(conversation ended)"
                 self.dialogs.record(dialog, option, effects, reply)
+                # A line that brought another answer moved the talk on, whatever its number.
+                # (Not by the game's count of lines said: that one goes up on every line.)
+                talk_moved = (obs["mode"] != "dialog" or reply != dialog.get("reply", "")
+                              or [item.get("text") for item in (obs.get("dialog") or {}).get("options", [])] != [item.get("text") for item in dialog.get("options", [])])
+                entry["answered"] = reply[:160]
             self.learn_way(entry, obs, messages)
             if entry["effects"]:
                 self.log("  effects: " + "; ".join(entry["effects"]), "green")
                 self.pilot_show(more="+ " + "; ".join(entry["effects"][:6])[:400])
             # Doing the very same thing again with nothing to show for it is a
             # failure too, even when the game accepted the action.
+            # (Not so for a line of a conversation that brought another answer:
+            # the right line was number 1 three times running in the Master's
+            # talk, the note "the last 2 attempts of the same action failed.
+            # Try another way" came up, and the pilot left the way for a line
+            # that ended the game.)
             history = self.state["history"]
-            if entry.get("ok") and not effects and len(history) >= 2 and history[-2].get("action") == entry["action"] and not entry["action"].startswith("(code)"):
+            if talk_moved and self.state.get("fail_key") == entry["action"]:
+                self.state["fail_count"] = 0
+                self.state["fail_key"] = None
+            if (entry.get("ok") and not effects and not talk_moved and len(history) >= 2 and history[-2].get("action") == entry["action"]
+                    and not entry["action"].startswith("(code)")):
                 self.state["fail_count"] = self.state["fail_count"] + 1 if self.state["fail_key"] == entry["action"] else 2
                 self.state["fail_key"] = entry["action"]
                 warn_after = int(self.cfg["loop_guard"]["warn_after"])

@@ -746,6 +746,10 @@ def render(obs, world=None, opts=None):
         for option in dialog.get("unavailable", []):
             iq = option.get("requires_iq", 0)
             lines.append("  (not available to you, requires Intelligence %s %d: %s)" % (">=" if iq > 0 else "<=", abs(iq), option["text"].strip()))
+        if dialog.get("withheld"):
+            lines.append("A LINE THE SCRIPT HAS HERE AND DOES NOT OFFER YOU NOW (the game's files):")
+            lines += ["  " + text for text in dialog["withheld"]]
+            lines.append("  No other line here stands in for it: get what it asks for first, and end this talk without anger.")
 
     barter = obs.get("barter")
     if barter and mode == "barter":

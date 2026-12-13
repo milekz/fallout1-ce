@@ -684,6 +684,7 @@ def walk(ctx, target, target_area):
     opened = []
     answer = None
     sliding = 0   # tries left to wait for a door another thing has just opened: it is in the way until it has slid aside
+    settling = 8  # the same for a door the walk did not open itself, found open on the way with no way through yet
     for _ in range(60):
         answer = bridge.call("move_to", **target)
         if sliding and not answer.get("ok") and answer.get("mode") == "map" and "no path" in answer.get("error", ""):
@@ -703,10 +704,22 @@ def walk(ctx, target, target_area):
                            "call talk from here.%s" % (" (opened on the way: %s)" % ", ".join(opened) if opened else ""))
         if "standing in the way" in answer.get("error", ""):
             break  # a person in the way: nothing to open, the caller is told to wait
+        if target_area is None and "tile" in target:
+            # A bare hex names no part of the map; the game tells which part it lies in.
+            target_area = (answer.get("info") or {}).get("target_area") or None
         if "no path" not in answer.get("error", "") or target_area is None or len(opened) >= 4:
             break
         current = bridge.observe(map=False)
         door = _next_door(current, target_area)
+        if door is None and settling and _open_chain(current, target_area):
+            # Every door on the way stands open and still there is no way: one
+            # of them was opened a moment ago (by a hand on the thing that works
+            # it) and is still sliding aside. The game stands still between
+            # commands, so the walk failed three decisions in a row before a
+            # step elsewhere let the door finish.
+            settling -= 1
+            bridge.call("wait", ms=400)
+            continue
         if door is None or door.get("open"):
             break
         if door.get("locked"):
@@ -837,10 +850,10 @@ def worked_open(ctx, door, said):
                                     "walk again and code opens the door through it." % (door["id"], door["name"], said, "; ".join(told)))
 
 
-def _next_door(obs, target_area):
-    """First door still shut on the shortest chain of areas from here to
-    `target_area`: the game's own walk goes through the open ones. A chain
-    without a locked door is taken before one with."""
+def _door_chain(obs, target_area):
+    """The doors on the shortest chain of areas from here to `target_area`,
+    or None when no chain of doors leads there. A chain without a locked
+    door is taken before one with."""
     here = obs.get("area")
     if not here or here == target_area:
         return None
@@ -852,7 +865,7 @@ def _next_door(obs, target_area):
         while frontier:
             area, chain = frontier.pop(0)
             if area == target_area:
-                return next((door for door in chain if not door.get("open")), None)
+                return chain
             for door in doors:
                 if area in door["connects"]:
                     for other in door["connects"]:
@@ -860,6 +873,19 @@ def _next_door(obs, target_area):
                             seen.add(other)
                             frontier.append((other, chain + [door]))
     return None
+
+
+def _next_door(obs, target_area):
+    """First door still shut on the shortest chain of areas from here to
+    `target_area`: the game's own walk goes through the open ones."""
+    return next((door for door in _door_chain(obs, target_area) or [] if not door.get("open")), None)
+
+
+def _open_chain(obs, target_area):
+    """True when doors lead from here to `target_area` and every one of
+    them stands open: the game's walk should find a way through."""
+    chain = _door_chain(obs, target_area)
+    return bool(chain) and all(door.get("open") for door in chain)
 
 
 def trade_loss(obs, give, take, cfg):
