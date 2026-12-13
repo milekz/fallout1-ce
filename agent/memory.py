@@ -356,13 +356,313 @@ class Lessons:
         return (measured + about + general + other)[:limit]
 
 
+def hexes(tile, other):
+    """Hexes between two tiles of a map (the rule of combat.hexes: the grid
+    is 200 hexes wide and its even columns sit half a hex lower)."""
+    def cube(number):
+        column, row = number % 200, number // 200
+        return column, row - (column + (column & 1)) // 2
+    (q1, r1), (q2, r2) = cube(tile), cube(other)
+    return max(abs(q1 - q2), abs(r1 - r2), abs((q1 + r1) - (q2 + r2)))
+
+
 class Knowledge:
     """Offline knowledge built by knowledge_build.py from the game's scripts."""
 
-    def __init__(self, path, maps_path=None, things_path=None):
+    def __init__(self, path, maps_path=None, things_path=None, guards_path=None, tasks_path=None):
         self.dialogs = _load(path, {})
         self.maps = _load(maps_path, {}) if maps_path else {}
         self.things = _load(things_path, {}) if things_path else {}
+        self.guards = _load(guards_path, {}) if guards_path else {}
+        self.tasks = _load(tasks_path, {}) if tasks_path else {}
+        self._levels = None
+
+    # ---- how a task of the Pip-Boy can be finished (tasks.json)
+
+    @staticmethod
+    def _spot(at):
+        """Where a thing or a person of a way stands, in a few words."""
+        if not at:
+            return " (it stands on no map of the atlas as the game begins: it may not be in the game as it is now)"
+        first = at[0]
+        base = os.path.splitext(str(first.get("file", "")))[0].upper()
+        return " at %s: %s level %s" % (first.get("town") or first.get("name") or "?", base, first.get("level", 1))
+
+    @staticmethod
+    def _whom(way):
+        return "%s%s" % (way.get("script", "?"), " (\"%s\")" % way["what"] if way.get("what") else "")
+
+    def _task(self, text):
+        """The entry of tasks.json for a task as the Pip-Boy words it."""
+        return self.tasks.get(text) or self.tasks.get(str(text).strip())
+
+    def task_lines(self, quests, player=None):
+        """Lines for the one who plans: every way the game's scripts have of
+        setting an OPEN task of the Pip-Boy done - by a conversation (how
+        many lines, the Intelligence they ask for, the rolls on the way with
+        the character's chance at them now, a thing to be shown and who
+        hands it over), or by something that has to happen to a thing or a
+        person. Read from the game's files: what the game allows, not what
+        will work. A party that only counted fights 'gathered strength' for
+        two thousand decisions before a task that has a way of words."""
+        lines = []
+        for quest in quests or []:
+            if quest.get("completed"):
+                continue
+            entry = self._task(quest.get("text"))
+            if not entry or not entry.get("ways"):
+                continue
+            lines.append("- %s" % quest["text"])
+            # Ways of words that differ only in their last line are one way with a choice at its end.
+            grouped = {}
+            for way in entry["ways"]:
+                if way.get("how") == "talk":
+                    steps = way.get("steps") or []
+                    key = (way["script"], json.dumps(steps[:-1] if steps and "say" in steps[-1] else steps, sort_keys=True))
+                    grouped.setdefault(key, []).append(way)
+            done = set()
+            told = {}   # conversation -> ways already written out
+            for way in entry["ways"]:
+                where = self._spot(way.get("at"))
+                if way.get("how") != "talk":
+                    lines.append("    * IT IS DONE WHEN %s%s: %s%s" % (self._whom(way), where, way.get("when", "its script says so"),
+                                                                   " (the %s skill)" % way["skill"] if way.get("skill") else ""))
+                    continue
+                steps = way.get("steps") or []
+                key = (way["script"], json.dumps(steps[:-1] if steps and "say" in steps[-1] else steps, sort_keys=True))
+                if key in done:
+                    continue
+                done.add(key)
+                same = grouped[key]
+                says = [step for step in steps if "say" in step]
+                rolls = [step for step in steps if "roll" in step]
+                shown = [step for step in steps if "carry" in step and step.get("must") == "have it"]
+                # One conversation often has several endings that all set
+                # the task done: the first is written out, and one more when
+                # it shows a thing from the bag; the rest are counted.
+                before = told.setdefault(way["script"], [])
+                if before and not (shown and not any(earlier for earlier in before if earlier == "shown")):
+                    before.append("more")
+                    continue
+                before.append("shown" if shown else "plain")
+                text = "    * BY WORDS, no fight: the conversation with %s%s - %d line(s) to say" % (self._whom(way), where, len(says))
+                wits = max([step.get("iq", 0) for step in says] or [0])
+                if wits > 0:
+                    have = ((player or {}).get("special") or {}).get(STAT_KEYS.get("Intelligence", "")) if player else None
+                    text += " (the highest Intelligence a line asks for: %d%s)" % (wits, "" if have is None else "; yours is %d" % have)
+                if rolls:
+                    chances, parts = 1.0, []
+                    for roll in rolls:
+                        chance = roll_chance({"kind": roll.get("kind", "skill"), "name": roll["roll"], "mod": roll.get("mod", 0)}, player)
+                        need = "must pass" if roll.get("must") == "pass" else "must FAIL"
+                        if chance is None:
+                            parts.append("%s %+d %s" % (roll["roll"], roll.get("mod", 0), need))
+                            chances = None
+                        else:
+                            if roll.get("must") != "pass":
+                                chance = 100 - chance
+                            # The game lets no roll be surer than 95 in 100.
+                            chance = min(95, chance) if roll.get("kind", "skill") == "skill" else chance
+                            parts.append("%s %+d %s (your chance now %d%%)" % (roll["roll"], roll.get("mod", 0), need, chance))
+                            chances = None if chances is None else chances * chance / 100.0
+                    text += "; rolls on the way: %s%s" % (", ".join(parts), "" if chances is None or len(rolls) < 2 else " - all of them together about %d%%" % round(chances * 100))
+                else:
+                    text += "; no roll on the way"
+                for step in shown:
+                    carried = any(item.get("pid") == step.get("pid") for item in (player or {}).get("inventory", [])) if player else None
+                    text += "; it asks for %s shown from the bag (%s" % (step["carry"], "YOU CARRY IT" if carried else "you do NOT carry it" if carried is not None else "carried or not is not known")
+                    sources = ((entry.get("needs") or {}).get(step["carry"]) or {}).get("from") or []
+                    if sources and not carried:
+                        text += ": handed over by " + " or ".join(
+                            "%s%s%s" % (self._whom(source), self._spot(source.get("at")), ", on the line \"%s\"" % source["line"] if source.get("line") else "") for source in sources[:2])
+                    text += ")"
+                if len(same) > 1:
+                    text += "; at its end one of %d lines finishes it, each marked in the conversation with what it does" % len(same)
+                if way.get("skill_first"):
+                    chance = roll_chance({"kind": "skill", "name": way["skill_first"], "mod": 0}, player)
+                    text += ". Its script also answers the %s skill used on it, decided by a roll%s: where the conversation does not open, that is what opens it" % (
+                        way["skill_first"], "" if chance is None else " (your chance now about %d%%)" % min(95, chance))
+                if way.get("ends_with") and len(same) == 1:
+                    text += ". It ends with: \"%s\"" % way["ends_with"][:90]
+                lines.append(text + ". The lines of this way are marked in the conversation itself (ON THE WAY).")
+            for script, before in told.items():
+                if before.count("more"):
+                    lines.append("    * (%d more ending(s) of the conversation with %s set the task done too; their lines are marked there as well)" % (before.count("more"), script))
+        return lines
+
+    def on_the_way(self, script, leads_to, quests):
+        """A note for a line of a conversation that lies on a way to finish
+        an open task (see `task_lines`), or None: which task, and for the
+        line that finishes it what that line does."""
+        base = self._script(script)
+        target = str(leads_to or "").lower()
+        if not base or not target or not self.tasks:
+            return None
+        for quest in quests or []:
+            if quest.get("completed"):
+                continue
+            entry = self._task(quest.get("text"))
+            for way in (entry or {}).get("ways") or []:
+                if way.get("how") != "talk" or way.get("script") != base:
+                    continue
+                says = [step for step in way.get("steps") or [] if "say" in step]
+                for index, step in enumerate(says):
+                    if step.get("to") == target:
+                        last = index == len(says) - 1
+                        meaning = way.get("also_said_as") if last and way.get("also_said_as") else None
+                        return "ON THE WAY that the game's files give to finish '%s' (line %d of %d%s)%s" % (
+                            quest["text"], index + 1, len(says), ", the one that ends it" if last and not any("roll" in later for later in (way.get("steps") or [])[(way.get("steps") or []).index(step) + 1:]) else "",
+                            ": this one is \"%s\"" % meaning if meaning else "")
+        return None
+
+    @staticmethod
+    def _script(name):
+        return os.path.splitext(os.path.basename(str(name or "").replace("\\", "/")))[0].lower()
+
+    def watcher(self, obs, tile):
+        """The living person on this level whose script watches the hex
+        `tile` by itself (guards.json, from the game's files): (person, how
+        near is too near, what is known of the script), or None. Whether
+        the person looks that way just now is not asked - it turns, walks
+        and comes back."""
+        people = (self.guards or {}).get("people") or {}
+        if tile is None or not people:
+            return None
+        for critter in obs.get("critters") or []:
+            if critter.get("dead") or critter.get("party_member"):
+                continue
+            entry = people.get(self._script(critter.get("script")))
+            if not entry:
+                continue
+            for spot, within in entry.get("ground") or []:
+                if hexes(tile, spot) < within:
+                    return critter, within, entry
+        return None
+
+    def listener(self, obs, thing):
+        """The living person on this level whose script hears this thing: the
+        thing's script raises a flag of the map when it is opened or touched,
+        and the person's script reads that flag by itself and then talks or
+        attacks - seen or not (the door of a man's quarters, his locker).
+        (person, what is known of the script), or None."""
+        flags = set(((self.guards or {}).get("things") or {}).get(self._script(thing.get("script")), []))
+        people = (self.guards or {}).get("people") or {}
+        if not flags or not people:
+            return None
+        for critter in obs.get("critters") or []:
+            if critter.get("dead") or critter.get("party_member"):
+                continue
+            entry = people.get(self._script(critter.get("script")))
+            if entry and flags & set(entry.get("hears") or []):
+                return critter, entry
+        return None
+
+    def guard_text(self, entry):
+        """What a person's script does to whoever it catches."""
+        does = entry.get("does") or []
+        text = "stops the character with a talk nobody asked for" if "talk" in does else "does not talk first"
+        if "attack" in does:
+            text += " and can attack at once"
+        if entry.get("flags"):
+            text += "; his script can then set the game's flag %s (%s)" % (
+                ", ".join("'%s'" % flag for flag in entry["flags"]),
+                "everybody of his side becomes an enemy for good" if any(flag.startswith("enemy_") for flag in entry["flags"]) else "it changes the game")
+        return text
+
+    def guard_note(self, obs, critter):
+        """A warning on the line of a person who watches a piece of ground
+        or listens for the things of this level, or None."""
+        people = (self.guards or {}).get("people") or {}
+        entry = people.get(self._script(critter.get("script"))) if not critter.get("party_member") and not critter.get("dead") else None
+        if not entry:
+            return None
+        parts = []
+        if entry.get("ground"):
+            parts.append("watches the ground within %s by himself" % " and ".join("%d hexes of tile %d" % (within, spot) for spot, within in entry["ground"][:3]))
+        rings = [thing for thing in obs.get("objects") or [] if set(((self.guards or {}).get("things") or {}).get(self._script(thing.get("script")), []))
+                 & set(entry.get("hears") or [])]
+        if rings:
+            parts.append("hears it, seen or not, when %s of this level %s opened or touched" % (
+                ", ".join("#%d %s" % (thing["id"], thing["name"]) for thing in rings[:5]), "is" if len(rings) == 1 else "are"))
+        if not parts:
+            return None
+        return "THE GAME'S FILES: %s, and then %s - keep away from what is his (it is marked)" % (" and ".join(parts), self.guard_text(entry))
+
+    def ground_note(self, obs, thing):
+        """A warning on the line of a thing that stands on watched ground or
+        that rings for somebody, or None."""
+        found = self.watcher(obs, thing.get("tile"))
+        if found is not None:
+            critter, within, entry = found
+            return "ON GROUND WATCHED BY %s (the game's files): whoever he sees within %d hexes of his things he %s. Do not go near it - walking up to it is enough" % (
+                critter.get("name", "somebody"), within, self.guard_text(entry))
+        heard = self.listener(obs, thing)
+        if heard is None:
+            return None
+        critter, entry = heard
+        if thing.get("kind") == "door":
+            return ("ITS OPENING IS HEARD BY %s (the game's files), seen or not: he %s. Code does not open it on the way anywhere; open it yourself "
+                    "only where you were let in" % (critter.get("name", "somebody"), self.guard_text(entry)))
+        return "RINGS FOR %s WHEN TOUCHED (the game's files), seen or not: he %s. It is his, not loot - leave it" % (critter.get("name", "somebody"), self.guard_text(entry))
+
+    # Where an exit of a level leads when it leaves the maps of a town: the
+    # survey marks the world map and the town map (which has the world map
+    # one key away) this way.
+    OUTSIDE = ("*world", "*town")
+
+    def levels(self):
+        """Every level of every map of the atlas, by (FILE, level)."""
+        if self._levels is None:
+            self._levels = {}
+            for entry in self.maps.values():
+                base = os.path.splitext(str(entry.get("file", "")))[0].upper()
+                many = len(entry.get("levels", [])) > 1
+                for level in entry.get("levels", []):
+                    self._levels[(base, level.get("level"))] = {"file": base, "level": level.get("level"), "name": entry.get("name", ""), "many": many,
+                                                               "links": level.get("links") or []}
+        return self._levels
+
+    def place_name(self, base, level):
+        """A level as the models know it: 'Brotherhood (BROHD12) level 2'."""
+        known = self.levels().get((base, level)) or {}
+        return "%s (%s)%s" % (known.get("name") or "map", base, " level %d" % level if known.get("many") or level > 1 else "")
+
+    def way_out(self, map_file, level):
+        """The shortest way from a level to the world map over the ways off
+        a level the game's files tell (exit tiles, stairs, ladders, lifts with
+        the floor each key rides to): a list of steps `{"via", "key", "file",
+        "level"}`, the last of them the exit itself (file '*world' or
+        '*town'). [] is never returned: a level with its own exit gives that
+        one step. None when the atlas knows no way (or was built before the
+        ways were surveyed)."""
+        levels = self.levels()
+        start = (os.path.splitext(os.path.basename(str(map_file)))[0].upper(), level)
+        if start not in levels:
+            return None
+        came = {start: None}
+        queue = [start]
+        while queue:
+            node = queue.pop(0)
+            links = levels[node]["links"]
+            for link in links:
+                if link.get("file") in self.OUTSIDE:
+                    steps = [dict(link)]
+                    while came[node] is not None:
+                        node, step = came[node]
+                        steps.insert(0, step)
+                    return steps
+            for link in links:
+                # Only the ways the map's own data and the table of lifts
+                # give: a way a script makes (it names the map, not the
+                # level it lands on) and a person who takes the character
+                # somewhere are told in the atlas, not walked by this line.
+                if link.get("via") in ("taken", "script") or not link.get("level"):
+                    continue
+                target = (link.get("file"), link.get("level"))
+                if target in levels and target not in came:
+                    came[target] = (node, dict(link))
+                    queue.append(target)
+        return None
 
     def thing(self, script):
         """What is known of the thing that runs `script` (the name the game
@@ -626,13 +926,17 @@ class DialogMemory:
     def _key(dialog, option):
         return "%s|%s|%s|%s" % (os.path.basename(dialog.get("script", "")).lower(), dialog.get("reply_msg"), option.get("msg"), option.get("text", "")[:40])
 
-    def annotate(self, dialog, knowledge=None, player=None):
+    def annotate(self, dialog, knowledge=None, player=None, quests=None):
         for option in dialog.get("options", []):
             notes = []
             if knowledge is not None:
                 static = knowledge.option_effects(dialog.get("script", ""), option.get("leads_to"), player)
                 if static:
                     notes.append("script: " + static)
+                # A line that lies on a way to finish an open task.
+                way = knowledge.on_the_way(dialog.get("script", ""), option.get("leads_to"), quests)
+                if way:
+                    notes.insert(0, way)
             seen = self.data.get(self._key(dialog, option))
             if seen:
                 notes.append(self.seen_text(seen, rolled=bool(static_roll(notes))))

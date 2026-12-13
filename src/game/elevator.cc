@@ -569,6 +569,62 @@ int elevator_agent_panel(char* keys, int* here)
     return count;
 }
 
+// CE (agent): which lift the panel that is up (or was up last) belongs to.
+int elevator_agent_lift()
+{
+    return agent_panel_lift;
+}
+
+// CE (agent): every floor of a lift as the game's own table has it - the key
+// on the panel, the map and the level the car goes to. Returns how many.
+int elevator_agent_floors(int elevator, char* keys, int* maps, int* elevations)
+{
+    if (elevator < 0 || elevator >= ELEVATOR_COUNT) {
+        return 0;
+    }
+
+    int count = 0;
+    while (count < ELEVATOR_LEVEL_MAX && count < btncnt[elevator] && keytable[elevator][count] != '\0' && retvals[elevator][count].tile != -1) {
+        keys[count] = keytable[elevator][count];
+        maps[count] = retvals[elevator][count].map;
+        elevations[count] = retvals[elevator][count].elevation;
+        count++;
+    }
+    return count;
+}
+
+// CE (agent): the floor of a lift that is this map and level, counted the
+// way the panel counts it when it comes up (see elevator_select), or -1.
+int elevator_agent_here(int elevator, int map, int elevation)
+{
+    if (elevator < 0 || elevator >= ELEVATOR_COUNT) {
+        return -1;
+    }
+
+    const ElevatorDescription* elevatorDescription = retvals[elevator];
+    int index;
+    for (index = 0; index < ELEVATOR_LEVEL_MAX; index++) {
+        if (elevatorDescription[index].map == map) {
+            break;
+        }
+    }
+
+    int level = elevation;
+    if (index < ELEVATOR_LEVEL_MAX) {
+        if (elevation + index < ELEVATOR_LEVEL_MAX && elevatorDescription[elevation + index].tile != -1) {
+            level += index;
+        }
+    } else {
+        return -1;
+    }
+
+    if (elevator == ELEVATOR_GLOW_LOWER && map == 42) {
+        level -= 2;
+    }
+
+    return level >= 0 && level < btncnt[elevator] ? level : -1;
+}
+
 // 0x43862C
 static int Check4Keys(int elevator, int keyCode)
 {

@@ -25,6 +25,9 @@ typedef enum Elevator {
 int elevator_select(int elevator, int* mapPtr, int* elevationPtr, int* tilePtr);
 // CE (agent)
 int elevator_agent_panel(char* keys, int* here);
+int elevator_agent_floors(int elevator, char* keys, int* maps, int* elevations);
+int elevator_agent_here(int elevator, int map, int elevation);
+int elevator_agent_lift();
 
 } // namespace fallout
 

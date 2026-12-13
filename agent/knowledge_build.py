@@ -372,6 +372,173 @@ class Script:
                 stack.append(result)
         return events
 
+    # Procedures a script runs by itself, with nobody talking to its owner.
+    UNASKED = ("critter_p_proc", "map_update_p_proc", "timed_event_p_proc")
+
+    def watched_ground(self):
+        """The ground a person's script keeps an eye on by itself: in a
+        procedure nobody asks for it measures how far the CHARACTER stands
+        from a fixed hex of the map (`tile_distance(tile_num(dude_obj), hex)
+        < hexes`) and then starts a talk, shouts or attacks. Returns
+        (hexes watched as [tile, within], what the procedure can do), or
+        None. In the game this is the man whose quarters hold a locker: he
+        stops as a thief whoever he sees near it, and his script can turn
+        his whole order against the character."""
+        arity = {"tile_num": (1, True), "tile_distance": (2, True), "dude_obj": (0, True), "self_obj": (0, True), "dialogue_system_enter": (0, False),
+                 "attack": (8, False), "float_msg": (3, False), "set_global_var": (2, False), "global_var": (1, True), "local_var": (1, True),
+                 "map_var": (1, True), "message_str": (2, True), "obj_can_see_obj": (2, True), "tile_distance_objs": (2, True), "elevation": (1, True),
+                 "obj_pid": (1, True), "set_local_var": (2, False), "set_map_var": (2, False), "display_msg": (1, False)}
+        turned = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}
+        ground, does, hears = [], [], []
+        for proc in self.procs:
+            if proc["name"].lower() not in self.UNASKED or proc["body"] <= 0:
+                continue
+            data, stack, variables = self.data, [], {}
+            position = proc["body"]
+            found, acts, read = [], [], []
+            while position + 2 <= proc["end"]:
+                opcode = struct.unpack(">H", data[position:position + 2])[0]
+                position += 2
+                if opcode in (PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC):
+                    value = struct.unpack(">i", data[position:position + 4])[0]
+                    position += 4
+                    stack.append(value if opcode == PUSH_INT else None)
+                    continue
+                if opcode == OP_FETCH_GLOBAL:
+                    index = stack.pop() if stack else None
+                    stack.append(variables.get(index, ("var", index)))
+                    continue
+                if opcode == OP_STORE_GLOBAL:
+                    index = stack.pop() if stack else None
+                    value = stack.pop() if stack else None
+                    if isinstance(index, int):
+                        variables[index] = value
+                    continue
+                if opcode in COMPARE:
+                    right = stack.pop() if stack else None
+                    left = stack.pop() if stack else None
+                    sign = COMPARE_SIGNS.get(opcode)
+                    for measured, limit, way in ((left, right, sign), (right, left, turned.get(sign))):
+                        if isinstance(measured, tuple) and measured[0] == "dist" and isinstance(limit, int) and way in ("<", "<="):
+                            hexes = [part for part in measured[1:] if isinstance(part, int)]
+                            if hexes and ("tile_of", ("who", "dude")) in measured[1:]:
+                                found.append([hexes[0], limit + (1 if way == "<=" else 0)])
+                    stack.append(None)
+                    continue
+                name = self.names.get(opcode)
+                if name in arity:
+                    count, pushes = arity[name]
+                    args = ([None] * count + stack)[-count:] if count else []
+                    del stack[len(stack) - min(count, len(stack)):]
+                    result = None
+                    if name == "dude_obj":
+                        result = ("who", "dude")
+                    elif name == "tile_num":
+                        result = ("tile_of", args[0])
+                    elif name == "tile_distance":
+                        result = ("dist", args[0], args[1])
+                    elif name == "dialogue_system_enter":
+                        acts.append("talk")
+                    elif name == "attack":
+                        acts.append("attack")
+                    elif name == "set_global_var" and isinstance(args[0], int) and args[1] not in (0, None):
+                        acts.append(("flag", args[0]))
+                    elif name == "map_var" and isinstance(args[0], int):
+                        read.append(args[0])
+                    if pushes:
+                        stack.append(result)
+                    continue
+                if name is not None or opcode in (OP_IF, OP_CALL):
+                    stack = []
+            if (found or read) and ("talk" in acts or "attack" in acts):
+                ground += [spot for spot in found if spot not in ground]
+                hears = sorted(set(hears) | set(read))
+                does += [act for act in acts if act not in does]
+        return (ground, does, sorted(hears)) if ground or hears else None
+
+    def raises(self):
+        """The flags of the map a script sets to something (not to nothing)
+        anywhere: a door or a locker that 'rings' this way is heard by the
+        person whose script reads the same flag by itself."""
+        flags = set()
+        for proc in self.procs:
+            for event in self.walk_map_flags(proc):
+                flags.add(event)
+        return sorted(flags)
+
+    def walk_map_flags(self, proc):
+        found = []
+        if proc["body"] <= 0:
+            return found
+        data, stack = self.data, []
+        position = proc["body"]
+        while position + 2 <= proc["end"]:
+            opcode = struct.unpack(">H", data[position:position + 2])[0]
+            position += 2
+            if opcode in (PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC):
+                value = struct.unpack(">i", data[position:position + 4])[0]
+                position += 4
+                stack.append(value if opcode == PUSH_INT else None)
+                continue
+            name = self.names.get(opcode)
+            if name == "set_map_var":
+                value = stack.pop() if stack else None
+                index = stack.pop() if stack else None
+                if isinstance(index, int) and isinstance(value, int) and value != 0:
+                    found.append(index)
+                continue
+            if name is not None or opcode in (OP_IF, OP_CALL):
+                stack = []
+        return found
+
+    def sets_by_action(self, proc):
+        """The flags of the game a procedure sets, each with the number of
+        the thing that has to happen first when the script says so itself:
+        the scripts of this game answer everything in `start`, which asks
+        `script_action` what it was called for (18: its owner was killed).
+        Returns [(flag, value, action or None)]."""
+        found = []
+        if proc["body"] <= 0:
+            return found
+        data, stack = self.data, []
+        position = proc["body"]
+        asked, regions = None, []   # the action just compared with; [(action, where its branch ends)]
+        while position + 2 <= proc["end"]:
+            at = position
+            opcode = struct.unpack(">H", data[position:position + 2])[0]
+            position += 2
+            regions = [region for region in regions if at < region[1]]
+            if opcode in (PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC):
+                value = struct.unpack(">i", data[position:position + 4])[0]
+                position += 4
+                stack.append(value if opcode == PUSH_INT else None)
+                continue
+            name = self.names.get(opcode)
+            if name == "script_action":
+                stack.append(("action",))
+                continue
+            if opcode == 0x8033 and len(stack) >= 2 and ("action",) in stack[-2:]:
+                number = next((part for part in stack[-2:] if isinstance(part, int)), None)
+                del stack[-2:]
+                stack.append(("is_action", number))
+                continue
+            if opcode == OP_IF:
+                condition = stack.pop() if stack else None
+                otherwise = stack.pop() if stack else None
+                if isinstance(condition, tuple) and condition[0] == "is_action" and isinstance(otherwise, int):
+                    regions.append((condition[1], otherwise))
+                stack = []
+                continue
+            if name == "set_global_var":
+                value = stack.pop() if stack else None
+                flag = stack.pop() if stack else None
+                if isinstance(flag, int):
+                    found.append((flag, value if isinstance(value, int) else None, regions[-1][0] if regions else None))
+                continue
+            if name is not None or opcode in (OP_CALL, OP_JUMP) or opcode in COMPARE:
+                stack = []
+        return found
+
     def proc_ref(self, value):
         if isinstance(value, int) and 0 <= value < len(self.procs):
             return value
@@ -893,6 +1060,364 @@ def things(bridge, dialogs, out_path):
     return len(found)
 
 
+# What has to happen to a thing or a person for the game to call a procedure
+# of its script, by the number `script_action` gives and by the procedure's
+# name.
+ACTIONS = {18: "it is killed or destroyed", 14: "it is damaged (a weapon, an explosive)", 6: "it is used by hand", 8: "a skill is used on it",
+           7: "an item is used on it", 2: "the character steps on its ground", 15: "its map is entered", 22: "a timer of its own runs out",
+           12: "by itself, when its script sees fit", 11: "it is talked to", 4: "it is picked up", 13: "in a fight with it"}
+PROC_ACTIONS = {"destroy_p_proc": 18, "damage_p_proc": 14, "use_p_proc": 6, "use_skill_on_p_proc": 8, "use_obj_on_p_proc": 7, "spatial_p_proc": 2,
+                "map_enter_p_proc": 15, "timed_event_p_proc": 22, "critter_p_proc": 12, "pickup_p_proc": 4, "talk_p_proc": 11, "combat_p_proc": 13}
+# Where a conversation begins.
+TALK_STARTS = ("talk_p_proc", "do_dialogue")
+
+
+def quest_table(bridge):
+    """The tasks of the Pip-Boy, all of them: [(place, text, flag number)].
+    The game keeps them as a table of flags by place (pipboy.cc) and takes
+    their words from pipboy.msg; a task is open while its flag is 1 and done
+    when it is anything else above 0."""
+    source = open(os.path.join(ROOT, "src", "game", "pipboy.cc"), encoding="latin-1").read()
+    table = re.search(r"sthreads\[QUEST_LOCATION_COUNT\]\[QUEST_PER_LOCATION_COUNT\]\s*=\s*\{(.*?)\n\};", source, re.S)
+    answer = bridge.call("read_file", path="text\\english\\game\\pipboy.msg")
+    if table is None or not answer.get("ok"):
+        return []
+    words = parse_messages(base64.b64decode(answer["base64"]))
+    numbers = dict((name, index) for index, name in gvar_names().items())
+    found = []
+    for place, row in enumerate(re.findall(r"\{(.*?)\}", table.group(1), re.S)):
+        for slot, name in enumerate(part.strip() for part in re.sub(r"//[^\n]*", "", row).split(",") if part.strip()):
+            if name == "0":
+                break
+            flag = numbers.get(name[5:].lower() if name.startswith("GVAR_") else name.lower())
+            text = words.get(701 + 10 * place + slot)
+            if flag is not None and text:
+                found.append((words.get(700 + 10 * place, ""), text, flag))
+    return found
+
+
+def line_paths(script, infos, target, messages):
+    """The ways through a conversation to the procedure `target`, from
+    where the talk begins: the lines to say (with the Intelligence each asks
+    for), the rolls that have to pass or fail on the way and the things that
+    have to be in the bag. A conversation of this game is procedures that
+    offer lines (each line names the procedure it leads to) and that call
+    one another, often on the outcome of a roll. The cheapest way is given
+    (a line costs little, a roll much: a roll can fail), and beside it the
+    cheapest way that shows a thing from the bag, when there is one - the
+    game often has a way of proof next to a way of talk alone. A roll both
+    of whose outcomes lead on decides nothing and is left out. Returns
+    [(how the way begins, [steps])], empty when no way leads there."""
+    edges = []   # (from, to, step, the other outcome's procedures)
+    for index, info in enumerate(infos):
+        if index == 0:
+            continue
+        for option in info["options"]:
+            if option.get("proc") is not None:
+                edges.append((index, option["proc"], {"say": messages.get(option.get("msg"), "")[:150], "iq": option.get("iq", 0),
+                                                      "to": script.procs[option["proc"]]["name"].lower()}, []))
+        for callee in info["calls"]:
+            step, other = {}, []
+            for roll in info["rolls"]:
+                for outcome, against in (("passed", "failed"), ("failed", "passed")):
+                    if callee in (roll.get(outcome) or {}).get("calls", []):
+                        other = (roll.get(against) or {}).get("calls", [])
+                        if roll["kind"] == "item":
+                            step = {"carry": item_name(roll["name"]), "pid": roll["name"], "must": "have it" if outcome == "passed" else "not have it"}
+                        else:
+                            step = {"roll": roll.get("name") or "?", "kind": roll["kind"], "mod": roll.get("mod") or 0, "must": "pass" if outcome == "passed" else "fail"}
+            edges.append((index, callee, step, other))
+    names = [proc["name"].lower() for proc in script.procs]
+
+    def cost(step):
+        return 1 if "say" in step else 3 if "carry" in step else 6 if "roll" in step else 0
+
+    def routes(goal):
+        """From every procedure that can reach `goal`: what the cheapest
+        way costs and its first step."""
+        best, hop = {goal: 0}, {}
+        changed = True
+        while changed:   # the conversations are small: a few dozen procedures
+            changed = False
+            for source, to, step, other in edges:
+                if to in best and best[to] + cost(step) < best.get(source, 10 ** 9):
+                    best[source] = best[to] + cost(step)
+                    hop[source] = (to, step, other)
+                    changed = True
+        return best, hop
+
+    def begins(index):
+        name = names[index]
+        if name in TALK_STARTS or name == "start":
+            return "talk"
+        return PROC_ACTIONS.get(name) if name in PROC_ACTIONS else None
+
+    def walk_from(index, hop, goal, reach):
+        steps = []
+        while index != goal:
+            to, step, other = hop[index]
+            decides = not any(callee in reach for callee in other)
+            if step and (decides or "say" in step):
+                steps.append(step)
+            index = to
+        return steps
+
+    best, hop = routes(target)
+    starts = sorted((index for index in best if index != target and begins(index) is not None),
+                    key=lambda index: (begins(index) != "talk", best[index]))
+    if not starts:
+        return []
+    first = starts[0]
+    found = [(begins(first), walk_from(first, hop, target, best))]
+    # The cheapest way that shows a thing from the bag.
+    shown = None
+    for source, to, step, other in edges:
+        if step.get("must") == "have it" and to in best and not any(part.get("pid") == step["pid"] for part in found[0][1]):
+            before, hop_before = routes(source)
+            entries = [index for index in before if begins(index) == "talk"] or [index for index in before if begins(index) is not None]
+            if not entries:
+                continue
+            entry = min(entries, key=lambda index: before[index])
+            total = before[entry] + cost(step) + best[to]
+            if shown is None or total < shown[0]:
+                shown = (total, (begins(entry), walk_from(entry, hop_before, source, before) + [step] + walk_from(to, hop, target, best)))
+    if shown is not None:
+        found.append(shown[1])
+    return found
+
+
+def tasks(bridge, out_path):
+    """What finishes each task of the Pip-Boy, read from the scripts:
+    agent/knowledge/tasks.json, by the task's words. A task is done when its
+    flag is set to something other than 1, and the scripts that do it are
+    few: for each of them the way is written out - a conversation line by
+    line with its rolls and the things it asks for, or what has to happen to
+    a thing (killed, damaged, used, a skill used on it) - and, for a thing
+    the way asks for, the conversations that hand it over. This is how a
+    task that looks like one great fight turns out to have a way of words,
+    with a holodisk somebody else gives. Run after `build` (it needs the
+    names of the items). Returns the count of tasks with a known way."""
+    names = opcode_names()
+    gvars = gvar_names()
+    quests = quest_table(bridge)
+    flags = dict((flag, (place, text)) for place, text, flag in quests)
+    listing = bridge.call("read_file", path="scripts\\scripts.lst")
+    described = {}
+    if listing.get("ok"):
+        for line in base64.b64decode(listing["base64"]).decode("latin-1").splitlines():
+            if ";" in line:
+                described[os.path.splitext(line.split(";")[0].strip())[0].lower()] = line.split(";", 1)[1].split("#")[0].strip()
+    files = bridge.call("list_files", pattern="scripts\\*.int").get("files") or []
+    found = dict((text, {"flag": gvars.get(flag, "flag %d" % flag), "place": place, "ways": []}) for place, text, flag in quests)
+    loaded = {}     # script -> (Script, infos, messages), kept for the things a way asks for
+    givers = {}     # item -> [(script, procedure index)]
+
+    def load(base):
+        if base not in loaded:
+            answer = bridge.call("read_file", path="scripts\\%s.int" % base)
+            script = None
+            if answer.get("ok"):
+                try:
+                    script = Script(base64.b64decode(answer["base64"]), names)
+                except (ValueError, struct.error):
+                    script = None
+            infos = [script.analyse(proc) for proc in script.procs] if script else []
+            messages = {}
+            text = bridge.call("read_file", path="text\\english\\dialog\\%s.msg" % base)
+            if text.get("ok"):
+                messages = parse_messages(base64.b64decode(text["base64"]))
+            loaded[base] = (script, infos, messages)
+        return loaded[base]
+
+    def ways_of(base, script, infos, messages, index, action=None):
+        """The ways one procedure is reached: by a conversation, or by what
+        has to happen to the thing."""
+        name = script.procs[index]["name"].lower()
+        what = described.get(base, "")
+        talks = any(info["options"] or info["reply"] is not None for info in infos)
+        if name in ("start", "..............") or name in PROC_ACTIONS and name not in TALK_STARTS:
+            number = action if name == "start" else PROC_ACTIONS.get(name)
+            if number is None or number == 1:
+                return []
+            if number == 11:
+                return [{"script": base, "what": what, "how": "talk", "steps": []}]
+            way = {"script": base, "what": what, "how": "happens", "when": ACTIONS.get(number, "its script is called (%d)" % number)}
+            if number == 8:
+                skill = next((roll["name"] for roll in infos[index]["rolls"] if roll["kind"] == "skill" and roll.get("name")), None)
+                if skill:
+                    way["skill"] = skill
+            return [way]
+        if not talks:
+            return []
+        found = []
+        for begins, steps in line_paths(script, infos, index, messages):
+            way = {"script": base, "what": what, "how": "talk", "steps": steps}
+            if begins != "talk":
+                way["when"] = ACTIONS.get(begins, "its script is called")
+            said = infos[index]["reply"]
+            if said is not None and said in messages:
+                way["ends_with"] = messages[said][:140]
+            # What every line that leads straight here says: one of them may
+            # tell what the others only name by a number (a code and its meaning).
+            lines = sorted(set(messages.get(option.get("msg"), "") for info in infos for option in info["options"] if option.get("proc") == index), key=len)
+            if len(lines) > 1 and lines[-1] and lines[-1] != (steps[-1].get("say") if steps else None):
+                way["also_said_as"] = lines[-1][:170]
+            # A skill used on the thing, decided by a roll, is often what
+            # opens its conversation at all (a computer that says "Access
+            # denied." until it is hacked).
+            opener = next((roll["name"] for proc, info in zip(script.procs, infos) if proc["name"].lower() == "use_skill_on_p_proc"
+                           for roll in info["rolls"] if roll["kind"] == "skill" and roll.get("name")), None)
+            if opener:
+                way["skill_first"] = opener
+            found.append(way)
+        return found
+
+    for name in sorted(files):
+        base = os.path.splitext(name)[0].lower()
+        script, infos, messages = load(base)
+        if script is None:
+            loaded.pop(base, None)
+            continue
+        keep = False
+        for proc, info in zip(script.procs, infos):
+            if proc["index"] == 0:
+                continue   # the script as a whole: its procedures are read one by one
+            for effect in info["effects"]:
+                if isinstance(effect, tuple) and effect[0] == "given" and proc["name"].lower() not in OWN_BUSINESS:
+                    for pid in effect[1]:
+                        givers.setdefault(pid, []).append((base, proc["index"]))
+                        keep = True
+            lower = proc["name"].lower()
+            sets = script.sets_by_action(proc) if lower == "start" else [(effect[1], effect[2], None) for effect in info["effects"]
+                                                                         if isinstance(effect, tuple) and effect[0] == "gvar"]
+            for flag, value, action in sets:
+                if flag not in flags or value in (None, 0, 1):
+                    continue
+                entry = found[flags[flag][1]]
+                for way in ways_of(base, script, infos, messages, proc["index"], action):
+                    if way not in entry["ways"]:
+                        entry["ways"].append(way)
+                        keep = True
+        if not keep:
+            loaded.pop(base, None)
+
+    # The things a way asks for, and the conversations that hand them over.
+    for entry in found.values():
+        needs = {}
+        for way in entry["ways"]:
+            for step in way.get("steps") or []:
+                if step.get("carry") and step.get("must") == "have it" and step["carry"] not in needs:
+                    sources = []
+                    for base, index in givers.get(step["pid"], [])[:4]:
+                        script, infos, messages = load(base)
+                        paths = line_paths(script, infos, index, messages) if script else []
+                        said = [part["say"] for part in (paths[0][1] if paths else []) if part.get("say")]
+                        source = {"script": base, "what": described.get(base, "")}
+                        if said:
+                            source["line"] = said[-1]
+                        if source not in sources:
+                            sources.append(source)
+                    needs[step["carry"]] = {"pid": step["pid"], "from": sources}
+        if needs:
+            entry["needs"] = needs
+    found = dict((text, entry) for text, entry in found.items() if entry["ways"])
+    with open(out_path, "w") as stream:
+        json.dump(found, stream, indent=0, sort_keys=True)
+    return len(found)
+
+
+def place_tasks(tasks_path, maps_path):
+    """Writes into tasks.json where the things and people of each way
+    stand, from the atlas (the scripts the survey was asked to mark)."""
+    if not (os.path.exists(tasks_path) and os.path.exists(maps_path)):
+        return 0
+    with open(tasks_path) as stream:
+        found = json.load(stream)
+    with open(maps_path) as stream:
+        maps = json.load(stream)
+
+    def spots(base):
+        return [{"file": one["file"], "name": one.get("name", ""), "town": one.get("town", ""), "level": level["level"]}
+                for one in sorted(maps.values(), key=lambda one: one.get("file", "")) for level in one.get("levels", []) if base in (level.get("marks") or [])]
+    placed = 0
+    for entry in found.values():
+        for way in entry.get("ways") or []:
+            at = spots(way["script"])
+            if at:
+                way["at"] = at
+                placed += 1
+        for need in (entry.get("needs") or {}).values():
+            for source in need.get("from") or []:
+                at = spots(source["script"])
+                if at:
+                    source["at"] = at
+    with open(tasks_path + ".new", "w") as stream:
+        json.dump(found, stream, indent=0, sort_keys=True)
+    os.replace(tasks_path + ".new", tasks_path)
+    return placed
+
+
+def task_scripts(tasks_path):
+    """The scripts tasks.json speaks of: the survey marks where they stand."""
+    if not os.path.exists(tasks_path):
+        return ()
+    with open(tasks_path) as stream:
+        found = json.load(stream)
+    names = set()
+    for entry in found.values():
+        names.update(way["script"] for way in entry.get("ways") or [])
+        names.update(source["script"] for need in (entry.get("needs") or {}).values() for source in need.get("from") or [])
+    return tuple(sorted(names))
+
+
+def guards(bridge, out_path):
+    """People who watch over something by themselves, with nobody talking to
+    them (see `Script.watched_ground`): agent/knowledge/guards.json.
+    `people`, by the name of the person's script: the hexes of ground it
+    watches and how near is too near, the flags of the map it listens for,
+    and what the script can do then (a talk nobody asked for, an attack, a
+    flag of the game set - the one that turns a whole order hostile is
+    named). `things`, by the name of a thing's script: the flags of the map
+    it raises when it is opened or touched, kept only where some person
+    listens for them. A thing and a person belong together when both stand
+    on one level and share a flag: the door of a man's quarters and his
+    locker 'ring' for him even when he is not looking. Returns the count of
+    people."""
+    names = opcode_names()
+    gvars = gvar_names()
+    files = bridge.call("list_files", pattern="scripts\\*.int").get("files") or []
+    people, ringing = {}, {}
+    for name in sorted(files):
+        answer = bridge.call("read_file", path="scripts\\" + name)
+        if not answer.get("ok"):
+            continue
+        try:
+            script = Script(base64.b64decode(answer["base64"]), names)
+        except (ValueError, struct.error):
+            continue
+        base = os.path.splitext(name)[0].lower()
+        procs = set(proc["name"].lower() for proc in script.procs)
+        person = "critter_p_proc" in procs or "talk_p_proc" in procs
+        watched = script.watched_ground() if person else None
+        if watched:
+            ground, does, hears = watched
+            people[base] = {
+                "ground": ground, "hears": hears,
+                "does": [act for act in does if isinstance(act, str)],
+                "flags": sorted(set(gvars.get(act[1], "flag %d" % act[1]) for act in does if isinstance(act, tuple)))}
+        elif not person:
+            raised = script.raises()
+            if raised:
+                ringing[base] = raised
+    # A thing rings only where somebody's script listens for that flag.
+    heard = set(flag for entry in people.values() for flag in entry["hears"])
+    ringing = dict((base, [flag for flag in flags if flag in heard]) for base, flags in ringing.items())
+    ringing = dict((base, flags) for base, flags in ringing.items() if flags)
+    with open(out_path, "w") as stream:
+        json.dump({"people": people, "things": ringing}, stream, indent=0, sort_keys=True)
+    return len(people)
+
+
 def line_to(nodes, proc, depth=4):
     """The line of a conversation that leads to the procedure `proc`, looked
     for a few lines back past the ones that say nothing ("[more]"), and what
@@ -1008,7 +1533,57 @@ def catalog(bridge, out_path, made=None):
     return len(armour), len(weapons)
 
 
-def survey_maps(bridge, out_path, wanted=()):
+def transits(bridge):
+    """The scripts that carry the character to another map themselves
+    (`load_map` with the map written in the script): {script: {"to": [map
+    number or the map's file name], "person": whether it is the script of a
+    person}}. Stairs into a cellar, a hole in a floor, a
+    door of a base are often no stairs or exit of the map's data at all but
+    a script on a piece of floor or on a thing - the atlas knew nothing of
+    them, and the way down to the last rooms of the game is one."""
+    names = opcode_names()
+    code = dict((name, number) for number, name in names.items()).get("load_map")
+    files = bridge.call("list_files", pattern="scripts\\*.int").get("files") or []
+    found = {}
+    for name in sorted(files):
+        answer = bridge.call("read_file", path="scripts\\" + name)
+        if not answer.get("ok"):
+            continue
+        try:
+            script = Script(base64.b64decode(answer["base64"]), names)
+        except (ValueError, struct.error):
+            continue
+        targets = []
+        for proc in script.procs:
+            if proc["body"] <= 0 or proc["index"] == 0:
+                continue
+            data, stack = script.data, []
+            position = proc["body"]
+            while position + 2 <= proc["end"]:
+                opcode = struct.unpack(">H", data[position:position + 2])[0]
+                position += 2
+                if opcode in (PUSH_INT, PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC):
+                    value = struct.unpack(">i", data[position:position + 4])[0]
+                    position += 4
+                    stack.append(value if opcode == PUSH_INT else script.cstring(script.strings + 4 + value) if opcode == PUSH_STRING else None)
+                    continue
+                if opcode == code:
+                    target = stack[-2] if len(stack) >= 2 else None
+                    if isinstance(target, (int, str)) and target not in targets:
+                        targets.append(target)
+                if names.get(opcode) is not None or opcode in (OP_IF, OP_CALL):
+                    stack = []
+        if targets:
+            # A person's script that moves the character does it in a
+            # conversation or by force (a guard who throws a thief out, a
+            # mutant who drags a prisoner to his officer): not a way to walk.
+            procs = set(proc["name"].lower() for proc in script.procs)
+            talks = any(info["options"] or info["reply"] is not None for info in (script.analyse(proc) for proc in script.procs))
+            found[os.path.splitext(name)[0].lower()] = {"to": targets, "person": talks or "critter_p_proc" in procs or "talk_p_proc" in procs}
+    return found
+
+
+def survey_maps(bridge, out_path, wanted=(), marked=(), carried=None):
     """Loads every map of the game (with its scripts switched off) and notes
     where its exits lead, who lives there and what is locked - and on which
     level the things stand whose scripts are `wanted` (those that make an
@@ -1037,11 +1612,37 @@ def survey_maps(bridge, out_path, wanted=()):
             # Every scripted thing of a level is far too much for the atlas:
             # only the ones worth walking to are kept.
             scripted = level.pop("scripted", None) or {}
-            things_here = sorted(set(os.path.splitext(name)[0].lower() for name in scripted) & wanted)
+            here = set(os.path.splitext(name)[0].lower() for name in scripted)
+            level["_scripts"] = sorted(here & set(carried or {}))
+            things_here = sorted(here & wanted)
             if things_here:
                 level["things"] = things_here
+            # The people and things the ways of the tasks speak of.
+            marks_here = sorted(here & set(marked))
+            if marks_here:
+                level["marks"] = marks_here
         result[str(index)] = {"file": survey["file"].replace(".SAV", ".MAP"), "name": survey.get("name", ""),
                               "town": "" if wild else survey.get("town", ""), "levels": survey["levels"]}
+    # The ways a script makes, now that every map has its name: a link with
+    # level 0 (the script does not say on which level the character lands)
+    # and a few words for the atlas.
+    bases = dict((int(index), os.path.splitext(entry["file"])[0].upper()) for index, entry in result.items())
+    titles = dict((os.path.splitext(entry["file"])[0].upper(), entry.get("name", "")) for entry in result.values())
+    for entry in result.values():
+        own = os.path.splitext(entry["file"])[0].upper()
+        for level in entry["levels"]:
+            for script in level.pop("_scripts", None) or []:
+                known = (carried or {}).get(script) or {}
+                for target in known.get("to") or []:
+                    base = bases.get(target) if isinstance(target, int) else os.path.splitext(os.path.basename(target.replace("\\", "/")))[0].upper()
+                    if not base or base == own or base not in titles:
+                        continue
+                    link = {"via": "taken" if known.get("person") else "script", "file": base, "level": 0, "by": script}
+                    if link not in level.setdefault("links", []):
+                        level["links"].append(link)
+                        text = ("somebody here who talks (%s) can take the character to %s (%s)" if known.get("person") else "by a script (%s) to %s (%s)") % (script, titles[base], base)
+                        if text not in level.setdefault("passages", []):
+                            level["passages"].append(text)
     with open(out_path, "w") as stream:
         json.dump(result, stream, indent=0, sort_keys=True)
     return len(result)
@@ -1166,6 +1767,17 @@ def main():
             armour, weapons = catalog(bridge, out_path + ".new", made)
             os.replace(out_path + ".new", out_path)
             print("%d kinds of armour, %d weapons -> %s" % (armour, weapons, out_path))
+            out_path = os.path.join(knowledge_dir, "guards.json")
+            count = guards(bridge, out_path + ".new")
+            os.replace(out_path + ".new", out_path)
+            print("%d people who watch over something by themselves -> %s" % (count, out_path))
+            out_path = os.path.join(knowledge_dir, "tasks.json")
+            count = tasks(bridge, out_path + ".new")
+            os.replace(out_path + ".new", out_path)
+            print("%d tasks of the Pip-Boy with a way to finish them -> %s" % (count, out_path))
+            if args.dialogs_only:
+                # No map is loaded: where things stand is taken from the atlas as it is.
+                place_tasks(out_path, os.path.join(knowledge_dir, "maps.json"))
         if not args.dialogs_only:
             things_path = os.path.join(knowledge_dir, "things.json")
             wanted = ()
@@ -1173,10 +1785,12 @@ def main():
                 with open(things_path) as stream:
                     wanted = tuple(json.load(stream))
             out_path = os.path.join(knowledge_dir, "maps.json")
-            maps = survey_maps(bridge, out_path + ".new", wanted)
+            tasks_path = os.path.join(knowledge_dir, "tasks.json")
+            maps = survey_maps(bridge, out_path + ".new", wanted, task_scripts(tasks_path), transits(bridge))
             os.replace(out_path + ".new", out_path)
             print("%d maps -> %s" % (maps, out_path))
             print("%d of the things found on a map" % place_things(things_path, out_path))
+            print("%d of the ways of the tasks found on a map" % place_tasks(tasks_path, out_path))
     finally:
         bridge.close()
         process.terminate()

@@ -66,7 +66,7 @@ How the game is run for you:
 - Orders for companions: order_companion(id, order) with leave, stay_close, medium_distance, keep_distance, draw_best_weapon, put_weapons_away. They cannot be told to wait.
 - LESSONS are your own conclusions from earlier fights and earlier games; they are shown to you and to the pilot every time. Follow them. After a fight you get a FIGHT REPORT: say in "lessons" what should be done differently next time (which enemy to avoid until when, what weapon or tactic worked, what was wasted). Add a lesson at any other time too when you learn something that will still be true in a new game, such as a door that never opens or a trader worth visiting. In a lesson name a thing by what it is and where it stands (the map, the tile), never by its number (#12): the numbers change from game to game.
 - go_to opens unlocked doors on the way by itself; locked doors need use_skill lockpick or a key.
-- Lifts: the levels of a vault or a base are joined by a lift, and its door is marked THE LIFT in OBJECTS (or under WAYS OFF THIS LEVEL when it is far). use(id) on that door is the whole deed: code walks there, opens it and steps into the car, and the panel with the floors comes up; on that panel press_key picks the floor. The door by itself only opens and shuts, and nothing on the map is a button: no repair, science or lockpick works a lift that is not locked.
+- Lifts: the levels of a vault or a base are joined by a lift, and its door is marked THE LIFT in OBJECTS (or under WAYS OFF THIS LEVEL when it is far). use(id) on that door is the whole deed: code walks there, opens it and steps into the car, and the panel with the floors comes up; on that panel press_key picks the floor. The door by itself only opens and shuts, and nothing on the map is a button: no repair, science or lockpick works a lift that is not locked. Where each floor leads is the game's own table and is written out: on the lift's line (ITS FLOORS), on the panel (WHERE EACH KEY RIDES TO), and for leaving the place in the line THE WAY OUT TO THE WORLD MAP, which appears on every level that has no exit tile of its own. That line is the way out: advise its step 1 word for word (the door's number, the key). Never send the pilot to look for an exit tile, stairs or a 'border' on a level that shows that line, and never advise 'escape' on a panel as a way to arrive somewhere - escape goes nowhere.
 - The pilot's tools depend on the screen, so name only what the screen in front of it offers. On a map: go_to, go, use, talk, search and the rest - no travel_to, no choose_entrance, no press_key. travel_to and enter_location exist on the world map only (reached by go_to the tile of an EXIT that names it), choose_entrance on a town map only, press_key and close_screen on panels and boxes only (a lift's panel, a message). When the pilot says a tool is not there, it is right: the screen is the wrong one for it.
 - A level that seems to have no way out has one that was not tried right; loading an older save to get out throws away everything done since (in one game a delivered Water Chip, twice). load_game is for a death or a fight gone wrong, not for a locked-in feeling.
 - Saving is done by code, the way a careful person does it: at a place seen for the first time, after a quest or a new level, before a doubtful fight or a theft, and every now and then. A few saves are kept (SAVED GAMES). Do not ask the pilot to save as a routine. After a disaster advise load_game; when the latest save leads straight back into the same trouble, load_game with back=1 takes an older one.
@@ -86,6 +86,7 @@ How the game is run for you:
   * Leaving the town of the main task with the task undone is the dearest decision in the game: the walk away and the walk back are both paid for. A stronger model is asked before it is taken.
   * TIME in ROUTE counts the days: the walk by the route to the town of the main task and from there to Vault 13, against the water left. The days to spare are what everything else is paid with: side quests, shopping trips, getting stronger, resting. A stop that leaves no days for the main task is refused.
   * Putting the main task off until the character is "stronger" has no end by itself. When you do it, say in "for" exactly what is to be got (a level, an item, a companion, so many stimpaks) and where, so that it can be seen when it has been got; then go back. STRENGTH gives the list when the task is in a stronghold: its better armour, its stronger weapons, its odds.
+  * HOW YOUR OPEN TASKS CAN END lists, for every open task of the Pip-Boy, the ways the game's own scripts have of setting it done - read from the game's files, like the notes on conversation lines. A task that looks like one great fight often has a way BY WORDS: a conversation, with the number of its lines, the Intelligence they ask for, the rolls on the way and your chance at each right now, and a thing it wants shown from the bag - with who hands that thing over, where, and on which line. Such a way needs no fight won at its end. When a main task has a way by words whose rolls you would pass, that way IS the plan, however poor the odds of the fight: say in "for" what is still missing for it (the thing to be shown, getting to the place where that person stands) and go for exactly that - not for a level. "Gathering strength" for a fight is a plan only for a task that has no other way, or whose other ways you have tried. In the conversation itself the lines of such a way are marked ON THE WAY: advise those, in their order.
   * STOPS SO FAR lists where the team has been, what it came for and what it brought. Walking between the same towns while the main task stands still is how this game is lost: when the list shows that, go for the main task - or, when STRENGTH gives the party no chance there yet, for the one thing STRENGTH names that has not been tried.
 - Some towns do not allow drawn weapons: have the pilot holster the weapon before entering or talking to guards.
 - In conversations you see what each option requires and, when known, what it does. Their reaction to the last line and every effect (XP, items, flags) is reported after each choice. A note "further on this may come" names what the conversation can come to a few lines after that option - a task given (a variable of the game set), an item handed over, experience - and the lines that lead there: follow them before taking leave. A person's first offer is often made once: with "Thanks, bye" one game walked past a task whose reward was the best armor of the game.
@@ -104,7 +105,7 @@ PILOT_SYSTEM = """You are the PILOT of a two-model team playing Fallout (1997). 
 Rules:
 - Use only ids, tiles, area letters, pids and option numbers that appear in the current state.
 - To reach something far away use go_to with its id or tile. Closed doors must be opened with use first.
-- A lift: use(id) on the door marked THE LIFT. Code walks into the car and the panel with the floors comes up; press_key picks the floor there. Using the door again, or any skill on it, does not help.
+- A lift: use(id) on the door marked THE LIFT. Code walks into the car and the panel with the floors comes up; press_key picks the floor there. Using the door again, or any skill on it, does not help. The lift's line (ITS FLOORS) and the panel (WHERE EACH KEY RIDES TO) say where each key leads. To leave a place, follow the line THE WAY OUT TO THE WORLD MAP when the page shows one: the level has no exit tile then, so do not walk its walls looking for one.
 - Your tools change with the screen. When the advice names a tool you do not have, look for what the screen offers that leads there (an EXIT to the world map for travel_to, THE LIFT for press_key), and only then ask.
 - You never fight directly: call request_fight(id) and code decides and fights.
 - On the pickpocket screen take one kind of item per call and close the screen when done.
@@ -115,6 +116,7 @@ Rules:
 - An OBJECTS line that ends with "THE GAME'S FILES: ..." is a thing that makes an item when a skill is used on it: do first what it says has to be done FIRST (a line of somebody's conversation, a thing handed over), then use_skill on the thing itself. When the answer is that the game said nothing, the skill was not used: stand next to the thing and try again. When the roll fails and the item matters, load_game at once (code saved before the try) and try again. A CRITTERS line that ends with "THE GAME'S FILES: takes ..." is somebody who takes that thing from your bag on sight: never walk where he can see you while you carry it.
 - A thing you do not need is never just thrown away: first give_item it to a companion it makes stronger or who has room for it, then sell it to a trader; drop_item is the last resort (its first call names those two ways, the same call again leaves the thing and writes the place down). Pick up what THINGS LEFT BEHIND lists on the map you are on when there is room in the bag.
 - EASY FIGHTS HERE are free experience: take them with request_fight unless the strategist says otherwise.
+- In a conversation, a line marked ON THE WAY lies on a way the game's files give to finish an open task (which one is named, and "line 3 of 9"): take those lines in their order unless the strategist says otherwise. The one that ends the task says what it does - read that before picking between several.
 - In a town work through TOWN CHECKLIST (open quests, people not spoken to, places not entered) rather than leaving early: quests are where experience comes from.
 - ROUTE names the next stop of the journey. It is the strategist's: travel_to goes to that town and to no other. If the route looks wrong to you, call ask_strategist instead of trying another town.
 - A walk that is refused as NOT STARTED because the party is not fit for that town (it was beaten there, and the odds say it would be again) is the strategist's to weigh: call ask_strategist, and give the same order again only when the strategist says to go anyway.
@@ -269,6 +271,13 @@ def advice_of(reply):
     return data, "" if broken else text[:600]
 
 
+# The head of the lines that say how the open tasks can be finished (see
+# memory.Knowledge.task_lines and knowledge/tasks.json).
+TASK_ENDS = ("HOW YOUR OPEN TASKS CAN END - READ FROM THE GAME'S FILES (every way the game's scripts have of setting the task done: what the game "
+             "allows, not a promise that it works). A way BY WORDS asks for no fight to be won at its end - only for getting there, the lines, "
+             "the rolls and what it wants shown. Weigh such a way against the odds of the fight BEFORE planning to 'gather strength':")
+
+
 STANDSTILL = ("THE FIGHT STANDS STILL: nobody has struck a blow for many turns. The code that plays fights tried to call this one off and to leave the map, "
               "and neither worked: it has no move left. The turns of this fight are the pilot's until somebody is hit again (then the code fights on). "
               "Ways out: go_to towards the enemy by another way or towards a way off the map (the fight ends when the map is left), end_combat "
@@ -335,7 +344,8 @@ class Run:
                                       int((self.cfg.get("lessons") or {}).get("per_creature", 3)), int((self.cfg.get("lessons") or {}).get("per_run", 20)))
         # Read from the game's own files, not learned: always available.
         self.knowledge = memory.Knowledge(os.path.join(knowledge_dir, "dialogs.json"), os.path.join(knowledge_dir, "maps.json"),
-                                          os.path.join(knowledge_dir, "things.json"))
+                                          os.path.join(knowledge_dir, "things.json"), os.path.join(knowledge_dir, "guards.json"),
+                                          os.path.join(knowledge_dir, "tasks.json"))
         # The armour and weapons of the game from its own files, and the fights that were lost (kept like the journal about creatures).
         self.strength = strength.Strength(os.path.join(knowledge_dir, "catalog.json"), os.path.join(memory_dir, "garrisons.json"))
         self.gvar_names = load_gvar_names()
@@ -678,12 +688,22 @@ class Run:
         because the fight stands still and the code has no move left in it."""
         return self.cfg["combat"]["played_by"] == "model" or combat.stalled()
 
+    def open_quests(self, obs):
+        """The tasks of the Pip-Boy as the game last listed them (the list
+        comes with the map screen; in a conversation the last one stands)."""
+        if obs.get("quests") is not None:
+            self.quests_seen = obs["quests"]
+        return getattr(self, "quests_seen", None) or (self.state.get("review") or {}).get("quests_list") or []
+
     def context_text(self, obs, for_pilot, history=None):
         opts = {"ascii_map": not self.args.no_ascii_map, "combat_detail": self.pilot_fights(), "seen_maps": self.state.get("seen_maps"),
                 "thing_note": lambda thing: self.knowledge.thing_note(thing.get("script"), obs.get("player")),
-                "critter_note": lambda critter: self.knowledge.taker_note(critter.get("script"), obs.get("player"))}
+                "critter_note": lambda critter: " | ".join(note for note in (self.knowledge.taker_note(critter.get("script"), obs.get("player")),
+                                                                             self.knowledge.guard_note(obs, critter)) if note) or None,
+                "ground_note": lambda thing: self.knowledge.ground_note(obs, thing),
+                "atlas": self.knowledge}
         if obs.get("dialog"):
-            self.dialogs.annotate(obs["dialog"], self.knowledge, obs.get("player"))
+            self.dialogs.annotate(obs["dialog"], self.knowledge, obs.get("player"), self.open_quests(obs))
         parts = [render.render(obs, self.world, opts)]
         if combat.stalled() and obs.get("in_game") and obs["combat"].get("active"):
             parts.append(STANDSTILL)
@@ -704,6 +724,10 @@ class Run:
         looked = review.text(self.state, self.cfg)
         if looked and not for_pilot:
             parts.append(looked)
+        # How the open tasks can end, by the game's files: for the one who plans.
+        ends = self.knowledge.task_lines(self.open_quests(obs), obs.get("player")) if not for_pilot else None
+        if ends:
+            parts.append(TASK_ENDS + "\n" + "\n".join(ends))
 
         names = [critter["name"] for critter in obs.get("critters", []) if not critter.get("dead")]
         known = self.bestiary.render(names)
@@ -862,6 +886,8 @@ class Run:
         for obj in obs.get("objects", []):
             if "%s|%s" % (place, obj.get("tile")) in gone:
                 continue
+            if self.knowledge.watcher(obs, obj.get("tile")) is not None or self.knowledge.listener(obs, obj) is not None:
+                continue  # on ground somebody's script watches, or it rings for its owner: not for the taking
             area = obj.get("area")
             if area and any_ways is not None and area not in any_ways:
                 continue  # walled in: no door leads there
@@ -1484,7 +1510,7 @@ class Run:
         conversation is read there line by line, with the notes the models
         were shown for each option."""
         dialog = obs["dialog"]
-        self.dialogs.annotate(dialog, self.knowledge, obs.get("player"))
+        self.dialogs.annotate(dialog, self.knowledge, obs.get("player"), self.open_quests(obs))
         self.log("  %s says: %s" % (dialog.get("npc", "?"), dialog.get("reply", "").strip()), "cyan")
         for option in dialog.get("options", []):
             note = " ".join(str(option.get("known") or "").split())
@@ -1814,6 +1840,9 @@ class Run:
         settings = self.cfg.get("crime_guard") or {}
         if not settings.get("enabled", True):
             return None
+        ground = self.watched_ground(call, obs)
+        if ground is not None:
+            return ground
         aimed = self.aimed_at(call, obs)
         if aimed is None:
             return None
@@ -1837,6 +1866,46 @@ class Run:
             return None
         return ("REFUSED BY CODE: picking the lock of #%d %s with %s %d hexes away is a crime here. The owner attacks, the guards join, and they kill "
                 "in one shot. Leave it. (Locks are for places where nobody lives.)" % (thing["id"], thing["name"], near[0]["name"], near[0]["dist"]))
+
+    def watched_ground(self, call, obs):
+        """Why code will not send the character there, or None: the thing or
+        the hex the action goes to lies on ground that a person's script
+        watches by itself (knowledge/guards.json). The man of the
+        Brotherhood whose quarters hold a locker stopped the party as
+        thieves six times in one game - a walk up to the locker was enough -
+        and the sixth time his whole order turned on it."""
+        if not obs.get("in_game") or obs["mode"] != "map" or call["name"] not in ("go_to", "search", "use", "use_skill", "use_item_on", "pick_up"):
+            return None
+        args = call["args"]
+        thing, tile = None, None
+        try:
+            if args.get("id") is not None:
+                wanted = int(args["id"])
+                thing = next((obj for obj in obs.get("objects", []) if obj["id"] == wanted), None)
+                tile = thing.get("tile") if thing else None
+            elif call["name"] == "go_to" and args.get("tile") is not None:
+                tile = int(args["tile"])
+        except (TypeError, ValueError):
+            return None
+        if tile is None or (thing is not None and (render.way_off(thing) or combat.way_off(thing))):
+            return None
+        found = self.knowledge.watcher(obs, tile)
+        if found is None:
+            # A thing that rings for its owner when touched (not a door: a
+            # door is opened by whoever was let in, and that is the pilot's
+            # own deed - code only never opens one on the way).
+            heard = self.knowledge.listener(obs, thing) if thing is not None and thing.get("kind") != "door" else None
+            if heard is None:
+                return None
+            return ("REFUSED BY CODE: #%d %s rings for %s when it is touched (the game's files: its script raises a flag his script listens for, seen or "
+                    "not), and he %s. He is alive, %d hexes from you. It is his, not loot, and there is no reason to walk up to it: leave it for good "
+                    "and go on with something else." % (
+                        thing["id"], thing["name"], heard[0].get("name", "somebody"), self.knowledge.guard_text(heard[1]), heard[0].get("dist", 0)))
+        critter, within, entry = found
+        what = "#%d %s stands" % (thing["id"], thing["name"]) if thing is not None else "tile %d lies" % tile
+        return ("REFUSED BY CODE: %s on ground that %s watches by himself (the game's files: within %d hexes of it he %s). He stands %d hexes from "
+                "you and is alive. Going there is the offence - nothing has to be touched. Leave that corner of the map alone for good and go on with "
+                "something else." % (what, critter.get("name", "somebody"), within, self.knowledge.guard_text(entry), critter.get("dist", 0)))
 
     def hands_off(self, key, thing, text):
         """Somebody said to leave the thing alone: it is never touched again.

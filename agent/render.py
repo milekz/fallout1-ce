@@ -41,20 +41,96 @@ LIFT_DOOR = (", THE LIFT: use(id=%d) does it all - walks there, opens the door, 
              "(screen 'elevator', where press_key picks the floor). Nothing else on the map works a lift")
 
 
-def lift_panel(obs):
-    """The panel of a lift, as the game shows it: its floors and where the
-    car stands."""
+def lift_floors_text(floors, out=None):
+    """Where the floors of a lift lead, by the game's own table of lifts.
+    `out` is the floor that is the way to the world map, when known."""
+    parts = []
+    for floor in floors:
+        if floor.get("here"):
+            parts.append("'%s' is this floor" % floor["key"])
+        else:
+            parts.append("'%s' -> %s%s" % (floor["key"], floor["to"], " (THE WAY OUT to the world map)" if out is not None and floor["key"] == out else ""))
+    return "; ".join(parts)
+
+
+def _out_key(obs, atlas, floors):
+    """The key of the floor a lift is to be ridden to for the world map, or
+    None: the first step of the way out, when that step is this lift."""
+    game_map = obs.get("map") or {}
+    steps = atlas.way_out(game_map.get("file"), game_map.get("level")) if atlas is not None and game_map.get("file") else None
+    if not steps or steps[0].get("via") != "lift":
+        return None
+    first = steps[0]
+    return next((floor["key"] for floor in floors if floor["key"] == first.get("key") and floor.get("file") == first.get("file")
+                 and floor.get("level") == first.get("level") and not floor.get("here")), None)
+
+
+def lift_panel(obs, atlas=None):
+    """The panel of a lift, as the game shows it: its floors, where each of
+    them leads and where the car stands."""
     panel = obs.get("elevator") or {}
     keys = panel.get("keys") or []
     if not keys:
         return CONTROLS["elevator"]
     here = panel.get("here")
     others = [key for key in keys if key != here]
+    floors = panel.get("floors") or []
+    if floors:
+        # The game's table of lifts tells where each key rides to: the way
+        # out of a bunker was looked for along the walls of a level whose
+        # only way off was a key of this panel.
+        return ("Lift panel. WHERE EACH KEY RIDES TO (the game's own table): %s. press_key %s rides there; 'escape' closes the panel and leaves "
+                "the character in the car on this floor, having gone nowhere." % (
+                    lift_floors_text(floors, _out_key(obs, atlas, floors)), " or ".join("'%s'" % key for key in others) if others else "a floor"))
     return "Lift panel: this lift has the floors %s%s. press_key %s rides there; 'escape' closes the panel and leaves the character in the car%s." % (
         ", ".join("'%s'" % key for key in keys),
         " and the car stands at '%s' now" % here if here else "",
         " or ".join("'%s'" % key for key in others) if others else "a floor",
         " on this floor" if here else "")
+
+
+def way_out_text(obs, atlas):
+    """One line for the map screen: the way from this level to the world
+    map over the ways off a level that the game's files tell, when the level
+    has no exit tile of its own to it. A level of a bunker has none - its
+    way out is a floor of a lift - and the models walked its walls for an
+    exit tile that is not there, visit after visit."""
+    game_map = obs.get("map") or {}
+    if atlas is None or not game_map.get("file"):
+        return None
+    steps = atlas.way_out(game_map["file"], game_map.get("level"))
+    if not steps or len(steps) < 2:
+        return None  # not known, or the exit is on this very level: the AREAS lines give its tile
+    parts = []
+    for index, step in enumerate(steps):
+        there = "" if index == 0 else "there "
+        if step.get("file") in atlas.OUTSIDE:
+            parts.append("%sthe EXIT tile to %s (the AREAS lines of that map give its tile)" % (there, "the world map" if step["file"] == "*world" else "the town map / world map"))
+            break
+        target = atlas.place_name(step["file"], step["level"])
+        via = step.get("via")
+        if via == "lift":
+            door = None
+            if index == 0:
+                doors = [obj for obj in obs.get("objects", []) if any(
+                    floor.get("key") == step.get("key") and floor.get("file") == step["file"] and floor.get("level") == step["level"] and not floor.get("here")
+                    for floor in obj.get("lift_floors") or [])]
+                door = min(doors, key=lambda obj: obj.get("dist", 0)) if doors else None
+            if door is not None:
+                parts.append("the lift behind door #%d (%d hexes %s): use(id=%d), then press_key '%s' -> %s" % (
+                    door["id"], door.get("dist", 0), door.get("dir", "?"), door["id"], step["key"], target))
+            else:
+                parts.append("%sthe lift that has the floor '%s': use its door, then press_key '%s' -> %s" % (there, step["key"], step["key"], target))
+        elif via == "exit":
+            tile = None
+            if index == 0:
+                tile = next((exit_info["tile"] for area in obs.get("areas", []) for exit_info in area.get("exits", [])
+                             if _base(exit_info.get("to_file") or "") == step["file"]), None)
+            parts.append("%sthe EXIT tile to %s%s" % (there, target, ": go_to(tile=%d)" % tile if tile is not None else ""))
+        else:
+            parts.append("%sthe %s to %s" % (there, "stairs" if via == "stairs" else "ladder", target))
+    return ("THE WAY OUT TO THE WORLD MAP from this level, by the game's files (this level has NO exit tile of its own to it - do not look for one "
+            "along its walls): " + "; ".join("%d) %s" % (number + 1, part) for number, part in enumerate(parts)) + ".")
 
 
 def way_off(obj):
@@ -473,7 +549,12 @@ def _exit_target(exit_info, here_file, seen):
     return target
 
 
-def _object_line(obj, area_alias, learned=None, note=None):
+def _object_line(obj, area_alias, learned=None, note=None, ground=None):
+    watched = ground(obj) if ground and not way_off(obj) else None
+    if watched:
+        # It stands where somebody's script watches by itself (see
+        # knowledge/guards.json): said last, where it is read.
+        return _object_line(obj, area_alias, learned, note) + " - " + watched
     kind = obj["kind"]
     told = note(obj) if note else None
     if told:
@@ -491,6 +572,8 @@ def _object_line(obj, area_alias, learned=None, note=None):
             text += ", LOCKED"
         if obj.get("lift"):
             text += LIFT_DOOR % obj["id"]
+            if obj.get("lift_floors"):
+                text += ". ITS FLOORS, by the game's own table: " + lift_floors_text(obj["lift_floors"])
     elif kind == "container":
         text += ", LOCKED" if obj.get("locked") else ""
         text += ", %d items inside" % obj.get("items", 0)
@@ -565,6 +648,9 @@ def render(obs, world=None, opts=None):
         if area_lines:
             lines.append("AREAS OF THIS MAP (rooms joined by doors):")
             lines += ["  " + text for text in area_lines]
+        way_out = way_out_text(obs, opts.get("atlas")) if not combat.get("active") else None
+        if way_out:
+            lines.append(way_out)
 
         critters = obs.get("critters", [])
         limit = int(opts.get("max_critters", 14))
@@ -589,7 +675,8 @@ def render(obs, world=None, opts=None):
         if objects:
             lines.append("OBJECTS (nearest first, %d in total):" % len(objects))
             note = opts.get("thing_note")
-            lines += ["  " + _object_line(o, area_alias, learned, note) for o in objects[:limit]]
+            ground = opts.get("ground_note")
+            lines += ["  " + _object_line(o, area_alias, learned, note, ground) for o in objects[:limit]]
             # The list is cut, and a way off the level is worth knowing about
             # however far it is: a lift at the other end of a vault level was
             # never seen in the list, and the level read as a dead end.
@@ -597,6 +684,12 @@ def render(obs, world=None, opts=None):
             if far:
                 lines.append("WAYS OFF THIS LEVEL farther than that list reaches:")
                 lines += ["  " + _object_line(o, area_alias, learned) for o in far]
+            # So is what is somebody's: a thing on ground a person's script
+            # watches, a locker or a door that rings for its owner.
+            owned = [o for o in objects[limit:] if ground and not way_off(o) and ground(o)][:8]
+            if owned:
+                lines.append("THINGS ON THIS LEVEL THAT ARE SOMEBODY'S (the game's files), farther than that list reaches:")
+                lines += ["  " + _object_line(o, area_alias, learned, note, ground) for o in owned]
             # So is a thing that makes an item when a skill is used on it.
             things = [o for o in objects[limit:] if note and note(o)]
             if things:
@@ -697,7 +790,7 @@ def render(obs, world=None, opts=None):
         lines.append("MESSAGE BOX: %s %s" % (box.get("title", ""), " ".join(box.get("body", []))))
 
     if mode == "elevator":
-        lines.append(lift_panel(obs))
+        lines.append(lift_panel(obs, opts.get("atlas")))
     elif mode in CONTROLS and not (mode == "loot" and obs.get("steal")):
         lines.append(CONTROLS[mode])
     if mode == "elevator" and obs.get("in_game") and (obs.get("combat") or {}).get("active"):

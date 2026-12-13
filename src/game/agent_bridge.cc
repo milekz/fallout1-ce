@@ -2697,6 +2697,101 @@ std::vector<LiftFloor> lift_floors(Object* door)
     return floors;
 }
 
+// Which lift a floor script calls up. A script of a lift's floor hands the
+// game one number when the character steps into the car - `metarule(15,
+// lift)` - and that number is written in the script's own file: it is read
+// there once. -1 when the script calls no lift.
+int lift_of_script(const std::string& name)
+{
+    static std::map<std::string, int> known;
+
+    std::map<std::string, int>::iterator found = known.find(name);
+    if (found != known.end()) {
+        return found->second;
+    }
+
+    int lift = -1;
+    std::string path = "scripts\\" + name + ".int";
+    DB_FILE* stream = db_fopen(path.c_str(), "rb");
+    if (stream != NULL) {
+        long size = db_filelength(stream);
+        std::vector<unsigned char> data;
+        if (size > 0 && size < 4 * 1024 * 1024) {
+            data.resize((size_t)size);
+            data.resize(db_fread(&data[0], 1, (size_t)size, stream));
+        }
+        db_fclose(stream);
+        // push 15, push <lift>, metarule
+        static const unsigned char rule[] = { 0xC0, 0x01, 0x00, 0x00, 0x00, 0x0F, 0xC0, 0x01 };
+        for (size_t at = 0; at + 14 <= data.size(); at++) {
+            if (memcmp(&data[at], rule, sizeof(rule)) == 0 && data[at + 12] == 0x81 && data[at + 13] == 0x0B) {
+                lift = (data[at + 8] << 24) | (data[at + 9] << 16) | (data[at + 10] << 8) | data[at + 11];
+                break;
+            }
+        }
+    }
+    if (lift < 0 || lift >= ELEVATOR_COUNT) {
+        lift = -1;
+    }
+    known[name] = lift;
+    return lift;
+}
+
+// The lift behind a lift door, by the game's own table: -1 when no floor
+// script near the door calls one.
+int lift_behind(Object* door)
+{
+    std::vector<LiftFloor> floors = lift_floors(door);
+    for (size_t at = 0; at < floors.size(); at++) {
+        int lift = lift_of_script(floors[at].script);
+        if (lift != -1) {
+            return lift;
+        }
+    }
+    return -1;
+}
+
+// The name of a map's file without its ending ("BROHDENT"), or "".
+std::string map_file_base(int map)
+{
+    char file[1024]; // as long as a line of a message file can be
+    if (map < 0 || map >= MAP_COUNT || map_get_name_idx(file, map) != 0) {
+        return "";
+    }
+    char* dot = strchr(file, '.');
+    if (dot != NULL) {
+        *dot = '\0';
+    }
+    for (char* at = file; *at != '\0'; at++) {
+        *at = (char)toupper((unsigned char)*at);
+    }
+    return file;
+}
+
+// The floors of a lift, each with where the car goes: `"floors": [{"key":
+// "G", "to": "Brotherhood (BROHDENT)", "file": "BROHDENT", "level": 1,
+// "here": false}, ...]`. `map` and `elevation` say where the asking stands.
+void write_lift_floors(JsonWriter& w, const char* key, int lift, int map, int elevation)
+{
+    char keys[ELEVATOR_LEVEL_MAX];
+    int maps[ELEVATOR_LEVEL_MAX];
+    int elevations[ELEVATOR_LEVEL_MAX];
+    int count = elevator_agent_floors(lift, keys, maps, elevations);
+    int here = elevator_agent_here(lift, map, elevation);
+    w.key(key);
+    w.beginArray();
+    for (int at = 0; at < count; at++) {
+        w.beginObject();
+        w.kstr("key", std::string(1, keys[at]));
+        w.kstr("to", exit_destination(maps[at], elevations[at]));
+        w.kstr("file", map_file_base(maps[at]));
+        w.kint("level", elevations[at] + 1);
+        w.kbool("here", at == here);
+        w.endObject();
+    }
+    w.endArray();
+}
+
 // The people who would see somebody at this container: alive, not of the
 // party, close enough for their eyes and with nothing between them and one
 // of the hexes around it. Which way they face is not asked: they turn and
@@ -3081,6 +3176,12 @@ void write_world(JsonWriter& w, const Request& request)
         if (things[index].kind == "door") {
             w.kbool("open", obj_is_open(obj) != 0);
             w.kbool("locked", obj_is_locked(obj));
+            // A door that runs a script may be somebody's: the script can
+            // tell its owner that it was opened (knowledge/guards.json).
+            std::string doorScript = object_script_name(obj);
+            if (!doorScript.empty()) {
+                w.kstr("script", doorScript);
+            }
             std::set<int>& sides = g_doorAreas[obj];
             w.key("connects");
             w.beginArray();
@@ -3101,6 +3202,11 @@ void write_world(JsonWriter& w, const Request& request)
                     w.endObject();
                 }
                 w.endArray();
+                // Where each floor of this lift leads, by the game's table.
+                int lift = lift_behind(obj);
+                if (lift != -1) {
+                    write_lift_floors(w, "lift_floors", lift, map_get_index_number(), obj->elevation);
+                }
             }
         } else if (things[index].kind == "item" || things[index].kind == "scenery") {
             if (things[index].kind == "item") {
@@ -3412,6 +3518,9 @@ void write_survey(JsonWriter& w)
         std::map<std::string, int> people;
         std::map<std::string, int> creatures;
         std::vector<std::string> passages;
+        // The same ways off the level for code to follow: "via|file|level|key",
+        // file "*world" for the world map and "*town" for the town map.
+        std::set<std::string> links;
         int doors = 0;
         int lockedDoors = 0;
         int containers = 0;
@@ -3420,7 +3529,16 @@ void write_survey(JsonWriter& w)
         count = obj_create_list(-1, elevation, OBJ_TYPE_MISC, &list);
         for (int index = 0; index < count; index++) {
             if (is_exit_grid(list[index])) {
-                exits[exit_destination(list[index]->data.misc.map, list[index]->data.misc.elevation)]++;
+                int toMap = list[index]->data.misc.map;
+                int toElevation = list[index]->data.misc.elevation;
+                exits[exit_destination(toMap, toElevation)]++;
+                if (toMap == -2) {
+                    links.insert("exit|*world|0|");
+                } else if (toMap == -1) {
+                    links.insert("exit|*town|0|");
+                } else if (toMap != mapIndex || toElevation != elevation) {
+                    links.insert("exit|" + map_file_base(toMap) + "|" + std::to_string(toElevation + 1) + "|");
+                }
             }
         }
         if (count > 0) obj_delete_list(list);
@@ -3432,16 +3550,44 @@ void write_survey(JsonWriter& w)
             case SCENERY_TYPE_DOOR:
                 doors++;
                 if (obj_is_locked(obj)) lockedDoors++;
+                if (lift_door(obj)) {
+                    // A lift, with where each of its other floors leads.
+                    int lift = lift_behind(obj);
+                    char keys[ELEVATOR_LEVEL_MAX];
+                    int maps[ELEVATOR_LEVEL_MAX];
+                    int elevations[ELEVATOR_LEVEL_MAX];
+                    int floors = elevator_agent_floors(lift, keys, maps, elevations);
+                    int here = elevator_agent_here(lift, mapIndex, elevation);
+                    std::string text;
+                    for (int at = 0; at < floors; at++) {
+                        if (at == here) {
+                            continue;
+                        }
+                        text += (text.empty() ? "lift: floor '" : ", floor '") + std::string(1, keys[at]) + "' to "
+                            + (maps[at] == mapIndex ? ("level " + std::to_string(elevations[at] + 1)) : exit_destination(maps[at], elevations[at]));
+                        links.insert("lift|" + map_file_base(maps[at]) + "|" + std::to_string(elevations[at] + 1) + "|" + std::string(1, keys[at]));
+                    }
+                    if (!text.empty()) {
+                        passages.push_back(text);
+                    }
+                }
                 break;
             case SCENERY_TYPE_STAIRS: {
                 int destMap = obj->data.scenery.stairs.destinationMap;
                 int destElevation = builtTileGetElevation(obj->data.scenery.stairs.destinationBuiltTile);
+                if (destElevation < 0 || destElevation >= ELEVATION_COUNT) {
+                    // Stairs with no end in the map's data: a script moves
+                    // whoever uses them (the atlas gets that from the scripts).
+                    break;
+                }
                 passages.push_back("stairs to " + (destMap > 0 && destMap != mapIndex ? exit_destination(destMap, destElevation) : ("level " + std::to_string(destElevation + 1))));
+                links.insert("stairs|" + map_file_base(destMap > 0 ? destMap : mapIndex) + "|" + std::to_string(destElevation + 1) + "|");
                 break;
             }
             case SCENERY_TYPE_LADDER_UP:
             case SCENERY_TYPE_LADDER_DOWN:
                 passages.push_back("ladder to level " + std::to_string(builtTileGetElevation(obj->data.scenery.ladder.destinationBuiltTile) + 1));
+                links.insert("ladder|" + map_file_base(mapIndex) + "|" + std::to_string(builtTileGetElevation(obj->data.scenery.ladder.destinationBuiltTile) + 1) + "|");
                 break;
             case SCENERY_TYPE_ELEVATOR:
                 passages.push_back("elevator");
@@ -3465,8 +3611,21 @@ void write_survey(JsonWriter& w)
         if (count > 0) obj_delete_list(list);
 
         // The things of the level that run a script, by the script: where
-        // a thing stands that a skill or an item can be used on.
+        // a thing stands that a skill or an item can be used on. People
+        // too: the ways a task can be finished name a person's script
+        // (knowledge/tasks.json), and where it stands is asked here.
         std::map<std::string, int> scripted;
+        count = obj_create_list(-1, elevation, OBJ_TYPE_CRITTER, &list);
+        for (int index = 0; index < count; index++) {
+            if (list[index] == obj_dude) {
+                continue;
+            }
+            std::string script = object_script_name(list[index]);
+            if (!script.empty()) {
+                scripted[script]++;
+            }
+        }
+        if (count > 0) obj_delete_list(list);
         count = obj_create_list(-1, elevation, OBJ_TYPE_ITEM, &list);
         for (int index = 0; index < count; index++) {
             if (item_get_type(list[index]) == ITEM_TYPE_CONTAINER) {
@@ -3490,6 +3649,16 @@ void write_survey(JsonWriter& w)
         }
         if (count > 0) obj_delete_list(list);
 
+        // The scripts that wait on a piece of floor (they are no object):
+        // a way to another map is often one of these - stairs down into a
+        // cellar that the map's data knows nothing of.
+        for (Script* spatial = scr_find_first_at(elevation); spatial != NULL; spatial = scr_find_next_at()) {
+            std::string script = script_name_at(spatial->scr_script_idx & 0xFFFFFF);
+            if (!script.empty()) {
+                scripted[script]++;
+            }
+        }
+
         if (exits.empty() && people.empty() && creatures.empty() && passages.empty() && doors == 0 && containers == 0 && items == 0) {
             continue;
         }
@@ -3508,6 +3677,22 @@ void write_survey(JsonWriter& w)
         w.beginArray();
         for (size_t index = 0; index < passages.size(); index++) {
             w.vstr(passages[index]);
+        }
+        w.endArray();
+        w.key("links");
+        w.beginArray();
+        for (std::set<std::string>::iterator it = links.begin(); it != links.end(); ++it) {
+            size_t first = it->find('|');
+            size_t second = it->find('|', first + 1);
+            size_t third = it->find('|', second + 1);
+            w.beginObject();
+            w.kstr("via", it->substr(0, first));
+            w.kstr("file", it->substr(first + 1, second - first - 1));
+            w.kint("level", atoi(it->substr(second + 1, third - second - 1).c_str()));
+            if (third + 1 < it->size()) {
+                w.kstr("key", it->substr(third + 1));
+            }
+            w.endObject();
         }
         w.endArray();
         w.key("people");
@@ -3763,6 +3948,9 @@ void build_observation(JsonWriter& w, const Request& request)
         w.endArray();
         if (here >= 0) {
             w.kstr("here", std::string(1, keys[here]));
+        }
+        if (elevator_agent_lift() != -1) {
+            write_lift_floors(w, "floors", elevator_agent_lift(), map_get_index_number(), map_elevation);
         }
         w.endObject();
     }

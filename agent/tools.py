@@ -617,11 +617,36 @@ def into_lift(ctx, door):
                                   "use it again once it is unlocked." % target)
         step = bridge.call("use", obj=target)
         said += step.get("messages") or []
-        after = next((obj for obj in bridge.observe(map=False).get("objects", []) if obj["id"] == target), None)
+        # The door swings open a moment after it is used (from next to it
+        # the action is over before the door is).
+        after = None
+        for _wait in range(8):
+            after = next((obj for obj in bridge.observe(map=False).get("objects", []) if obj["id"] == target), None)
+            if after is None or after.get("open") or not step.get("ok"):
+                break
+            time.sleep(0.2)
         if not step.get("ok") or after is None or not after.get("open"):
             return Outcome(False, "FAILED: the lift's door #%d does not open. Game says: %s" % (target, " / ".join(said) or step.get("error") or "nothing"))
+        now = bridge.observe(map=False)
     for floor in current.get("lift") or door.get("lift") or []:
         answer = None
+        # The panel comes up on the step INTO the car. A character that
+        # already stands there (the panel was closed with escape) is walked
+        # out past the door first: a second `use` from inside brought no
+        # panel, and the lift was written off as one that does not run.
+        stands = (now.get("player") or {}).get("tile")
+        reach = max(1, floor.get("radius", 0))
+        if stands is not None and current.get("tile") is not None and combat.hexes(stands, floor["tile"]) <= reach:
+            outside = sorted((combat.hexes(tile, current["tile"]), tile) for tile in (
+                current["tile"] + row * 200 + column for row in range(-6, 7) for column in range(-6, 7))
+                if 0 <= tile < 40000 and reach + 2 <= combat.hexes(tile, floor["tile"]) <= reach + 5 and combat.hexes(tile, current["tile"]) <= 4)
+            for _far, tile in outside[:16]:
+                if bridge.call("move_to", tile=tile).get("ok"):
+                    moved = (bridge.observe(map=False).get("player") or {}).get("tile")
+                    if moved is not None and combat.hexes(moved, floor["tile"]) > reach:
+                        break
+            if bridge.observe(map=False).get("mode") == "elevator":
+                return Outcome(True, LIFT_OPEN)
         for _leg in range(6):
             answer = bridge.call("move_to", tile=floor["tile"])
             if not answer.get("ok") or answer.get("mode") != "map" or (answer.get("info") or {}).get("arrived", True):
@@ -677,6 +702,15 @@ def walk(ctx, target, target_area):
             break
         if door.get("locked"):
             return Outcome(False, "FAILED: the way is blocked by a LOCKED door: #%d %s (try use_skill lockpick on it, or find a key or another way)" % (door["id"], door["name"]))
+        heard = ctx["knowledge"].listener(current, door) if ctx.get("knowledge") is not None else None
+        if heard is not None:
+            # The door of somebody's quarters: its script tells the owner
+            # that it was opened, seen or not, and the owner's script answers.
+            # Opened "on the way" to a locker it brought the man of the
+            # Brotherhood out six times in one game.
+            return Outcome(False, "FAILED: the way leads through #%d %s, and its opening is heard by %s (the game's files), seen or not: he %s. Code does "
+                                  "not open such a door on the way. If you were let in there, open it yourself with use(id=%d); otherwise give that "
+                                  "room up." % (door["id"], door["name"], heard[0].get("name", "somebody"), ctx["knowledge"].guard_text(heard[1]), door["id"]))
         # Walk up to the door, then open it.
         for _leg in range(20):
             step = bridge.call("move_to", obj=door["id"])
