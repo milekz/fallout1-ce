@@ -680,6 +680,8 @@ def render(obs, world=None, opts=None):
             lines += ["  " + _companion_line(c, obs.get("player")) for c in friends]
         if opts.get("wear_lines") and not combat.get("active"):
             lines += opts["wear_lines"]
+        if opts.get("hold_lines") and not combat.get("active"):
+            lines += opts["hold_lines"]
         if critters:
             lines.append("CRITTERS (nearest first, %d in total):" % len(critters))
             lines += ["  " + _critter_line(c, area_alias, combat.get("active"), opts.get("combat_detail", False), opts.get("critter_note")) for c in critters[:limit]]

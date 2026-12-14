@@ -616,6 +616,12 @@ struct ActionState {
     // The thing being acted on: its own animation (a door swinging open) is
     // part of the action. Only ever compared, never dereferenced.
     Object* target;
+    // A walk outside a fight: the hex its leg was to end on, with the map and
+    // the level it was started on (-1: the action is no such walk).
+    int legEnd;
+    int legMap;
+    int legElevation;
+    int legLeft;
 };
 
 ActionState g_action;
@@ -2379,6 +2385,8 @@ void write_travel(JsonWriter& w)
     w.endObject();
 }
 
+std::vector<int> g_watchedGvars;
+
 void write_gvar_changes(JsonWriter& w)
 {
     if (game_global_vars == NULL || num_game_global_vars <= 0) {
@@ -2403,6 +2411,23 @@ void write_gvar_changes(JsonWriter& w)
     w.endArray();
 
     g_gvars.assign(game_global_vars, game_global_vars + num_game_global_vars);
+
+    // The variables of the game the other side asked to be told by value
+    // (`watch_gvars`): the ones a thing on the map goes by - a force field
+    // that stands for as long as its base's alarm does.
+    if (!g_watchedGvars.empty()) {
+        w.key("gvars");
+        w.beginObject();
+        for (size_t index = 0; index < g_watchedGvars.size(); index++) {
+            int number = g_watchedGvars[index];
+            if (number >= 0 && number < num_game_global_vars) {
+                char name[16];
+                snprintf(name, sizeof(name), "%d", number);
+                w.kint(name, game_global_vars[number]);
+            }
+        }
+        w.endObject();
+    }
 }
 
 void write_combat_numbers(JsonWriter& w, Object* critter)
@@ -2578,6 +2603,16 @@ void write_combat_numbers(JsonWriter& w, Object* critter)
     w.endObject();
 }
 
+// The scripts whose things are listed in the state whatever they are made
+// from (`watch_scripts`).
+std::set<std::string> g_watchedScripts;
+std::string object_script_name(Object* obj);
+
+bool script_is_watched(Object* obj)
+{
+    return !g_watchedScripts.empty() && obj->sid != -1 && g_watchedScripts.count(object_script_name(obj)) != 0;
+}
+
 void collect_world(int elevation, std::vector<WorldEntry>& critters, std::vector<WorldEntry>& things)
 {
     Object* dude = obj_dude;
@@ -2654,8 +2689,12 @@ void collect_world(int elevation, std::vector<WorldEntry>& critters, std::vector
             entry.symbol = '>';
             break;
         default:
-            // Plain scenery is listed only when it reacts to being used.
-            if (obj->sid == -1 || !proto_action_can_use(obj->pid)) {
+            // Plain scenery is listed only when it reacts to being used - to
+            // a hand, by what it is made from, or to a skill or an item, by
+            // its script being one the other side asked for (`watch_scripts`:
+            // the post of a force field's emitter answers a tool and is no
+            // thing a hand can use; unlisted, it could not be pointed at).
+            if (obj->sid == -1 || (!proto_action_can_use(obj->pid) && !script_is_watched(obj))) {
                 continue;
             }
             entry.kind = "scenery";
@@ -2666,6 +2705,26 @@ void collect_world(int elevation, std::vector<WorldEntry>& critters, std::vector
     }
     if (count > 0) {
         obj_delete_list(list);
+    }
+
+    // The same for a piece of wall that carries such a script.
+    if (!g_watchedScripts.empty()) {
+        count = obj_create_list(-1, elevation, OBJ_TYPE_WALL, &list);
+        for (int index = 0; index < count; index++) {
+            Object* obj = list[index];
+            if (obj->sid == -1 || (obj->flags & OBJECT_HIDDEN) != 0 || !script_is_watched(obj)) {
+                continue;
+            }
+            WorldEntry entry;
+            entry.obj = obj;
+            entry.dist = obj_dist(dude, obj);
+            entry.kind = "scenery";
+            entry.symbol = '*';
+            things.push_back(entry);
+        }
+        if (count > 0) {
+            obj_delete_list(list);
+        }
     }
 
     std::sort(critters.begin(), critters.end(), entry_closer);
@@ -3734,6 +3793,16 @@ void write_survey(JsonWriter& w)
             }
         }
         if (count > 0) obj_delete_list(list);
+        // (A piece of wall can carry a script too: the post of a force
+        // field's emitter, which answers a tool.)
+        count = obj_create_list(-1, elevation, OBJ_TYPE_WALL, &list);
+        for (int index = 0; index < count; index++) {
+            std::string script = object_script_name(list[index]);
+            if (!script.empty()) {
+                scripted[script]++;
+            }
+        }
+        if (count > 0) obj_delete_list(list);
 
         // The scripts that wait on a piece of floor (they are no object):
         // a way to another map is often one of these - stairs down into a
@@ -4297,6 +4366,7 @@ void begin_action(const Request& request, unsigned int minMs, unsigned int maxMs
     g_action.extra.clear();
     g_action.messageSeq = g_messageSeq;
     g_action.target = NULL;
+    g_action.legEnd = -1;
     g_running = true;
 }
 
@@ -4641,6 +4711,12 @@ bool start_route(int goal, bool run, std::string& error, int maxSteps = 0)
     }
 
     g_action.extra = std::string("{\"arrived\":") + (chosen == last && cutOff == 0 ? "true" : "false") + ",\"remaining\":" + std::to_string(last - chosen + cutOff) + "}";
+    if (!isInCombat()) {
+        g_action.legEnd = route[chosen];
+        g_action.legMap = map_get_index_number();
+        g_action.legElevation = dude->elevation;
+        g_action.legLeft = last - chosen;
+    }
     return true;
 }
 
@@ -5303,6 +5379,13 @@ void execute_world_now(const Request& request)
         } else if (type == ITEM_TYPE_WEAPON || type == ITEM_TYPE_MISC) {
             item_remove_mult(dude, item, 1);
             int rc = proto_action_can_use(item->pid) ? protinst_use_item(dude, item) : protinst_use_item_on(dude, dude, item);
+            // What the thing changed is shown by the map at once, as when it
+            // is used from a hand on the game's own bar (obj_use_item ends
+            // with the same call). Without it a radio that had just sent the
+            // code for the force fields left them standing until the map's
+            // next look at itself - half a minute of real time, which a
+            // game that stands still between orders does not have.
+            scr_exec_map_update_scripts();
             if (rc == 1) {
                 obj_connect(item, dude->tile, dude->elevation, NULL);
                 obj_destroy(item);
@@ -6712,6 +6795,140 @@ void handle_request(const Request& request)
         return;
     }
 
+    if (cmd == "watch_scripts") {
+        // Which scripts' things every state is to list from now on, whatever
+        // they are made from: their names in one string, commas between.
+        g_watchedScripts.clear();
+        std::string names = request.str("names");
+        size_t at = 0;
+        while (at < names.size() && g_watchedScripts.size() < 400) {
+            size_t comma = names.find(',', at);
+            std::string one = names.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            if (!one.empty()) {
+                g_watchedScripts.insert(one);
+            }
+            if (comma == std::string::npos) {
+                break;
+            }
+            at = comma + 1;
+        }
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kint("watched", (long long)g_watchedScripts.size());
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "watch_gvars") {
+        // Which variables of the game every state is to give by value from
+        // now on: their numbers in one string, commas between.
+        g_watchedGvars.clear();
+        std::string numbers = request.str("index");
+        size_t at = 0;
+        while (at < numbers.size() && g_watchedGvars.size() < 64) {
+            size_t comma = numbers.find(',', at);
+            std::string one = numbers.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            if (!one.empty()) {
+                g_watchedGvars.push_back(atoi(one.c_str()));
+            }
+            if (comma == std::string::npos) {
+                break;
+            }
+            at = comma + 1;
+        }
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.kint("watched", (long long)g_watchedGvars.size());
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
+    if (cmd == "debug_find") {
+        // A testing aid: where on the loaded map (all its levels) an item of
+        // `pid` lies - on the floor, in a container or in somebody's bag -
+        // and where the things stand whose script is `script`.
+        if (getenv("FALLOUT_AGENT_DEBUG") == NULL || !in_game()) {
+            send_error(id, "not available");
+            return;
+        }
+        int wantedPid = request.num("pid", -1);
+        std::string wantedScript = request.str("script");
+        JsonWriter w;
+        w.beginObject();
+        w.kint("id", id);
+        w.kbool("ok", true);
+        w.key("found");
+        w.beginArray();
+        // (`script` "*": every thing that has a script at all.)
+        static const int kinds[] = { OBJ_TYPE_CRITTER, OBJ_TYPE_ITEM, OBJ_TYPE_SCENERY, OBJ_TYPE_WALL, OBJ_TYPE_MISC };
+        for (int elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
+            for (int kind = 0; kind < 5; kind++) {
+                Object** list;
+                int count = obj_create_list(-1, elevation, kinds[kind], &list);
+                for (int index = 0; index < count; index++) {
+                    Object* obj = list[index];
+                    std::string scriptName = wantedScript.empty() ? std::string() : object_script_name(obj);
+                    if (!wantedScript.empty() && !scriptName.empty() && (scriptName == wantedScript || wantedScript == "*")) {
+                        w.beginObject();
+                        w.kstr("what", "script");
+                        w.kstr("script", scriptName.c_str());
+                        w.kint("level", elevation + 1);
+                        w.kint("tile", obj->tile);
+                        w.kint("obj", handle_of(obj));
+                        w.kstr("name", object_name(obj));
+                        w.kint("pid", obj->pid);
+                        w.endObject();
+                    }
+                    if (wantedPid < 0) {
+                        continue;
+                    }
+                    if (kinds[kind] == OBJ_TYPE_ITEM && obj->pid == wantedPid) {
+                        w.beginObject();
+                        w.kstr("what", "floor");
+                        w.kint("level", elevation + 1);
+                        w.kint("tile", obj->tile);
+                        w.kint("obj", handle_of(obj));
+                        w.endObject();
+                    }
+                    bool holds = kinds[kind] == OBJ_TYPE_CRITTER
+                        || (kinds[kind] == OBJ_TYPE_ITEM && item_get_type(obj) == ITEM_TYPE_CONTAINER);
+                    if (!holds) {
+                        continue;
+                    }
+                    Inventory* held = &(obj->data.inventory);
+                    for (int item = 0; item < held->length; item++) {
+                        if (held->items[item].item->pid != wantedPid) {
+                            continue;
+                        }
+                        w.beginObject();
+                        w.kstr("what", kinds[kind] == OBJ_TYPE_CRITTER ? "carried" : "container");
+                        w.kint("level", elevation + 1);
+                        w.kint("tile", obj->tile);
+                        w.kint("obj", handle_of(obj));
+                        w.kstr("holder", object_name(obj));
+                        w.kstr("holder_script", object_script_name(obj).c_str());
+                        w.kint("qty", held->items[item].quantity);
+                        if (kinds[kind] == OBJ_TYPE_ITEM) {
+                            w.kbool("locked", obj_is_locked(obj));
+                        }
+                        w.endObject();
+                    }
+                }
+                if (count > 0) obj_delete_list(list);
+            }
+        }
+        w.endArray();
+        w.endObject();
+        net_send(w.s);
+        return;
+    }
+
     if (cmd == "debug_tile") {
         if (getenv("FALLOUT_AGENT_DEBUG") == NULL || !in_game()) {
             send_error(id, "not available");
@@ -7348,6 +7565,18 @@ void finish_action(bool timedOut)
     }
     w.kstr("mode", kModeNames[current_mode()]);
     w.kbool("human", g_human);
+    if (g_action.legEnd >= 0 && !g_action.failed && obj_dude != NULL && current_mode() == AGENT_MODE_MAP && !isInCombat()
+        && map_get_index_number() == g_action.legMap && obj_dude->elevation == g_action.legElevation
+        && obj_dude->tile != g_action.legEnd) {
+        // The leg was cut short: a blow (a trap in the floor, a field that
+        // hurts) or somebody stepping into the way stops the game's walk
+        // where it is, and the walk said "arrived" before it began. Told as
+        // it is, so that the caller walks on instead of taking a hex in the
+        // middle of the corridor for the place asked for.
+        g_action.extra = std::string("{\"arrived\":false,\"cut_short\":true,\"remaining\":")
+            + std::to_string(g_action.legLeft + tile_dist(obj_dude->tile, g_action.legEnd)) + "}";
+    }
+    g_action.legEnd = -1;
     if (!g_action.extra.empty()) {
         w.key("info");
         w.raw(g_action.extra);

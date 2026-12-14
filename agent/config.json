@@ -162,6 +162,10 @@
     "stop_after_same_place": 3,
     "comment": "One death can be bad luck: the models load a save and play on. After this many deaths on the same map the run stops, so that the cause can be looked into; 0 never stops. Every death writes death-step-N.txt in the run folder. The game's own ending when Vault 13 runs out of water (no death: the game goes back to the main menu) is counted the same way, all such endings together, and writes gameover-step-N.txt."
   },
+  "stall": {
+    "stop_after_decisions": 500,
+    "comment": "A game that gains no ground for this many decisions stops itself to be looked into, as one that dies three times in one place does; 0 never stops. Ground is a task taken or finished, a place seen for the first time, or a new level of the character - experience alone is none. The count starts anew each time the program is started, so a resumed game gets the full length again. Measured on one long game: every stretch longer than this was a game circling (two of them in the Military Base), and the longest stretch of honest play was 469."
+  },
   "water": {
     "refuse_hopeless_trips": true,
     "comment": "The models are shown how many days of walking every known town is away (TRAVEL TIME, counted by the game itself, random encounters not included) next to the days of water Vault 13 has left. With refuse_hopeless_trips, travel_to does not start a walk that takes longer than the water lasts: the game would end on the road."

@@ -393,10 +393,46 @@ def execute(name, args, ctx):
         return outcome
 
     if name == "use_item":
+        # An item that flips a variable things of this level stand by, used
+        # while they are down, puts them back up: said once, done when asked
+        # again. (A radio that drops a base's force fields raises them at
+        # the next use, and a game used it five times running.)
+        flip = ctx["knowledge"].flip_back(obs, need_int("pid")) if ctx.get("knowledge") is not None and need_int("pid") is not None else None
+        asked = (ctx.get("state") or {}).get("flip_asked") if isinstance(ctx.get("state"), dict) else None
+        place = "%s/%s" % ((obs.get("map") or {}).get("file"), (obs.get("map") or {}).get("level"))
+        if flip is not None and asked != [need_int("pid"), place]:
+            if isinstance(ctx.get("state"), dict):
+                ctx["state"]["flip_asked"] = [need_int("pid"), place]
+            return Outcome(False, "NOT USED: this item FLIPS game variable %d, and it is %d now - %s %s DOWN at this very moment. Using it now would put %s back "
+                                  "UP. Walk on; use it again only after the variable has gone back by itself (a new arrival on this map). If raising them is "
+                                  "what you want, call use_item again." % (flip[0], flip[1], ", ".join(flip[2][:3]), "is" if len(flip[2]) == 1 else "are",
+                                                                         "it" if len(flip[2]) == 1 else "them"))
+        if isinstance(ctx.get("state"), dict) and ctx["state"].get("flip_asked") and flip is None:
+            ctx["state"].pop("flip_asked", None)
         return call("use_item", item=need_int("pid"))
 
     if name == "use_item_on":
-        return call("use_item_on", item=need_int("pid"), obj=need_int("id"))
+        target = need_int("id")
+        thing = next((item for item in obs.get("critters", []) + obs.get("objects", []) if item["id"] == target), None) if target is not None else None
+        if thing is not None and thing.get("dist", 0) > 4 and obs["mode"] == "map":
+            reached = walk(ctx, {"obj": target}, thing.get("area"))
+            if not reached.ok and "already next" not in reached.text:
+                return Outcome(False, "FAILED: could not get to #%d, so NOTHING WAS USED on it (no try, no roll): %s" % (target, reached.text))
+            if bridge.observe(map=False)["mode"] != "map":
+                return Outcome(True, "interrupted on the way: " + reached.text)
+        answer = bridge.call("use_item_on", item=need_int("pid"), obj=target)
+        outcome = Outcome(bool(answer.get("ok")), _answer_text(answer))
+        if (answer.get("ok") and not answer.get("timeout") and not answer.get("messages") and thing is not None and thing.get("kind") != "critter"
+                and answer.get("mode") in (None, "map")):
+            # The game answers every item used on a thing with a line ("That
+            # does nothing" at the least). None means the item never touched
+            # it: no floor leads next to the thing from where the character
+            # stands. "done" for that was read as a try - ten "tries" of a
+            # tool on a terminal behind a wall, and a plan built on them.
+            return Outcome(False, "FAILED: the game said NOTHING, so the item was NOT USED on #%d at all (no try, no roll): the character did not get "
+                                  "next to it - no floor leads there from here, or something stands in the way. go_to(id=%d) tells which; "
+                                  "repeating this from here changes nothing." % (target, target))
+        return outcome
 
     if name == "equip":
         return call("equip", item=need_int("pid"))
@@ -646,16 +682,25 @@ def into_lift(ctx, door):
         if current.get("locked"):
             return Outcome(False, "FAILED: the lift's door #%d is LOCKED. It opens to a key or to use_skill lockpick (where nobody minds); "
                                   "use it again once it is unlocked." % target)
-        step = bridge.call("use", obj=target)
-        said += step.get("messages") or []
-        # The door swings open a moment after it is used (from next to it
-        # the action is over before the door is).
         after = None
-        for _wait in range(8):
-            after = next((obj for obj in bridge.observe(map=False).get("objects", []) if obj["id"] == target), None)
-            if after is None or after.get("open") or not step.get("ok"):
+        for _again in range(3):
+            step = bridge.call("use", obj=target)
+            said += step.get("messages") or []
+            # The door swings open a moment after it is used (from next to it
+            # the action is over before the door is).
+            for _wait in range(8):
+                after = next((obj for obj in bridge.observe(map=False).get("objects", []) if obj["id"] == target), None)
+                if after is None or after.get("open") or not step.get("ok"):
+                    break
+                time.sleep(0.2)
+            # A blow on the way to the door (a trap in the floor, a field that
+            # hurts) stops the character short of it and the door is never
+            # touched: that is no door that "does not open" - up to it again.
+            if after is None or after.get("open") or not step.get("ok") or bridge.observe(map=False).get("mode") != "map":
                 break
-            time.sleep(0.2)
+            if not any("hit" in str(line).lower() for line in step.get("messages") or []):
+                break
+            walk(ctx, {"obj": target}, door.get("area"))
         if not step.get("ok") or after is None or not after.get("open"):
             return Outcome(False, "FAILED: the lift's door #%d does not open. Game says: %s" % (target, " / ".join(said) or step.get("error") or "nothing"))
         now = bridge.observe(map=False)
@@ -714,8 +759,24 @@ def walk(ctx, target, target_area):
     answer = None
     sliding = 0   # tries left to wait for a door another thing has just opened: it is in the way until it has slid aside
     settling = 8  # the same for a door the walk did not open itself, found open on the way with no way through yet
+    # A leg cut short on the map screen (a blow from a trap in the floor or
+    # from a field that hurts stops the game's walk where it is): walked on,
+    # for as long as each try moves the character and the blows stay small.
+    cuts, stood, last_tile, hurt = 0, 0, None, None
+    health = (ctx.get("obs") or {}).get("player") or {}
     for _ in range(60):
         answer = bridge.call("move_to", **target)
+        if answer.get("ok") and answer.get("mode") == "map" and (answer.get("info") or {}).get("cut_short"):
+            cuts += 1
+            now = (bridge.observe(map=False).get("player") or {})
+            stood = stood + 1 if now.get("tile") == last_tile else 0
+            last_tile = now.get("tile")
+            start_hp, hp, top = health.get("hp"), now.get("hp"), now.get("max_hp") or health.get("max_hp")
+            if isinstance(start_hp, int) and isinstance(hp, int) and isinstance(top, int) and top > 0 and (start_hp - hp) * 4 >= top:
+                hurt = (start_hp, hp, top)
+            if hurt or stood >= 2 or cuts >= 16:
+                break
+            continue
         if sliding and not answer.get("ok") and answer.get("mode") == "map" and "no path" in answer.get("error", ""):
             # (The game stands still between commands: it is "wait" that lets the door finish sliding.)
             sliding -= 1
@@ -793,6 +854,13 @@ def walk(ctx, target, target_area):
     if answer.get("mode") not in (None, "map") and not (answer.get("info") or {}).get("arrived", True):
         said = " / ".join((answer.get("messages") or [])[-6:])
         text = "INTERRUPTED on the way: the walk did not finish, the screen is now '%s'%s" % (answer["mode"], ". Game says: " + said if said else "")
+    elif answer.get("ok") and (answer.get("info") or {}).get("cut_short"):
+        said = " / ".join((answer.get("messages") or [])[-4:])
+        text = ("NOT THERE YET (%s hexes left): the walk was cut short %d time%s on the way%s%s. Something on this way stops the walk - a blow from "
+                "the floor or from a field, or somebody stepping in. %s" % (
+                    (answer.get("info") or {}).get("remaining", "?"), cuts, "" if cuts == 1 else "s",
+                    " and the blows took HP %d -> %d of %d" % hurt if hurt else "", ". Game says: " + said if said else "",
+                    "Heal or take another way before walking on." if hurt else "Call go_to again to walk on."))
     elif answer.get("ok") and not (answer.get("info") or {}).get("arrived", True):
         text = "still on the way (%s hexes left); call go_to again" % (answer.get("info") or {}).get("remaining", "?")
     elif answer.get("ok") and (answer.get("info") or {}).get("talk_spot"):
@@ -813,6 +881,8 @@ def walk(ctx, target, target_area):
                 text = "FAILED: that place is behind a LOCKED door. Unless the door is yours to open (a key, or nobody near to mind the lockpick), give it up."
     if opened:
         text += " (opened on the way: %s)" % ", ".join(opened)
+    if answer.get("ok") and answer.get("mode") == "map" and (answer.get("info") or {}).get("cut_short"):
+        return Outcome(False, text)
     return Outcome(bool(answer.get("ok")), text)
 
 

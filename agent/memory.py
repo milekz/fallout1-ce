@@ -549,6 +549,205 @@ class Knowledge:
             return None
         return "THE GAME'S FILES: " + ". ".join(parts)
 
+    # ---- what keeps itself as it is (locks.json, "holds" and "switches")
+
+    WHEN = {"use_p_proc": "used by hand (use)", "use_obj_on_p_proc": "when an item is used on it (use_item_on)", "use_skill_on_p_proc": "when a skill is used on it",
+            "talk_p_proc": "talked to", "damage_p_proc": "when it is damaged", "destroy_p_proc": "when it is destroyed", "spatial_p_proc": "when its ground is stepped on",
+            "map_enter_p_proc": "when its map is entered", "timed_event_p_proc": "on a timer of its own", "critter_p_proc": "by itself", "combat_p_proc": "in a fight with it"}
+
+    def watched_flags(self):
+        """The variables of the game the things of `holds` go by, and the
+        ones their switches read: the game is asked to tell these by value."""
+        locks = self.locks or {}
+        found = set()
+        for kept in (locks.get("holds") or {}).values():
+            for part in kept.values():
+                found.update(rule[0] for kind in ("shown", "hidden") for rule in part.get(kind) or [])
+                found.update(one for rule in part.get("sets") or [] for one in (rule[0], rule[2]))
+        for number, entry in (locks.get("switches") or {}).items():
+            found.add(int(number))
+            found.update(need["flag"] for one in entry.get("by") or [] for need in one.get("needs") or [])
+        return sorted(found)
+
+    def answering_scripts(self):
+        """The scripts of the things that answer a skill or an item used on
+        them (locks.json, "answers"): the game is asked to list these."""
+        return sorted(((self.locks or {}).get("answers") or {}).keys())
+
+    def held_up(self, obs, thing):
+        """The scripts of the things that keep themselves up and that this
+        thing is, or works: [script]."""
+        locks = self.locks or {}
+        holds = locks.get("holds") or {}
+        script = self._script(thing.get("script"))
+        if not holds or not script:
+            return []
+        found = [script] if script in holds else []
+        for deed in (locks.get("works") or {}).get(script) or []:
+            found += [target for target in deed.get("of") or [] if target in holds and target not in found]
+        return found
+
+    def hold_note(self, obs, thing):
+        """The short word for the line of a thing: what it switches is put
+        back by that thing's own script while a variable of the game holds -
+        and whether it holds now. The whole of it is in `hold_lines`."""
+        locks = self.locks or {}
+        held = self.held_up(obs, thing)
+        if not held:
+            return None
+        values = obs.get("gvars") or {}
+        script = self._script(thing.get("script"))
+        for base in held:
+            for number, value in ((locks.get("holds") or {})[base].get("update") or {}).get("shown") or []:
+                now = values.get(str(number))
+                what = "IT" if base == script else "WHAT IT SWITCHES"
+                if now is None:
+                    return ("THE GAME'S FILES: %s KEEPS ITSELF UP by its own script while game variable %d is %d (see WHAT KEEPS ITSELF UP ON THIS LEVEL)" % (what, number, value))
+                if now == value:
+                    return ("THE GAME'S FILES: %s KEEPS ITSELF UP - its own script puts it back the moment anything is used, while game variable %d is %d, AND IT "
+                            "IS %d NOW: no skill and no item used here opens the way, whatever the game says of the try (see WHAT KEEPS ITSELF UP ON THIS LEVEL)" % (
+                                what, number, value, now))
+                return "THE GAME'S FILES: %s keeps itself up only while game variable %d is %d; it is %d now, so it is not held up" % (what, number, value, now)
+        return None
+
+    def hold_lines(self, obs, player=None):
+        """The block of the page for things of this level that keep
+        themselves as they are by their own scripts: under which value of a
+        variable of the game they stand, what that value is now, and what
+        the game's files give as the ways to change it - with where each
+        stands and whether the character carries what it takes. A force
+        field of an alarmed base answered a tool with "you temporarily
+        disable the force field emitter" a hundred times and stood."""
+        locks = self.locks or {}
+        holds = locks.get("holds") or {}
+        if not holds:
+            return []
+        values = obs.get("gvars") or {}
+        names = locks.get("flag_names") or {}
+        bag = (player or obs.get("player") or {}).get("inventory") or []
+
+        def flag(number):
+            name = names.get(str(number))
+            return "game variable %d%s" % (number, " (%s in the game's list)" % name if name else "")
+
+        def place(spots):
+            return " or ".join(self.place_name(os.path.splitext(spot["file"])[0].upper(), spot["level"]) for spot in spots[:2])
+
+        groups = {}   # (flag, value held at) -> [(the thing of the page, the script that keeps itself)]
+        for thing in obs.get("objects") or []:
+            for base in self.held_up(obs, thing):
+                for number, value in (holds[base].get("update") or {}).get("shown") or []:
+                    groups.setdefault((number, value), []).append((thing, base))
+        lines = []
+        for (number, value), members in sorted(groups.items()):
+            down = sorted(set(low for _thing, base in members for one, low in (holds[base].get("update") or {}).get("hidden") or [] if one == number))
+            now = values.get(str(number))
+            things = []
+            for thing, base in members:
+                label = "#%d %s" % (thing["id"], thing.get("name", "thing"))
+                if label not in things:
+                    things.append(label)
+            what = sorted(set((locks.get("what") or {}).get(base) or base for _thing, base in members))
+            text = ("  - %s (worked from %s) %s put back by %s own script%s at the map's every look at itself - the game takes one right after ANY item or skill is used on "
+                    "anything - for as long as %s is %d." % (", ".join(what[:3]), ", ".join(things[:4]), "is" if len(what) == 1 else "are",
+                                                               "its" if len(what) == 1 else "their", "" if len(what) == 1 else "s", flag(number), value))
+            if now is not None:
+                text += (" IT IS %d NOW: every try on the emitter is undone in the same moment, and 'disabled' in the game's answer opens nothing." % now if now == value
+                         else " It is %d now: nothing holds %s up." % (now, "it" if len(what) == 1 else "them"))
+            if down:
+                text += " %s only while it is %s." % ("It is down" if len(what) == 1 else "They are down", " or ".join(str(low) for low in down))
+            lines.append(text)
+            # Who changes that variable, by the game's files.
+            ways = []
+            for one in ((locks.get("switches") or {}).get(str(number)) or {}).get("by") or []:
+                if one.get("person") or (down and not any(low in one.get("values") or [] for low in down)):
+                    continue
+                carried = next((item for item in bag if self._script(item.get("script")) == one["script"]), None)
+                lying = next((obj for obj in obs.get("objects") or [] if obj.get("kind") == "item" and self._script(obj.get("script")) == one["script"]), None)
+                how = " or ".join(self.WHEN.get(when, when) for when in one.get("when") or []) or "by its script"
+                does = "flips it between %s" % " and ".join(str(low) for low in one["values"]) if len(one.get("values") or []) > 1 else "sets it to %s" % (one.get("values") or ["?"])[0]
+                if carried is not None:
+                    way = "the %s IN YOUR BAG - use_item(pid=%d) %s" % (carried.get("name", "item"), carried.get("pid", 0), does)
+                    if len(one.get("values") or []) > 1 and now is not None:
+                        # (A switch that flips: said by what the NEXT use would do, since a
+                        # second use undoes the first - a game flipped it five times running.)
+                        way += (" - ONE use now takes %s down; a second use would put %s back" % (("it", "it") if len(what) == 1 else ("them", "them")) if now == value
+                                else " - %s down NOW: DO NOT use it again here, the next use would put %s back up" % (("it is", "it") if len(what) == 1 else ("they are", "them")))
+                elif lying is not None:
+                    way = "#%d %s lying %d hexes %s on this level (pick it up; use_item then %s)" % (lying["id"], lying["name"], lying.get("dist", 0), lying.get("dir", "?"), does)
+                elif one.get("at"):
+                    way = "the thing with the script '%s' (\"%s\") at %s, %s: it %s" % (one["script"], one.get("what", ""), place(one["at"]), how, does)
+                elif not set(one.get("when") or []) - {"use_p_proc", "talk_p_proc"}:
+                    way = "an item whose script is '%s' (\"%s\"), used from the bag with use_item: it %s - you carry none" % (one["script"], one.get("what", ""), does)
+                else:
+                    continue
+                needs = []
+                for need in one.get("needs") or []:
+                    for source in need.get("set_by") or []:
+                        if not source.get("at"):
+                            continue   # a thing that stands on no map of the game
+                        rolls = []
+                        for roll in source.get("ways") or []:
+                            chance = roll_chance({"kind": "skill", "name": roll["skill"], "mod": roll.get("mod", 0)}, player or obs.get("player"))
+                            has = any(item.get("pid") == roll.get("pid") for item in bag) if roll.get("pid") is not None else None
+                            rolls.append("%s: a %s roll at %+d%s%s" % (
+                                "%s (pid %s) used on it" % (roll.get("name") or "an item", roll.get("pid")) if roll.get("how") == "item" else "the %s skill" % roll["skill"],
+                                roll["skill"], roll.get("mod", 0), "" if chance is None else ", %d%% a try" % min(95, chance),
+                                "" if has is None else " - you carry it" if has else " - you carry none"))
+                        now_need = values.get(str(need["flag"]))
+                        needs.append("%s%s, which the thing with the script '%s' (\"%s\") at %s sets %s%s" % (
+                            flag(need["flag"]), "" if now_need is None else " [%d now]" % now_need, source["script"], source.get("what", ""), place(source["at"]),
+                            self.WHEN.get(source.get("when"), "by its script"), " (%s)" % "; ".join(rolls) if rolls else ""))
+                if needs:
+                    way += "; its script reads " + " and ".join(needs[:3])
+                ways.append(way)
+            if ways:
+                lines.append("    What changes %s, by the game's files: %s." % (flag(number), "; ".join("%s) %s" % ("abcdef"[index], way) for index, way in enumerate(ways[:5]))))
+            # What sets it back.
+            backs = sorted(set((rule[0], rule[1], rule[2], rule[3], label) for _thing, base in members for label in ("entry", "update")
+                               for rule in (holds[base].get(label) or {}).get("sets") or [] if rule[0] == number and rule[1] == value))
+            for _flag, _value, test, test_value, label in backs[:2]:
+                now_test = values.get(str(test))
+                lines.append("    %s while %s is %d%s, %s own script%s set%s %s back to %d: whatever switched it has to be used again then." % (
+                    "Each time this map is entered" if label == "entry" else "At the map's every look at itself", flag(test), test_value,
+                    "" if now_test is None else " [it is %d now]" % now_test, "its" if len(what) == 1 else "their", "" if len(what) == 1 else "s",
+                    "s" if len(what) == 1 else "", flag(number), value))
+        if lines:
+            lines.insert(0, "WHAT KEEPS ITSELF UP ON THIS LEVEL (the game's files; the values are the game's own, now):")
+        return lines
+
+    def flip_back(self, obs, pid):
+        """Whether using the carried item `pid` now would put back up
+        things of this level that are down: its script flips a variable of
+        the game (`switches`), things here keep themselves up while that
+        variable has one value and are down at another (`holds`), and it
+        has the down value now. Returns (variable, value now, what stands
+        on this level by it) or None. A switch is said to flip when its
+        script sets the variable to more than one value."""
+        locks = self.locks or {}
+        holds, values = locks.get("holds") or {}, obs.get("gvars") or {}
+        item = next((one for one in (obs.get("player") or {}).get("inventory") or [] if one.get("pid") == pid), None)
+        script = self._script((item or {}).get("script"))
+        if not script or not holds or obs.get("mode") != "map":
+            return None
+        for number, entry in (locks.get("switches") or {}).items():
+            if not any(one["script"] == script and len(one.get("values") or []) > 1 for one in entry.get("by") or []):
+                continue
+            now = values.get(str(number))
+            up, down, names = set(), set(), []
+            for thing in obs.get("objects") or []:
+                for base in self.held_up(obs, thing):
+                    update = holds[base].get("update") or {}
+                    up.update(value for flag, value in update.get("shown") or [] if str(flag) == str(number))
+                    down.update(value for flag, value in update.get("hidden") or [] if str(flag) == str(number))
+                    name = (locks.get("what") or {}).get(base) or base
+                    if name not in names:
+                        names.append(name)
+            # (Where some things of the level stand at the very value others fall at, nothing is said.)
+            if now is not None and now in down and now not in up and names:
+                return int(number), now, names
+        return None
+
     def lock_risk(self, thing):
         """What the script of a thing can itself do when a skill or an item
         is used on it (the game's files): {"flags": [...], "does": [...]}."""

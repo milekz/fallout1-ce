@@ -399,6 +399,12 @@ class Run:
         # counted starts with a clean sheet.
         self.state.setdefault("progress_step", self.state["step"])
         self.state.setdefault("gain_step", self.state["step"])
+        # Ground gained: a task taken or finished, a place seen for the first
+        # time, a new level of the character. Counted from the start of each
+        # run of the program, so a game resumed after a look into it gets its
+        # full length again before it is stopped for standing still.
+        self.state.setdefault("ground_step", self.state["step"])
+        self.stall_from = self.state["step"]
         if args.resume:
             self.deaths_analysed()
         self.state["seen_maps"] = sorted(set(place_key(*entry.rsplit("/", 1)) for entry in self.state.get("seen_maps", []) if "/" in entry))
@@ -611,6 +617,17 @@ class Run:
         perks = (self.cfg.get("perk_plan") or [])
         if perks:
             self.bridge.call("perk_plan", names=",".join(perks))
+        # The variables of the game that things of a map go by (a force field
+        # that stands while its base's alarm does): told by value from now on.
+        watched = self.knowledge.watched_flags()
+        if watched:
+            self.bridge.call("watch_gvars", index=",".join(str(number) for number in watched))
+        # The things whose script answers a skill or an item are listed
+        # whatever they are made from (the post of a force field's emitter is
+        # no thing a hand can use, and the game's own list left it out).
+        answering = self.knowledge.answering_scripts()
+        if answering:
+            self.bridge.call("watch_scripts", names=",".join(answering))
         open_game = bool(self.args.attach and self.bridge.observe(map=False).get("in_game"))
         if self.args.attach:
             # A game that was open before this player joined has a past: the
@@ -740,7 +757,7 @@ class Run:
             # (A bookcase that works a wall is a container to the game: what
             # its script answers to is told all the same.)
             main = self.knowledge.answer_note(obs, thing, obs.get("player"), always=True)
-        notes = [note for note in (works, main) if note]
+        notes = [note for note in (works, main, self.knowledge.hold_note(obs, thing)) if note]
         if notes or thing.get("locked"):
             notes += [note for note in (self.knowledge.risk_note(thing),) if note]
         return " | ".join(notes) or None
@@ -754,6 +771,7 @@ class Run:
                 "ground_note": lambda thing: self.knowledge.ground_note(obs, thing),
                 "lock_note": lambda thing: self.lock_line(obs, thing),
                 "wear_lines": self.knowledge.wear_lines(obs),
+                "hold_lines": self.knowledge.hold_lines(obs),
                 "atlas": self.knowledge}
         if obs.get("dialog"):
             self.dialogs.annotate(obs["dialog"], self.knowledge, obs.get("player"), self.open_quests(obs))
@@ -1715,6 +1733,21 @@ class Run:
         # Something to show for the time: experience, a quest, a new place.
         if any(effect.startswith(("XP +", "LEVEL UP", "NEW QUEST", "QUEST DONE")) for effect in effects) or "new place" in progress or not obs.get("in_game"):
             self.state["gain_step"] = self.state["step"]
+        # Ground gained - and a game that gains none for very long is stopped
+        # to be looked into, as one that dies in one place is. Experience
+        # alone is no ground: a force field's emitter paid 50 points a try
+        # for a hundred tries that opened nothing, and with fights on the
+        # way the game stood in one base for 1400 decisions unnoticed.
+        if any(effect.startswith(("LEVEL UP", "NEW QUEST", "QUEST DONE")) for effect in effects) or "new place" in progress:
+            self.state["ground_step"] = self.state["step"]
+        stall = int((self.cfg.get("stall") or {}).get("stop_after_decisions", 0) or 0)
+        since = max(self.state.get("ground_step", self.state["step"]), getattr(self, "stall_from", self.state["step"]))
+        if (stall > 0 and self.stop_reason is None and obs.get("in_game") and obs.get("mode") == "map" and not (obs.get("combat") or {}).get("active")
+                and self.state["step"] - since >= stall):
+            self.stop_reason = ("%d decisions without a task taken or finished, a place seen for the first time or a new level (the last such at decision %d) "
+                                "- stopped for analysis; a resume plays on from the latest save" % (self.state["step"] - since, self.state.get("ground_step", 0)))
+            self.journal.record({"type": "stall", "step": self.state["step"], "since": since, "ground_step": self.state.get("ground_step"),
+                                 "place": place_key(obs["map"]["file"], obs["map"].get("level", 0))})
         if progress or not obs.get("in_game"):
             self.state["progress_step"] = self.state["step"]
             self.state["escalation"] = None

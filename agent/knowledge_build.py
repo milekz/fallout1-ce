@@ -34,6 +34,7 @@ that the line is not mistaken for one that always ends the same way.
 
 import argparse
 import base64
+import itertools
 import json
 import os
 import re
@@ -452,6 +453,7 @@ class Script:
         the bookcase."""
         self_obj = self._code("self_obj")
         acts = dict((self._code(name), text) for name, text in self.WORKS.items())
+        shows = self._code("set_obj_visibility")
         names, deeds = set(), []
         for proc in self.procs:
             if proc["index"] == 0:
@@ -465,7 +467,190 @@ class Script:
                     deed = (self.cstring(self.identifiers + first[1]), acts[third[0]], proc["name"].lower())
                     if deed not in deeds:
                         deeds.append(deed)
+                elif (first[0] == PUSH_STRING and second[0] == OP_FETCH_EXTERNAL and third[0] == PUSH_INT and index + 3 < len(tokens)
+                      and tokens[index + 3][0] == shows):
+                    # (Shown or hidden: the call takes a number after the name.)
+                    deed = (self.cstring(self.identifiers + first[1]), acts[shows], proc["name"].lower())
+                    if deed not in deeds:
+                        deeds.append(deed)
         return names, deeds
+
+    def keeps_itself(self):
+        """What the script of a thing does to the thing ITSELF, by its own
+        clock: each time the map looks at itself (`map_update_p_proc` - the
+        game runs it right after an item or a skill is used on anything on
+        the map, and now and then besides) and each time the map is entered
+        (`map_enter_p_proc`). Under which value of a variable of the game it
+        SHOWS itself, under which it HIDES itself, and what it sets then. A
+        force field of a base whose alarm is up: its emitter answers the
+        Repair skill with "you temporarily disable the force field emitter"
+        and the field's own script puts the field back in the same moment,
+        every time - a game stood before two such fields for a thousand
+        decisions, 66% a try.
+
+        The procedure is run here for every value its tests can tell apart
+        (the numbers a variable is compared with, and one more), with every
+        test of something else (a variable of the map) taken both ways; a
+        rule is kept when it holds whatever the rest is. Returns {} or
+        {"update": {...}, "entry": {...}}, each with "shown" and "hidden"
+        ([[flag, value]]: the thing is shown/hidden whenever that variable
+        has that value) and "sets" ([[flag, value, test flag, test
+        value]]: whenever the test variable has that value, the script sets
+        the other)."""
+        found = {}
+        for label, wanted in (("update", "map_update_p_proc"), ("entry", "map_enter_p_proc")):
+            proc = next((one for one in self.procs if one["index"] != 0 and one["name"].lower() == wanted), None)
+            rules = self._own_rules(proc) if proc is not None else None
+            if rules:
+                found[label] = rules
+        return found
+
+    def _own_rules(self, proc):
+        spans = self.spans(proc)
+        if not spans:
+            return None
+        at_index = dict((at, index) for index, (at, _opcode, _value) in enumerate(spans))
+        show = self._code("set_obj_visibility")
+        if not any(opcode == show for _at, opcode, _value in spans):
+            return None
+        # The variables of the game the procedure reads, with the numbers they are compared with.
+        domains = {}
+        for index, (_at, opcode, _value) in enumerate(spans):
+            if self.names.get(opcode) == "global_var" and index >= 1 and spans[index - 1][1] == PUSH_INT:
+                flag = spans[index - 1][2]
+                domains.setdefault(flag, set())
+                if index + 2 < len(spans) and spans[index + 1][1] == PUSH_INT and spans[index + 2][1] in COMPARE:
+                    domains[flag].add(spans[index + 1][2])
+        if not domains or len(domains) > 4:
+            return None
+        flags = sorted(domains)
+        choices = [sorted(domains[flag]) + [max(domains[flag] | {0}) + 7] for flag in flags]
+
+        def run(values, guesses):
+            """One pass with the game's variables as given; a test of
+            anything else is answered from `guesses` in the order met.
+            Returns (shown or None, variables set, guesses used) or None
+            when the code is not of the plain kind."""
+            env = dict(zip(flags, values))
+            own = {}
+            stack, seen, sets, used, position, steps = [], None, [], 0, 0, 0
+            while position < len(spans):
+                steps += 1
+                if steps > 4000:
+                    return None
+                _at, opcode, value = spans[position]
+                position += 1
+                if opcode == PUSH_INT:
+                    stack.append(value)
+                    continue
+                if opcode in (PUSH_STRING, PUSH_FLOAT, PUSH_DYNAMIC):
+                    stack.append(("other",))
+                    continue
+                name = self.names.get(opcode)
+                if name == "global_var":
+                    flag = stack.pop() if stack else None
+                    stack.append(env.get(flag, ("other",)) if isinstance(flag, int) else ("other",))
+                elif name in ("map_var", "local_var"):
+                    # (What the procedure itself has just put there is known to it.)
+                    number = stack.pop() if stack else None
+                    stack.append(own.get((name, number), ("other",)))
+                elif name in ("set_map_var", "set_local_var"):
+                    value, number = (stack.pop() if stack else None), (stack.pop() if stack else None)
+                    if isinstance(number, int):
+                        own[(name[4:], number)] = value if isinstance(value, int) and not isinstance(value, bool) else ("other",)
+                elif name == "self_obj":
+                    stack.append(("self",))
+                elif opcode in COMPARE:
+                    right, left = (stack.pop() if stack else None), (stack.pop() if stack else None)
+                    if isinstance(left, int) and isinstance(right, int) and not isinstance(left, bool) and not isinstance(right, bool):
+                        stack.append(bool(COMPARE[opcode](left, right)))
+                    else:
+                        if used >= len(guesses):
+                            guesses.append(False)
+                        stack.append(guesses[used])
+                        used += 1
+                elif opcode in (OP_AND, OP_OR):
+                    right, left = (stack.pop() if stack else None), (stack.pop() if stack else None)
+                    if not isinstance(left, (bool, int)) or not isinstance(right, (bool, int)):
+                        return None
+                    stack.append((bool(left) and bool(right)) if opcode == OP_AND else (bool(left) or bool(right)))
+                elif opcode == OP_NOT:
+                    top = stack.pop() if stack else None
+                    if not isinstance(top, (bool, int)):
+                        return None
+                    stack.append(not top)
+                elif opcode == OP_IF:
+                    condition, otherwise = (stack.pop() if stack else None), (stack.pop() if stack else None)
+                    if isinstance(condition, tuple) or condition is None:
+                        if used >= len(guesses):
+                            guesses.append(False)
+                        condition = guesses[used]
+                        used += 1
+                    if not isinstance(otherwise, int) or otherwise not in at_index:
+                        return None
+                    stack = []
+                    if not condition:
+                        if at_index[otherwise] < position:
+                            return None   # a loop: not the plain kind
+                        position = at_index[otherwise]
+                elif opcode == OP_JUMP:
+                    target = stack.pop() if stack else None
+                    stack = []
+                    if not isinstance(target, int) or target not in at_index or at_index[target] < position:
+                        break   # the way out of the procedure
+                    position = at_index[target]
+                elif opcode == show:
+                    how, whom = (stack.pop() if stack else None), (stack.pop() if stack else None)
+                    if whom == ("self",) and how in (0, 1) and not isinstance(how, bool):
+                        seen = how == 0
+                elif name == "set_global_var":
+                    value, flag = (stack.pop() if stack else None), (stack.pop() if stack else None)
+                    if isinstance(flag, int) and isinstance(value, int) and not isinstance(value, bool):
+                        sets.append((flag, value))
+                        if flag in env:
+                            env[flag] = value
+                elif name in OPS:
+                    arity, pushes = OPS[name]
+                    del stack[len(stack) - min(arity, len(stack)):]
+                    if pushes:
+                        stack.append(("other",))
+                else:
+                    stack = []
+            return seen, sets, used
+
+        outcomes = []   # (values, shown or None, variables set)
+        for values in itertools.product(*choices):
+            guesses, tried = [], 0
+            while True:
+                tried += 1
+                result = run(values, guesses)
+                if result is None or tried > 256:
+                    return None
+                seen, sets, used = result
+                outcomes.append((values, seen, frozenset(sets)))
+                # The next way through the tests of other things: the last
+                # one answered "no" becomes "yes", what came after is asked anew.
+                guesses = guesses[:used]
+                while guesses and guesses[-1]:
+                    guesses.pop()
+                if not guesses:
+                    break
+                guesses[-1] = True
+        rules = {"shown": [], "hidden": [], "sets": []}
+        every = set(pair for _values, _seen, sets in outcomes for pair in sets)
+        for index, flag in enumerate(flags):
+            for value in sorted(domains[flag]):
+                mine = [(seen, sets) for values, seen, sets in outcomes if values[index] == value]
+                if not mine:
+                    continue
+                if all(seen is True for seen, _sets in mine):
+                    rules["shown"].append([flag, value])
+                if all(seen is False for seen, _sets in mine):
+                    rules["hidden"].append([flag, value])
+                for pair in sorted(every):
+                    if all(pair in sets for _seen, sets in mine) and not (pair[0] == flag and pair[1] == value):
+                        rules["sets"].append([pair[0], pair[1], flag, value])
+        return rules if rules["shown"] or rules["hidden"] or rules["sets"] else None
 
     def hand_hexes(self):
         """The hexes a thing's script compares the character's place with
@@ -2071,13 +2256,107 @@ def locks(bridge, out_path):
         flags, does = script.lock_risks()
         if flags or does:
             risks[base] = {"flags": sorted(gvars.get(flag, "flag %d" % flag) for flag in flags), "does": sorted(does)}
+    # What a thing's own script does to the thing itself by its own clock
+    # (a force field that puts itself back while the alarm of its base is
+    # up), and who switches the variable of the game it goes by.
+    holds = {}
+    for base, script in sorted(scripts.items()):
+        if persons.get(base):
+            continue
+        kept = script.keeps_itself()
+        if kept and any(part.get("shown") or part.get("hidden") for part in kept.values()):
+            holds[base] = kept
+    # (The variable a thing goes by at the map's every look at itself: what a
+    # script does once, on the way into its map, is told with the thing.)
+    wanted_flags = sorted(set(rule[0] for kept in holds.values() for kind in ("shown", "hidden") for rule in (kept.get("update") or {}).get(kind) or []))
+
+    def reach(script):
+        """(calls, entries): what each procedure calls, and from which of
+        the procedures the game itself runs (a hand, a skill, an item, a
+        talk...) each procedure is reached."""
+        calls = {}
+        for proc in script.procs:
+            if proc["index"] != 0:
+                calls[proc["index"]] = set(event[1] for event in script.walk(proc) if event[0] == "call" and 0 < event[1] < len(script.procs))
+        entries = {}
+        for proc in script.procs:
+            lower = proc["name"].lower()
+            if proc["index"] == 0 or lower not in PROC_ACTIONS:
+                continue
+            seen, queue = set(), [proc["index"]]
+            while queue:
+                one = queue.pop()
+                if one not in seen:
+                    seen.add(one)
+                    queue += list(calls.get(one, ()))
+            for one in seen:
+                entries.setdefault(one, set()).add(lower)
+        return calls, entries
+
+    def reads_of(script, proc):
+        """The variables of the game a procedure reads."""
+        tokens = script.tokens(proc)
+        return set(tokens[index - 1][1] for index, (opcode, _value) in enumerate(tokens)
+                   if index >= 1 and script.names.get(opcode) == "global_var" and tokens[index - 1][0] == PUSH_INT)
+
+    switches = {}
+    for flag in wanted_flags:
+        by = []
+        for base, script in sorted(scripts.items()):
+            if base in holds:
+                continue   # (the thing's own doing is told with the thing)
+            calls, entries = None, None
+            for proc in script.procs:
+                if proc["index"] == 0:
+                    continue
+                values = sorted(set(value for one, value, _action in script.sets_by_action(proc) if one == flag and isinstance(value, int)))
+                if not values:
+                    continue
+                if calls is None:
+                    calls, entries = reach(script)
+                lower = proc["name"].lower()
+                when = sorted(entries.get(proc["index"]) or ([lower] if lower in PROC_ACTIONS else []))
+                # What the script reads on the way to it: the procedure itself and whatever calls it.
+                above = [one for one in script.procs if one["index"] != 0 and (one["index"] == proc["index"] or proc["index"] in calls.get(one["index"], ()))]
+                read = sorted(set(one for caller in above for one in reads_of(script, caller)) - {flag})
+                found = next((one for one in by if one["script"] == base and one["when"] == when), None)
+                if found is None:
+                    # (Somebody who lives by himself, not a thing that has lines to say: a radio talks.)
+                    alive = any(one["name"].lower() in ("critter_p_proc", "combat_p_proc") for one in script.procs)
+                    found = {"script": base, "what": described.get(base, ""), "person": alive, "when": when, "values": [], "reads": []}
+                    by.append(found)
+                found["values"] = sorted(set(found["values"]) | set(values))
+                found["reads"] = sorted(set(found["reads"]) | set(read))
+        for one in by:
+            needs = []
+            for read in one.pop("reads"):
+                others = sorted(set((setter, scripts[setter].procs[proc_index]["name"].lower()) for setter, proc_index, _value, _action in setters.get(read, [])
+                                    if setter != one["script"] and setter not in holds))
+                if not others:
+                    continue
+                need = {"flag": read, "name": gvars.get(read, "flag %d" % read)}
+                if len(others) > 3:
+                    need["many"] = len(others)
+                else:
+                    need["set_by"] = [{"script": setter, "what": described.get(setter, ""), "when": where,
+                                       "ways": [way for way in (answers.get(setter) or {}).get("ways") or []
+                                                if (where == "use_obj_on_p_proc") == (way.get("how") == "item")] if where in ("use_obj_on_p_proc", "use_skill_on_p_proc") else []}
+                                      for setter, where in others]
+                needs.append(need)
+            if needs:
+                one["needs"] = needs
+        if by:
+            switches[str(flag)] = {"name": gvars.get(flag, "flag %d" % flag), "by": by}
+    flag_names = dict((str(flag), gvars.get(flag, "flag %d" % flag)) for kept in holds.values() for part in kept.values()
+                      for flag in [rule[0] for kind in ("shown", "hidden") for rule in part.get(kind) or []] + [one for rule in part.get("sets") or [] for one in (rule[0], rule[2])])
     # (A name many scripts put themselves under is no one thing: the list a
     # map keeps of whoever is to be removed.)
     works = dict((base, done) for base, done in ((base, [one for one in done if len(one["of"]) <= 3]) for base, done in works.items()) if done)
     hexes = dict((base, found) for base, found in ((base, script.hand_hexes()) for base, script in sorted(scripts.items())) if found)
-    named = set(works) | set(hexes) | set(target for done in works.values() for one in done for target in one["of"])
+    named = set(works) | set(hexes) | set(target for done in works.values() for one in done for target in one["of"]) | set(holds)
     with open(out_path, "w") as stream:
         json.dump({"things": things, "keys": keys, "answers": answers, "works": works, "hexes": hexes, "risks": risks,
+                   "holds": holds, "switches": switches, "flag_names": flag_names,
                    "what": dict((base, described[base]) for base in named if described.get(base))}, stream, indent=0, sort_keys=True)
     return len(things)
 
@@ -2098,6 +2377,26 @@ def place_locks(locks_path, maps_path):
         if spots:
             entry["at"] = spots
             placed += 1
+    # The things that switch what another thing goes by (the computer of a
+    # base's force fields), the things those need first, and every thing
+    # that answers a skill or an item: where each stands.
+    def spots_of(base):
+        return [{"file": one["file"], "name": one.get("name", ""), "town": one.get("town", ""), "level": level["level"]}
+                for one in sorted(maps.values(), key=lambda one: one.get("file", "")) for level in one.get("levels", []) if base in (level.get("marks") or [])]
+    for entry in (found.get("switches") or {}).values():
+        for one in entry.get("by") or []:
+            spots = spots_of(one["script"])
+            if spots:
+                one["at"] = spots
+            for need in one.get("needs") or []:
+                for source in need.get("set_by") or []:
+                    spots = spots_of(source["script"])
+                    if spots:
+                        source["at"] = spots
+    for base, entry in (found.get("answers") or {}).items():
+        spots = spots_of(base)
+        if spots:
+            entry["at"] = spots
     with open(locks_path + ".new", "w") as stream:
         json.dump(found, stream, indent=0, sort_keys=True)
     os.replace(locks_path + ".new", locks_path)
@@ -2105,11 +2404,19 @@ def place_locks(locks_path, maps_path):
 
 
 def lock_scripts(locks_path):
-    """The scripts of the locked things locks.json speaks of."""
+    """The scripts of the things locks.json speaks of - what is locked,
+    what answers a skill or an item, what switches a variable another
+    thing goes by: the map survey marks the levels they stand on."""
     if not os.path.exists(locks_path):
         return ()
     with open(locks_path) as stream:
-        return tuple(sorted((json.load(stream).get("things") or {}).keys()))
+        found = json.load(stream)
+    names = set((found.get("things") or {}).keys()) | set((found.get("answers") or {}).keys())
+    for entry in (found.get("switches") or {}).values():
+        for one in entry.get("by") or []:
+            names.add(one["script"])
+            names.update(source["script"] for need in one.get("needs") or [] for source in need.get("set_by") or [])
+    return tuple(sorted(names))
 
 
 def guards(bridge, out_path):
